@@ -46,12 +46,12 @@ Unprofiled wide-gamut/HDR HEIC and floating-point/high-range raster inputs need 
 AVIF -> libavif -> 16-bit RGB(A) PNG carrying ICC/CICP -> cjxl -> verified JXL
 ```
 
-Conversion does not use an 8-bit intermediate or tone mapping. A 10-bit or 12-bit AVIF produces **16-bit JXL**, preserving decoded precision. The intermediate and output are checked for expected depth and HDR signaling before output is committed.
+Conversion does not use an 8-bit intermediate or tone mapping. With **Output bit depth: Auto**, a 10-bit or 12-bit AVIF produces **16-bit JXL**, preserving decoded precision. Explicit 8/10/12/16-bit choices use cjxl's `--override_bitdepth` for color channels, with the requested depth checked before committing output. Alpha retains its decoded precision. AVIF/raster output checks still require expected HDR signaling. Explicit choices force JPEG pixel encoding and disable lossless JPEG fallback, so transcoding cannot bypass the requested depth. Lowering depth quantizes decoded color samples even at distance 0; this does not tone-map HDR to SDR.
 
-- **HDR - lossless pixels:** distance 0, effort 7 and two parallel jobs. Preserves decoded AVIF pixels exactly.
-- **HDR - compact (lossy d0.5):** preserves HDR signaling/high precision while allowing pixel changes for compression.
+- **Default · d1.0 / e7:** the default quality/compression preset, using VarDCT. Supported HDR signaling and high precision are retained automatically, with lossy pixel changes.
+- **Lossless:** distance 0, effort 7 and Modular encoding. Preserves decoded AVIF pixels exactly.
 
-Neither preset guarantees a smaller file than an already compressed AVIF. Lossless here means no additional pixel loss after AVIF decoding; chroma upsampling/YUV-to-RGB conversion cannot reconstruct a pre-AVIF original.
+HDR detection and preservation are independent of the chosen preset. New/reset settings use Default; retired HDR preset names in saved/imported settings migrate to Lossless or Custom without changing encoding values or other preferences. No preset guarantees a smaller file than an already compressed AVIF. Lossless here means no additional pixel loss after AVIF decoding; chroma upsampling/YUV-to-RGB conversion cannot reconstruct a pre-AVIF original.
 
 Output names describe detected **source** properties, for example `photo (HDR-PQ 10bit) (d0 e7).jxl`, `photo (HDR-HLG 12bit).jxl` or `scan (16bit).jxl`. Disabling the encoding-settings suffix retains image-property tags. Output collision policies apply to the final tagged names. Unknown metadata is not guessed; an inspection failure is logged and conversion can continue without tags.
 
@@ -108,6 +108,23 @@ Verification follows [AGENTS.md](../../AGENTS.md): use source, terminal output a
 Runtime packages include `cjxl`, `djxl`, `avifdec`, `jxlinfo`, portable ImageMagick and their notices. `avifenc` is used for development tests. Packages are unsigned unless signing is configured. `package` verifies archive contents, version consistency and native-tool hashes without launching a GUI.
 
 Downloaded tools are ignored by Git; a fresh clone must run `tools:install`. Electron and pnpm remain project-local. Electron-builder settings are in [electron-builder.yml](../../app/electron-builder.yml).
+
+## Build the Inno Setup installer
+
+Install Inno Setup 6.3 or newer, then run from the repository root:
+
+```powershell
+.\app\pnpm.ps1 dist:inno
+```
+
+The command builds production assets, packages the Electron app and native tools, verifies package contents, then compiles `app/installer/jxl-batch-convert.iss`. It uses the version in `app/package.json`. If ISCC is outside the standard install directories/PATH, set `INNO_SETUP_COMPILER` to its full path.
+
+Upload these two generated files from `app/release/` to a GitHub prerelease tagged `v0.1.0`:
+
+- `JXL-Batch-Convert-0.1.0-windows-x64-setup.exe`
+- `JXL-Batch-Convert-0.1.0-windows-x64-setup.exe.sha256.txt`
+
+The checksum file contains the installer SHA-256 and filename. Before future releases, update the package version and README download links/tag together. Artifacts remain ignored by Git. This build is unsigned. The installer installs per-user without elevation, creates a Start menu shortcut and offers an optional desktop shortcut. It does not delete user settings on uninstall or automatically launch the app. The existing NSIS/portable build command remains available separately.
 
 ## Project structure
 

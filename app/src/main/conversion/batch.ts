@@ -1,4 +1,4 @@
-import { verifyHighDepthOutput } from './verification';
+import { verifyHighDepthOutput, verifyOutputBitDepth } from './verification';
 import { availableParallelism } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { rm, stat } from 'node:fs/promises';
@@ -139,6 +139,8 @@ export class BatchService {
       });
     try {
       report('running', 'Encoding…');
+      if (settings.outputBitDepth !== 'auto' && !this.avifTools)
+        throw new Error('Output bit-depth verification tools are missing. Run tools:install.');
       await prepareDirectory(destination);
       if (/\.avif$/i.test(file.path)) {
         if (!this.avifTools)
@@ -162,6 +164,7 @@ export class BatchService {
       let retried = false;
       if (
         settings.jpegFallback &&
+        settings.outputBitDepth === 'auto' &&
         settings.forceVardct &&
         settings.distance > 0 &&
         /\.jpe?g$/i.test(file.path) &&
@@ -178,9 +181,23 @@ export class BatchService {
       }
       if (signal.aborted) throw new ConversionCancelled();
       if (avif && this.avifTools)
-        await verifyHighDepthOutput(temporary, avif.metadata, this.avifTools, signal);
+        await verifyHighDepthOutput(
+          temporary,
+          avif.metadata,
+          this.avifTools,
+          signal,
+          settings.outputBitDepth === 'auto' ? 16 : settings.outputBitDepth
+        );
       if (raster && this.avifTools)
-        await verifyHighDepthOutput(temporary, raster.metadata, this.avifTools, signal);
+        await verifyHighDepthOutput(
+          temporary,
+          raster.metadata,
+          this.avifTools,
+          signal,
+          settings.outputBitDepth === 'auto' ? 16 : settings.outputBitDepth
+        );
+      if (!avif && !raster && settings.outputBitDepth !== 'auto' && this.avifTools)
+        await verifyOutputBitDepth(temporary, settings.outputBitDepth, this.avifTools, signal);
       await commitOutput(temporary, destination, settings, plan.backup);
       summary.succeeded++;
       summary.inputBytes += inputBytes;

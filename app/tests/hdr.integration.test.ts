@@ -58,13 +58,13 @@ describe.skipIf(
         );
         await runTool(tools.decoder, ['--depth', '16', '--', avif, baseline], signal);
         const files = await new FileCatalog().add([avif]);
-        for (const distance of [0, 0.5]) {
+        for (const distance of [0, 0.5, 1]) {
           const events: ConversionEvent[] = [];
           const settings = {
             ...defaultSettings(cjxl),
             distance,
             mathMode: distance === 0 ? ('modular' as const) : ('vardct' as const),
-            effort: 1,
+            effort: distance === 1 ? 7 : 1,
             appendNames: false,
             outputMode: 'specific' as const,
             outputDir: join(directory, `d${distance}`)

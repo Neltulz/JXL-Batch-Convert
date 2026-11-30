@@ -70,7 +70,7 @@ it('appends image tags independently of the encoding-settings suffix', () => {
     basename(outputPath(file, { ...settings, appendNames: false }, { bitDepth: 10, hdr: 'PQ' }))
   ).toBe('photo (HDR-PQ 10bit).jxl');
   expect(basename(outputPath(file, settings, { bitDepth: 10, hdr: 'PQ' }))).toBe(
-    'photo (HDR-PQ 10bit) (d0 e7).jxl'
+    'photo (HDR-PQ 10bit) (d1 e7).jxl'
   );
 });
 it('reads PNG source depth and CICP using metadata only', async () => {

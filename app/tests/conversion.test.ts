@@ -30,6 +30,24 @@ afterEach(async () => {
 });
 
 describe('encoder arguments', () => {
+  it.each([8, 10, 12, 16] as const)(
+    'honors %s-bit output even when JPEG transcoding is requested',
+    (outputBitDepth) => {
+      const args = encoderArguments(
+        'input.jpg',
+        'out.jxl',
+        { ...settings, forceVardct: false, outputBitDepth },
+        1,
+        true
+      );
+      expect(args).toContain(`--override_bitdepth=${outputBitDepth}`);
+      expect(args).toContain('--lossless_jpeg=0');
+      expect(args).toContain('--distance=1');
+      expect(encoderArguments('input.png', 'out.jxl', settings, 1).join(' ')).not.toContain(
+        'override_bitdepth'
+      );
+    }
+  );
   it('uses the actual thread flag and forwards advanced encoding settings as individual arguments', () => {
     const args = encoderArguments(
       'image with spaces.png',

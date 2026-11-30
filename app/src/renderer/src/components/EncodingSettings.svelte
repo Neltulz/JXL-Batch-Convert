@@ -30,8 +30,6 @@
         onchange={(event) =>
           onchange(applyPreset(settings, event.currentTarget.value as Settings['preset']))}
       >
-        <option value="hdr-lossless">HDR · lossless pixels</option>
-        <option value="hdr-balanced">HDR · compact (lossy d0.5)</option>
         <option value="default">Default · d1.0 / e7</option>
         <option value="middle">Middle Road · d1.5 / e5</option>
         <option value="screenshot">Screenshot · lossless</option>
@@ -52,6 +50,26 @@
       </Select>
     </label>
     <div class="fields">
+      <Field label="Output bit depth">
+        {#snippet children(attributes)}<Select
+            {...attributes}
+            value={String(settings.outputBitDepth)}
+            onchange={(event) =>
+              onchange({
+                ...settings,
+                outputBitDepth:
+                  event.currentTarget.value === 'auto'
+                    ? 'auto'
+                    : (Number(event.currentTarget.value) as 8 | 10 | 12 | 16)
+              })}
+          >
+            <option value="auto">Auto (preserve precision)</option>
+            <option value="8">8-bit</option>
+            <option value="10">10-bit</option>
+            <option value="12">12-bit</option>
+            <option value="16">16-bit</option>
+          </Select>{/snippet}
+      </Field>
       <Field label="Distance">
         {#snippet children(attributes)}<NumberInput
             {...attributes}
@@ -88,20 +106,28 @@
       </Field>
     </div>
     <p class="hint">
-      Distance 0 preserves decoded pixels exactly. Higher values allow more loss. HDR and high bit
-      depth are retained in both modes; lossy encoding can change pixel values. Use fewer parallel
-      jobs for large high-bit-depth images.
+      Distance 0 preserves decoded pixels at the selected output precision. Higher values allow more
+      loss. Supported HDR is retained with every preset. Use fewer parallel jobs for large images.
+    </p>
+    <p class="hint">
+      Auto preserves decoded precision (including 16-bit output for AVIF). Lowering bit depth can
+      introduce banding even with Lossless; increasing it cannot restore detail. Bit depth does not
+      convert HDR to SDR. Explicit choices re-encode JPEG pixels and disable lossless JPEG fallback.
+      Alpha transparency retains its decoded precision.
     </p>
     <div class="checks">
       <Checkbox
         label="Re-encode JPEG pixels (instead of lossless JPEG transcoding)"
-        checked={settings.forceVardct}
+        disabled={settings.outputBitDepth !== 'auto'}
+        checked={settings.forceVardct || settings.outputBitDepth !== 'auto'}
         oncheckedchange={(forceVardct) => update({ forceVardct })}
       />
       <div class="indent">
         <Checkbox
           label="Retry larger JPEG outputs with lossless transcoding"
-          disabled={!settings.forceVardct || settings.distance === 0}
+          disabled={settings.outputBitDepth !== 'auto' ||
+            !settings.forceVardct ||
+            settings.distance === 0}
           checked={settings.jpegFallback}
           oncheckedchange={(jpegFallback) => update({ jpegFallback })}
         />

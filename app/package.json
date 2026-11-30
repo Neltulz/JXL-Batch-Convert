@@ -27,6 +27,7 @@
     "build": "node scripts/generate-icon.mjs && pnpm check && electron-vite build",
     "package": "pnpm build && electron-builder --win --dir && node scripts/verify-package.mjs",
     "dist": "pnpm build && electron-builder --win nsis portable",
+    "dist:inno": "pnpm package && node scripts/build-inno.mjs",
     "tools:install": "node scripts/install-tools.mjs",
     "format": "prettier --write .",
     "verify:hmr": "node scripts/verify-hmr.mjs"

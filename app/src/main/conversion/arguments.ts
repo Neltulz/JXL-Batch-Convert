@@ -9,7 +9,8 @@ export function encoderArguments(
   jpegTranscode = false
 ): string[] {
   const jpeg = /\.jpe?g$/i.test(extname(input));
-  const transcode = jpeg && (jpegTranscode || !settings.forceVardct);
+  const transcode =
+    settings.outputBitDepth === 'auto' && jpeg && (jpegTranscode || !settings.forceVardct);
   const args = [
     input,
     output,
@@ -19,6 +20,8 @@ export function encoderArguments(
     `--lossless_jpeg=${transcode ? 1 : 0}`
   ];
   if (!transcode) {
+    if (settings.outputBitDepth !== 'auto')
+      args.push(`--override_bitdepth=${settings.outputBitDepth}`);
     args.push(`--distance=${settings.distance}`);
     // Distance zero is mathematically lossless and requires modular encoding.
     args.push(`--modular=${settings.distance === 0 || settings.mathMode === 'modular' ? 1 : 0}`);

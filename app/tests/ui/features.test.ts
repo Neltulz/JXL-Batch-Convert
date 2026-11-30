@@ -19,8 +19,32 @@ function inputFor(root: HTMLElement, label: string): HTMLInputElement {
   )!.htmlFor;
   return root.querySelector(`[id="${id}"]`)!;
 }
-it('keeps encoding changes and preset application behind the existing callback', () => {
+it('changes output bit depth separately from presets and disables incompatible JPEG controls', () => {
   const settings = defaultSettings();
+  const change = vi.fn();
+  const root = render(EncodingSettings, { settings, disabled: false, onchange: change });
+  const depth = [...root.querySelectorAll('select')].find((select) =>
+    [...select.options].some((option) => option.value === 'auto')
+  )!;
+  expect([...depth.options].map((option) => option.value)).toEqual(['auto', '8', '10', '12', '16']);
+  expect(depth.value).toBe('auto');
+  flushSync(() => {
+    depth.value = '10';
+    depth.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  expect(change).toHaveBeenLastCalledWith({ ...settings, outputBitDepth: 10 });
+  const explicit = render(EncodingSettings, {
+    settings: { ...settings, outputBitDepth: 10, forceVardct: false },
+    disabled: false,
+    onchange: change
+  });
+  const boxes = explicit.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+  expect(boxes[0].checked).toBe(true);
+  expect(boxes[0].disabled).toBe(true);
+  expect(boxes[1].disabled).toBe(true);
+});
+it('keeps encoding changes and preset application behind the existing callback', () => {
+  const settings = applyPreset(defaultSettings(), 'lossless');
   const change = vi.fn();
   const root = render(EncodingSettings, { settings, disabled: false, onchange: change });
   const effort = inputFor(root, 'Effort');
@@ -33,11 +57,12 @@ it('keeps encoding changes and preset application behind the existing callback',
   expect(change).toHaveBeenLastCalledWith({ ...settings, effort: 9, preset: 'custom' });
   expect(settings.effort).toBe(7);
   const preset = root.querySelector('select')!;
+  expect([...preset.options].some((option) => option.value.startsWith('hdr-'))).toBe(false);
   flushSync(() => {
-    preset.value = 'hdr-balanced';
+    preset.value = 'middle';
     preset.dispatchEvent(new Event('change', { bubbles: true }));
   });
-  expect(change).toHaveBeenLastCalledWith(applyPreset(settings, 'hdr-balanced'));
+  expect(change).toHaveBeenLastCalledWith(applyPreset(settings, 'middle'));
   const checkboxes = root.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
   expect(checkboxes[1].disabled).toBe(true);
   expect(checkboxes[3].disabled).toBe(true);

@@ -4,6 +4,7 @@ import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { defaultSettings } from '../../shared/settings';
 import type { Settings } from '../../shared/types';
+import { migrateSettings } from './migrate';
 
 export class SettingsStore {
   private current: Settings;
@@ -17,7 +18,9 @@ export class SettingsStore {
   }
   async load(): Promise<void> {
     try {
-      this.current = settingsSchema.parse(JSON.parse(await readFile(this.file, 'utf8')));
+      this.current = settingsSchema.parse(
+        migrateSettings(JSON.parse(await readFile(this.file, 'utf8')))
+      );
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         this.warning =

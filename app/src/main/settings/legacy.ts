@@ -1,11 +1,14 @@
 import { settingsSchema } from '../../shared/settings-schema';
 import { defaultSettings } from '../../shared/settings';
 import type { Settings } from '../../shared/types';
+import { migrateSettings } from './migrate';
 
 export function importLegacySettings(value: unknown, encoder: string): Settings {
-  const current = settingsSchema.safeParse(value);
+  const current = settingsSchema.safeParse(migrateSettings(value));
   if (current.success) return current.data;
   if (!value || typeof value !== 'object') throw new Error('Invalid settings file');
+  // A malformed modern file must not fall through to the unrelated NW.js format.
+  if ('preset' in value) throw new Error('Invalid settings file');
   const old = value as Record<string, unknown>;
   const defaults = defaultSettings(encoder);
   return settingsSchema.parse({

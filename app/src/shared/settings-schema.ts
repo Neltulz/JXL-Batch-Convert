@@ -6,16 +6,10 @@ export const settingsSchema = z
     fileQueueHeight: z.number().int().min(140).max(10000).default(220),
     fileQueueWidth: z.number().int().min(280).max(10000).default(360),
     cjxlPath: z.string().max(32767),
-    preset: z.enum([
-      'hdr-lossless',
-      'hdr-balanced',
-      'default',
-      'middle',
-      'screenshot',
-      'lossless',
-      'near-lossless',
-      'custom'
-    ]),
+    outputBitDepth: z
+      .union([z.literal('auto'), z.literal(8), z.literal(10), z.literal(12), z.literal(16)])
+      .default('auto'),
+    preset: z.enum(['default', 'middle', 'screenshot', 'lossless', 'near-lossless', 'custom']),
     distance: z.number().finite().min(0).max(25),
     effort: z.number().int().min(1).max(10),
     maxJobs: z.number().int().min(1).max(32),

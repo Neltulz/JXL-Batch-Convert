@@ -7,7 +7,7 @@ import { FileCatalog } from '../src/main/files/catalog';
 import { BatchService } from '../src/main/conversion/batch';
 import { prepareRaster } from '../src/main/conversion/raster';
 import { runTool } from '../src/main/conversion/encoder';
-import { defaultSettings } from '../src/shared/settings';
+import { applyPreset, defaultSettings } from '../src/shared/settings';
 import type { ConversionEvent } from '../src/shared/types';
 import { hdrPng, pngSamples } from './helpers/png';
 import { removeTestDirectory } from './helpers/temp';
@@ -79,7 +79,11 @@ describe.skipIf(
       const expected = pngSamples(await readFile(prepared.path));
       const files = await new FileCatalog().add([tiff]);
       const batch = new BatchService(() => {}, undefined, tools, magick);
-      await batch.run(files, { ...defaultSettings(cjxl), effort: 1, appendNames: false });
+      await batch.run(files, {
+        ...applyPreset(defaultSettings(cjxl), 'lossless'),
+        effort: 1,
+        appendNames: false
+      });
       const decoded = join(directory, 'decoded.png');
       await runTool(
         djxl,
@@ -103,7 +107,7 @@ describe.skipIf(
       const files = await new FileCatalog().add([input]);
       const events: ConversionEvent[] = [];
       await new BatchService((event) => events.push(event), undefined, tools).run(files, {
-        ...defaultSettings(cjxl),
+        ...applyPreset(defaultSettings(cjxl), 'lossless'),
         effort: 1,
         appendNames: false,
         outputMode: 'original'

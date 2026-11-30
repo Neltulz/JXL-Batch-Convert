@@ -1,19 +1,12 @@
 export type Theme = 'dark' | 'light' | 'system';
-export type Preset =
-  | 'hdr-lossless'
-  | 'hdr-balanced'
-  | 'default'
-  | 'middle'
-  | 'screenshot'
-  | 'lossless'
-  | 'near-lossless'
-  | 'custom';
+export type Preset = 'default' | 'middle' | 'screenshot' | 'lossless' | 'near-lossless' | 'custom';
 export interface Settings {
   logPanelWidth: number;
   fileQueueHeight: number;
   fileQueueWidth: number;
   cjxlPath: string;
   preset: Preset;
+  outputBitDepth: 'auto' | 8 | 10 | 12 | 16;
   distance: number;
   effort: number;
   maxJobs: number;

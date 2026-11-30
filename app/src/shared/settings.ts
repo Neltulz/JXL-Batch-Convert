@@ -6,12 +6,13 @@ export function defaultSettings(cjxlPath = ''): Settings {
     fileQueueHeight: 220,
     fileQueueWidth: 360,
     cjxlPath,
-    preset: 'hdr-lossless',
-    distance: 0,
+    preset: 'default',
+    outputBitDepth: 'auto',
+    distance: 1,
     effort: 7,
     maxJobs: 2,
-    mathMode: 'modular',
-    forceVardct: false,
+    mathMode: 'vardct',
+    forceVardct: true,
     progressive: false,
     noise: false,
     noiseIso: 10,
@@ -27,8 +28,6 @@ export function defaultSettings(cjxlPath = ''): Settings {
 
 export function applyPreset(settings: Settings, preset: Settings['preset']): Settings {
   const presets = {
-    'hdr-lossless': { distance: 0, effort: 7, maxJobs: 2, mathMode: 'modular' as const },
-    'hdr-balanced': { distance: 0.5, effort: 7, maxJobs: 2, mathMode: 'vardct' as const },
     default: { distance: 1, effort: 7, mathMode: 'vardct' as const },
     middle: { distance: 1.5, effort: 5, mathMode: 'vardct' as const },
     screenshot: { distance: 0, effort: 7, mathMode: 'modular' as const },
@@ -40,6 +39,6 @@ export function applyPreset(settings: Settings, preset: Settings['preset']): Set
   return {
     ...next,
     forceVardct: next.mathMode === 'vardct',
-    noise: preset.startsWith('hdr-') || next.mathMode === 'modular' ? false : next.noise
+    noise: next.mathMode === 'modular' ? false : next.noise
   };
 }
