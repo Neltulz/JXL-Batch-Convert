@@ -174,4 +174,4 @@ See the [UI component guide](app/docs/ui-library.md) and [responsive workspace g
 
 Commit application sources, lockfiles, tool manifests, launchers, shared editor tasks and documentation. Dependencies, downloaded binaries/backups, compiled builds, packages, caches, logs and local settings are ignored. Generated conversion output is ignored; intentional JXL assets and test fixtures under `app/assets/` and `app/tests/fixtures/` remain trackable. The app icon is retained for development launches and regenerated from SVG by the build.
 
-This repository does not currently contain a project `LICENSE` file. Third-party tools retain their own licenses and notices, which the tool installer includes. Choosing a project license is separate from those third-party notices.
+See [LICENSE](LICENSE) for the project's GNU GPL version 3 license text. Third-party tools retain their own licenses and notices, which the tool installer includes.
