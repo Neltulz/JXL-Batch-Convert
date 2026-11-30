@@ -1,0 +1,31 @@
+appId: com.neltulz.jxlbatchconvert
+productName: JXL Batch Convert
+directories:
+  output: release
+files:
+  - out/**
+  - package.json
+  - icon.ico
+extraResources:
+  - from: bin
+    to: bin
+    filter:
+      - cjxl.exe
+      - djxl.exe
+      - avifdec.exe
+      - jxlinfo.exe
+      - '*.dll'
+      - libjxl-licenses/**
+      - libavif-LICENSE
+      - imagemagick/**
+asar: true
+win:
+  icon: icon.ico
+  executableName: jxl-batch-convert
+  target:
+    - nsis
+    - portable
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  perMachine: false

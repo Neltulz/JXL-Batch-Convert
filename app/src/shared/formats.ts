@@ -1,0 +1,47 @@
+// One allowlist for the picker, dropped files, and conversion routing.
+export const directExtensions = [
+  'jxl',
+  'jpg',
+  'jpeg',
+  'jpe',
+  'jfif',
+  'png',
+  'apng',
+  'gif',
+  'ppm',
+  'pnm',
+  'pfm',
+  'pam',
+  'pgx'
+];
+export const rasterCoders: Record<string, string> = {
+  webp: 'WEBP',
+  tif: 'TIFF',
+  tiff: 'TIFF',
+  bmp: 'BMP',
+  dib: 'BMP',
+  heic: 'HEIC',
+  heif: 'HEIC',
+  jp2: 'JP2',
+  j2k: 'J2K',
+  j2c: 'J2C',
+  jpc: 'JPC',
+  psd: 'PSD',
+  psb: 'PSB',
+  tga: 'TGA',
+  icb: 'TGA',
+  vda: 'TGA',
+  vst: 'TGA',
+  ico: 'ICO',
+  cur: 'CUR',
+  dds: 'DDS',
+  pcx: 'PCX',
+  qoi: 'QOI',
+  pbm: 'PBM',
+  pgm: 'PGM',
+  xbm: 'XBM',
+  xpm: 'XPM',
+  sgi: 'SGI',
+  ras: 'SUN'
+};
+export const imageExtensions = ['avif', ...directExtensions, ...Object.keys(rasterCoders)];

@@ -1,0 +1,20 @@
+export const channels = {
+  bootstrap: 'app:bootstrap',
+  saveSettings: 'settings:save',
+  resetSettings: 'settings:reset',
+  importSettings: 'settings:import',
+  openSettings: 'settings:open',
+  openUserData: 'settings:folder',
+  selectEncoder: 'dialog:encoder',
+  selectOutput: 'dialog:output',
+  selectFiles: 'dialog:files',
+  addDroppedFiles: 'files:add-dropped',
+  thumbnail: 'files:thumbnail',
+  startBatch: 'batch:start',
+  cancelBatch: 'batch:cancel',
+  minimize: 'window:minimize',
+  toggleMaximize: 'window:toggle-maximize',
+  close: 'window:close',
+  windowState: 'window:state',
+  conversion: 'batch:event'
+} as const;

@@ -1,0 +1,62 @@
+# Installed JavaScript dependencies and package-manager caches
+node_modules/
+.pnpm-store/
+.npm/
+.pnpm-debug.log*
+.vite/
+.cache/
+.vitest/
+coverage/
+*.tsbuildinfo
+
+# Downloaded NW.js runtimes and archives (sibling of the source folder)
+/nwjs/
+
+# Generated applications and installers
+build/
+dist/
+out/
+release/
+portable_app/
+*-installer*.exe
+
+# Downloaded native tools, bundled notices and local backups; use tools:install
+/app/bin/
+
+# User settings and image conversion output
+jxl_config.json
+jxl_config.json5
+jxl_config.json5.backup*
+jxl_output/
+*.jxl
+!/app/assets/**/*.jxl
+!/app/tests/fixtures/**/*.jxl
+/settings.json
+/window-state.json
+/app/settings.json
+/app/window-state.json
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+*.bak
+*.dmp
+.hmr-probe-*.svelte
+
+# Local environment settings
+.env
+.env.*
+!.env.example
+!.env.*.example
+!.env.template
+!.env.*.template
+
+# OS and editor-local files (shared VS Code tasks remain trackable)
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*.code-workspace
+.vscode/*.local.json

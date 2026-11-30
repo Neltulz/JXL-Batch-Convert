@@ -1,0 +1,31 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "jxl_distance": {
+      "type": "string",
+      "description": "Butteraugli distance. 0=lossless, 1.0=visually lossless, 1.5=middle.",
+      "enum": [
+        "0",
+        "0.1",
+        "0.5",
+        "1.0",
+        "1.5",
+        "2.0",
+        "3.0"
+      ]
+    },
+    "jxl_jpeg_fallback": {
+      "type": "boolean",
+      "description": "If true, keep original JPEG if JXL is larger."
+    },
+    "theme": {
+      "type": "string",
+      "enum": [
+        "Dark",
+        "Light",
+        "System"
+      ]
+    }
+  }
+}

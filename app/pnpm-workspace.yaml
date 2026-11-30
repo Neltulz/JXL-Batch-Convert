@@ -1,0 +1,11 @@
+packages:
+  - .
+storeDir: .pnpm-store
+engineStrict: true
+allowBuilds:
+  electron: true
+  electron-winstaller: true
+# Build-only overrides for GHSA-g3hv-75wg-m249. Revalidate packaging when changing.
+overrides:
+  'app-builder-lib>minimatch': ^11.0.9
+  '@electron/universal>minimatch': ^11.0.9

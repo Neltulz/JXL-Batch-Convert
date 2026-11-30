@@ -1,0 +1,10 @@
+node_modules/
+.pnpm-store/
+legacy/
+bin/
+build/
+out/
+release/
+portable_app/
+icons/
+pnpm-lock.yaml
