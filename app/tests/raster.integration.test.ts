@@ -57,7 +57,8 @@ describe.skipIf(
         });
         const success = events.find((event) => event.type === 'file' && event.status === 'success');
         if (success?.type !== 'file' || !success.outputPath) throw new Error('Missing output path');
-        if (extension === 'tiff') expect(basename(success.outputPath)).toBe('image (16bit).jxl');
+        if (extension === 'tiff')
+          expect(basename(success.outputPath)).toBe('image [src-16bit].jxl');
         if (extension === 'ras') expect(basename(success.outputPath)).toBe('image.jxl');
         const info = await runTool(tools.inspector, ['-v', success.outputPath], signal);
         expect(info.stdout).toContain('16-bit');
@@ -87,7 +88,7 @@ describe.skipIf(
       const decoded = join(directory, 'decoded.png');
       await runTool(
         djxl,
-        [join(directory, 'jxl_output/source (16bit).jxl'), decoded, '--bits_per_sample=16'],
+        [join(directory, '_JXLBC_Out/source [src-16bit].jxl'), decoded, '--bits_per_sample=16'],
         signal
       );
       expect(pngSamples(await readFile(decoded))).toEqual(expected);
@@ -117,7 +118,7 @@ describe.skipIf(
         summary: { succeeded: 1, failed: 0 }
       });
       expect(await readFile(input)).toEqual(original);
-      const output = join(directory, 'source (HDR-PQ 16bit).jxl');
+      const output = join(directory, 'source [HDR-PQ src-16bit].jxl');
       const info = await runTool(tools.inspector, ['-v', output], signal);
       expect(info.stdout).toContain('Transfer function: PQ');
       expect(info.stdout).toContain('16-bit');

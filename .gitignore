@@ -19,6 +19,30 @@ out/
 release/
 portable_app/
 *-installer*.exe
+*.exe
+*.dll
+*.msi
+*.msix
+*.appx
+*.pdb
+*.obj
+*.ilk
+*.exp
+*.lib
+*.7z
+*.zip
+*.rar
+*.tar
+*.tar.gz
+*.tgz
+*.tar.xz
+*.gz
+*.xz
+*.bz2
+*.zst
+*.cab
+*.dmg
+*.iso
 
 # Downloaded native tools, bundled notices and local backups; use tools:install
 /app/bin/
@@ -28,6 +52,8 @@ jxl_config.json
 jxl_config.json5
 jxl_config.json5.backup*
 jxl_output/
+_JXLBC_Out/
+_JXLBC_Originals/
 *.jxl
 !/app/assets/**/*.jxl
 !/app/tests/fixtures/**/*.jxl
@@ -51,6 +77,10 @@ jxl_output/
 !.env.*.example
 !.env.template
 !.env.*.template
+*.pem
+*.pfx
+*.p12
+*.key
 
 # OS and editor-local files (shared VS Code tasks remain trackable)
 .DS_Store
@@ -59,4 +89,10 @@ Desktop.ini
 *.swp
 *.swo
 *.code-workspace
+.vs/
 .vscode/*.local.json
+
+# Local native dependency build
+app/.native-vcpkg/
+app/.exr-build/
+app/vcpkg_installed/

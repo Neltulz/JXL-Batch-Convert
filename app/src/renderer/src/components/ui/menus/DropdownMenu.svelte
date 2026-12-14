@@ -6,10 +6,17 @@
   import { restoreFocus } from '../behaviors/focus';
   let {
     label,
+    ariaLabel = label,
     items,
     disabled = false,
     open = $bindable(false)
-  }: { label: string; items: MenuEntry[]; disabled?: boolean; open?: boolean } = $props();
+  }: {
+    label: string;
+    ariaLabel?: string;
+    items: MenuEntry[];
+    disabled?: boolean;
+    open?: boolean;
+  } = $props();
   let trigger = $state<HTMLButtonElement>();
   let last = $state(false);
   $effect(() => {
@@ -28,6 +35,7 @@
   <Button
     bind:element={trigger}
     {disabled}
+    aria-label={ariaLabel}
     aria-haspopup="menu"
     aria-expanded={open}
     onclick={() => {

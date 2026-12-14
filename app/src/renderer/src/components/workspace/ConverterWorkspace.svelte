@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import type { AppController } from '../../lib/controller.svelte';
   import { workspaceMode } from '../../lib/layout/workspace';
+  import { readActiveTab, saveActiveTab } from '../../lib/preferences/active-tabs';
   import ResizableFileQueue from '../files/ResizableFileQueue.svelte';
   import ResizableLogPanel from '../ResizableLogPanel.svelte';
   import FileQueue from '../FileQueue.svelte';
@@ -10,11 +11,13 @@
   import OutputSettings from '../OutputSettings.svelte';
   import Button from '../ui/controls/Button.svelte';
   import Drawer from '../ui/overlays/Drawer.svelte';
+  import SettingsTabs from '../ui/layout/SettingsTabs.svelte';
   let { model }: { model: AppController } = $props();
   let host: HTMLDivElement;
   let mode = $state(workspaceMode(document.documentElement.clientWidth || window.innerWidth));
   let filesOpen = $state(false);
   let logOpen = $state(false);
+  let settingsTab = $state(readActiveTab('main'));
   $effect(() => {
     if (mode !== 'compact') {
       filesOpen = false;
@@ -40,12 +43,45 @@
 
 {#snippet settings()}
   <div class="settings-scroll">
-    <EncodingSettings
-      settings={model.settings}
-      disabled={!model.ready || model.running}
-      onchange={(next) => model.updateSettings(next)}
+    <SettingsTabs
+      label="Settings"
+      idPrefix="main-settings"
+      tabs={[
+        { id: 'encoding', label: 'Encoding' },
+        { id: 'output', label: 'Output' }
+      ]}
+      bind:value={settingsTab}
+      onvaluechange={(value) => saveActiveTab('main', value)}
     />
-    <OutputSettings {model} />
+    <div
+      role="tabpanel"
+      id="main-settings-encoding-panel"
+      aria-labelledby="main-settings-encoding-tab"
+      hidden={settingsTab !== 'encoding'}
+    >
+      {#if model.ready}
+        <EncodingSettings
+          settings={model.settings}
+          cpu={model.info.cpu}
+          files={model.files}
+          capabilities={model.encoderCapabilities}
+          checkingCapabilities={model.checkingEncoderCapabilities}
+          capabilityError={model.encoderCapabilityError}
+          disabled={!model.ready || model.running}
+          onchange={(next) => model.updateSettings(next)}
+        />
+      {:else}<p class="hint" role="status">Loading settings…</p>{/if}
+    </div>
+    <div
+      role="tabpanel"
+      id="main-settings-output-panel"
+      aria-labelledby="main-settings-output-tab"
+      hidden={settingsTab !== 'output'}
+    >
+      {#if model.ready}<OutputSettings {model} />{:else}<p class="hint" role="status">
+          Loading settings…
+        </p>{/if}
+    </div>
   </div>
 {/snippet}
 <div

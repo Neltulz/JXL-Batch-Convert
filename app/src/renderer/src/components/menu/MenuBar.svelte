@@ -4,7 +4,7 @@
   import type { MenuDefinition } from './types';
   import { createHoverDelay } from './hover-delay';
   import { registerMenuShortcuts } from './shortcuts';
-  let { menus }: { menus: MenuDefinition[] } = $props();
+  let { menus, compact = false }: { menus: MenuDefinition[]; compact?: boolean } = $props();
   let opened = $state(-1);
   let selected = $state(0);
   let last = $state(false);
@@ -81,7 +81,7 @@
   });
 </script>
 
-<nav aria-label="Application menu" bind:this={root}>
+<nav aria-label="Application menu" class:compact bind:this={root}>
   <div role="menubar" aria-label="Application">
     {#each menus as menu, index (menu.id)}
       <button
@@ -128,6 +128,15 @@
   [role='menubar'] {
     display: flex;
     gap: 2px;
+  }
+  nav.compact {
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    -webkit-app-region: no-drag;
+  }
+  .compact button {
+    padding: 6px 9px;
   }
   button {
     border: 0;

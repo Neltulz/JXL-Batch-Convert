@@ -14,6 +14,8 @@ const releases = JSON.parse(await readFile(join(root, 'scripts/tool-releases.jso
 const bin = join(root, 'bin');
 const work = await mkdtemp(join(tmpdir(), 'jxl-tools-'));
 const headers = { 'User-Agent': 'JXL-Batch-Convert-tool-setup' };
+const requested = process.argv[2];
+if (requested && !Object.hasOwn(releases, requested)) throw new Error('Unknown tool selection.');
 async function fetchBytes(url) {
   const response = await fetch(url, { headers });
   if (!response.ok) throw new Error(`Download failed (${response.status}): ${url}`);
@@ -32,6 +34,7 @@ async function findFile(directory, name) {
 try {
   await mkdir(bin, { recursive: true });
   for (const [project, release] of Object.entries(releases)) {
+    if (requested && project !== requested) continue;
     console.log(`Downloading ${project} ${release.version} from the official release…`);
     const archive = await fetchBytes(release.url);
     if (createHash('sha256').update(archive).digest('hex') !== release.sha256)
@@ -98,6 +101,9 @@ try {
       const licenses = join(dirname(dirname(tool)), 'licenses');
       await cp(licenses, join(bin, 'libjxl-licenses'), { recursive: true });
       if (licenseFile) console.log('Copied libjxl dependency notices.');
+    } else if (project === 'sevenzip') {
+      await cp(join(extracted, 'x64', '7za.exe'), join(bin, '7za.exe'));
+      await cp(join(extracted, 'License.txt'), join(bin, '7zip-LICENSE.txt'));
     } else if (project === 'libavif') {
       await writeFile(
         join(bin, 'libavif-LICENSE'),

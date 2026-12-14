@@ -1,6 +1,7 @@
 <script lang="ts">
   import { resizable } from '../lib/resize/resizable';
   import type { SizeBounds } from '../lib/resize/size';
+  import { noLagTooltip } from './ui/overlays/no-lag-tooltip';
   let {
     label,
     value,
@@ -33,7 +34,7 @@
   tabindex="0"
   class="divider"
   class:horizontal={axis === 'y'}
-  title="Drag to resize. Arrow keys resize; Shift increases the step."
+  use:noLagTooltip={'Drag to resize. Arrow keys resize; Shift increases the step.'}
   use:resizable={{
     axis,
     direction,

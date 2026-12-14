@@ -13,6 +13,9 @@ export function importLegacySettings(value: unknown, encoder: string): Settings 
   const defaults = defaultSettings(encoder);
   return settingsSchema.parse({
     ...defaults,
+    // Legacy configurations did not choose an original-file action.
+    originalAction: 'keep',
+    protectedOriginalAction: 'move',
     cjxlPath: old.cjxlPath ?? encoder,
     distance: Number(old.jxl_distance ?? defaults.distance),
     effort: Number(old.jxl_effort ?? defaults.effort),
@@ -26,7 +29,7 @@ export function importLegacySettings(value: unknown, encoder: string): Settings 
     appendNames: old.appendNamesWithInfo ?? true,
     outputMode: String(old.outputMode ?? 'subfolder').toLowerCase(),
     outputDir: old.specificPath ?? '',
-    subfolder: old.subfolderName ?? 'jxl_output',
+    subfolder: old.subfolderName ?? defaults.subfolder,
     existingAction: String(old.fileExistsAction ?? 'overwrite')
       .toLowerCase()
       .replaceAll(' ', '-'),

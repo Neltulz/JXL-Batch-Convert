@@ -1,9 +1,10 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, resolve } from 'node:path';
 import { rasterCoders } from '../../shared/formats';
 import { runTool } from './encoder';
 import { readPngMetadata, type PngMetadata } from './png-metadata';
+import { createTemporaryDirectory } from './temporary-directory';
 
 export interface PreparedRaster {
   path: string;
@@ -19,7 +20,7 @@ export async function prepareRaster(
 ): Promise<PreparedRaster> {
   const coder = rasterCoders[extname(input).slice(1).toLowerCase()];
   if (!coder) throw new Error('Unsupported raster input.');
-  const directory = await mkdtemp(join(tmpdir(), 'jxl-raster-'));
+  const directory = await createTemporaryDirectory('raster');
   const cleanup = async (): Promise<void> => {
     if (dirname(resolve(directory)) !== resolve(tmpdir()))
       throw new Error('Invalid image temporary directory.');

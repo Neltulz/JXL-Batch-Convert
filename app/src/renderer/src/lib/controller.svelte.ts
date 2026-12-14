@@ -2,9 +2,18 @@ import { defaultSettings } from '../../../shared/settings';
 import { cacheLogPanelWidth, readLogPanelWidth } from './preferences/log-panel';
 import type {
   AppInfo,
+  ArchivedQueue,
   BatchSummary,
+  ColorInterpretation,
+  FileEncodingSettings,
+  ExrChannelSelection,
+  SourceIdentity,
   ConversionEvent,
+  ConversionResult,
+  EncoderCapabilityInfo,
   InputFile,
+  OriginalReview,
+  IntakeResult,
   Settings
 } from '../../../shared/types';
 
@@ -23,17 +32,36 @@ export class AppController {
   });
   files = $state<InputFile[]>([]);
   statuses = $state<Record<string, string>>({});
+  results = $state<Record<string, ConversionResult>>({});
   selectedId = $state('');
+  sourceReviewId = $state('');
   logs = $state<LogEntry[]>([]);
   ready = $state(false);
+  encoderCapabilities = $state<EncoderCapabilityInfo | null>(null);
+  checkingEncoderCapabilities = $state(false);
+  encoderCapabilityError = $state('');
   running = $state(false);
   cancelling = $state(false);
+  paused = $state(false);
   completed = $state(0);
   total = $state(0);
   summary = $state<BatchSummary | null>(null);
+  originalReviews = $state<OriginalReview[]>([]);
+  originalReviewOpen = $state(true);
+  originalReviewBusy = $state(false);
+  archivedQueues = $state<ArchivedQueue[]>([]);
+  previousResults = $state<ConversionResult[]>([]);
   error = $state('');
+  scanning = $state(false);
+  recoverableQueue = $state<{
+    pending: number;
+    uncertain: number;
+    finished: number;
+    needsReview?: number;
+  } | null>(null);
   private nextLog = 0;
   private saveQueue = Promise.resolve();
+  private capabilityRequest = 0;
   constructor() {
     this.settings.logPanelWidth = readLogPanelWidth(this.settings.logPanelWidth);
   }
@@ -56,26 +84,170 @@ export class AppController {
         logPanelWidth: readLogPanelWidth(initial.settings.logPanelWidth)
       };
       this.info = initial.info;
+      this.originalReviews = initial.originalReviews ?? [];
+      this.archivedQueues = initial.archivedQueues ?? [];
+      this.previousResults = initial.previousResults ?? [];
+      for (const review of this.originalReviews) this.applyOriginalLocation(review);
+      this.recoverableQueue = initial.recoverableQueue ?? null;
       this.error = initial.info.warning ?? '';
       this.ready = true;
+      void this.refreshEncoderCapabilities();
     });
   }
   updateSettings(settings: Settings): void {
+    const previousEncoder = this.settings.cjxlPath;
     cacheLogPanelWidth(settings.logPanelWidth);
     this.settings = settings;
     this.saveQueue = this.saveQueue.then(async () => {
       await this.perform(() => window.desktop.saveSettings(settings));
     });
+    if (settings.cjxlPath !== previousEncoder) void this.refreshEncoderCapabilities();
+  }
+  async waitForSettingsSave(): Promise<void> {
+    await this.saveQueue;
+  }
+  async refreshEncoderCapabilities(): Promise<void> {
+    const request = ++this.capabilityRequest;
+    const path = this.settings.cjxlPath;
+    this.encoderCapabilities = null;
+    this.encoderCapabilityError = '';
+    this.checkingEncoderCapabilities = true;
+    try {
+      await this.saveQueue;
+      const capabilities = await window.desktop.getEncoderCapabilities();
+      if (request === this.capabilityRequest) {
+        if (capabilities.encoderPath === path) this.encoderCapabilities = capabilities;
+        else
+          this.encoderCapabilityError =
+            'The saved encoder path does not match the selected encoder.';
+      }
+    } catch (error) {
+      if (request === this.capabilityRequest)
+        this.encoderCapabilityError =
+          error instanceof Error ? error.message : 'Encoder capability check failed.';
+    } finally {
+      if (request === this.capabilityRequest) this.checkingEncoderCapabilities = false;
+    }
+  }
+  setZoom(percent: number): void {
+    this.updateSettings({ ...this.settings, zoomPercent: Math.max(50, Math.min(200, percent)) });
+  }
+  stepZoom(direction: number): void {
+    const steps = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
+    const next =
+      direction > 0
+        ? steps.find((n) => n > this.settings.zoomPercent)
+        : [...steps].reverse().find((n) => n < this.settings.zoomPercent);
+    if (next !== undefined) this.setZoom(next);
+  }
+  private async intake(action: () => Promise<IntakeResult>): Promise<void> {
+    this.scanning = true;
+    try {
+      await this.perform(async () => {
+        const result = await action();
+        this.mergeFiles(result.files, result.cancelled);
+        if (result.errors.length) {
+          for (const error of result.errors)
+            this.addLog('error', `${error.path}: ${error.message}`);
+          this.error = `${result.errors.length} input(s) could not be read. See the log for details.`;
+        }
+      });
+    } finally {
+      this.scanning = false;
+    }
   }
   async addFiles(): Promise<void> {
-    await this.perform(async () => this.mergeFiles(await window.desktop.selectFiles()));
+    await this.intake(() => window.desktop.selectFiles());
+  }
+  async addFolder(): Promise<void> {
+    await this.intake(() => window.desktop.selectFolder());
+  }
+  async cancelIntake(): Promise<void> {
+    await this.perform(() => window.desktop.cancelIntake());
+  }
+  async savePendingQueue(): Promise<void> {
+    const remaining = this.remainingFiles;
+    await this.perform(() =>
+      window.desktop.saveQueue({
+        fileIds: remaining.map((file) => file.id),
+        settings: $state.snapshot(this.settings),
+        ...this.reviewOptions(remaining)
+      })
+    );
+  }
+  async loadQueue(): Promise<void> {
+    await this.perform(async () => {
+      const saved = await window.desktop.loadQueue();
+      if (!saved) return;
+      this.files = saved.intake.files;
+      this.statuses = {};
+      this.results = {};
+      this.updateSettings(saved.settings);
+      if (saved.intake.errors.length) {
+        for (const error of saved.intake.errors)
+          this.addLog('error', `${error.path}: ${error.message}`);
+        this.error = `${saved.intake.errors.length} saved inputs could not be loaded. See the log for details.`;
+      }
+    });
+  }
+  async recoverQueue(): Promise<void> {
+    await this.perform(async () => {
+      const saved = await window.desktop.recoverQueue();
+      if (!saved) return;
+      this.files = [
+        ...new Map([...this.files, ...saved.intake.files].map((file) => [file.id, file])).values()
+      ];
+      for (const item of saved.needsReview ?? []) {
+        const file = this.files.find((entry) => entry.id === item.fileId);
+        if (!file) continue;
+        this.statuses = { ...this.statuses, [item.fileId]: 'needs-review' };
+        this.results = {
+          ...this.results,
+          [item.fileId]: {
+            name: file.name,
+            status: 'needs-review',
+            message: item.message,
+            reviewIssue: item.reviewIssue
+          }
+        };
+      }
+      this.updateSettings(saved.settings);
+      if (saved.intake.errors.length) {
+        for (const error of saved.intake.errors)
+          this.addLog('error', `${error.path}: ${error.message}`);
+        this.error = `${saved.intake.errors.length} saved inputs could not be safely recovered. See the log for details.`;
+      }
+    });
+  }
+  async archiveQueue(): Promise<void> {
+    await this.perform(async () => {
+      const path = await window.desktop.archiveQueue();
+      this.recoverableQueue = null;
+      if (path) {
+        this.addLog('info', `Previous batch record archived for review: ${path}`);
+        this.archivedQueues = (await window.desktop.bootstrap()).archivedQueues ?? [];
+        this.previousResults = [];
+      }
+    });
+  }
+  async clearPreviousResults(): Promise<void> {
+    await this.perform(async () => {
+      await window.desktop.clearPreviousResults();
+      this.previousResults = [];
+    });
+  }
+  async clearArchivedQueues(): Promise<void> {
+    await this.perform(async () => {
+      await window.desktop.clearArchivedQueues();
+      this.archivedQueues = [];
+    });
   }
   async dropFiles(files: File[]): Promise<void> {
-    await this.perform(async () => this.mergeFiles(await window.desktop.addDroppedFiles(files)));
+    await this.intake(() => window.desktop.addDroppedFiles(files));
   }
-  private mergeFiles(files: InputFile[]): void {
+  private mergeFiles(files: InputFile[], cancelled = false): void {
     this.files = [...new Map([...this.files, ...files].map((file) => [file.id, file])).values()];
-    if (!files.length) this.error = 'No supported images were added.';
+    if (!files.length && !cancelled) this.error = 'No supported images were added.';
   }
   removeSelected(): void {
     this.removeFile(this.selectedId);
@@ -84,6 +256,7 @@ export class AppController {
     if (this.running) return;
     this.files = this.files.filter((file) => file.id !== id);
     if (this.selectedId === id) this.selectedId = '';
+    if (this.sourceReviewId === id) this.sourceReviewId = '';
     const statuses = { ...this.statuses };
     delete statuses[id];
     this.statuses = statuses;
@@ -91,6 +264,7 @@ export class AppController {
   clearFiles(): void {
     this.files = [];
     this.selectedId = '';
+    this.sourceReviewId = '';
     this.statuses = {};
   }
   async selectEncoder(): Promise<void> {
@@ -120,6 +294,7 @@ export class AppController {
       this.settings = await window.desktop.resetSettings();
       cacheLogPanelWidth(this.settings.logPanelWidth);
       this.info = (await window.desktop.bootstrap()).info;
+      void this.refreshEncoderCapabilities();
     });
   }
   async importSettings(): Promise<void> {
@@ -130,56 +305,274 @@ export class AppController {
         this.settings = imported;
         cacheLogPanelWidth(imported.logPanelWidth);
         this.info = (await window.desktop.bootstrap()).info;
+        void this.refreshEncoderCapabilities();
       }
     });
   }
-  async start(): Promise<void> {
-    if (this.running || !this.files.length) return;
+  async start(failedOnly = false): Promise<void> {
+    const files = failedOnly
+      ? this.files.filter((file) =>
+          ['error', 'needs-review', 'reviewed'].includes(this.statuses[file.id])
+        )
+      : this.remainingFiles;
+    if (this.running || !files.length) return;
     this.error = '';
     this.summary = null;
-    this.statuses = {};
     this.completed = 0;
-    this.total = this.files.length;
+    this.total = files.length;
     this.running = true;
     this.cancelling = false;
     try {
       await this.saveQueue;
       await window.desktop.startBatch({
-        fileIds: this.files.map((file) => file.id),
-        settings: $state.snapshot(this.settings)
+        fileIds: files.map((file) => file.id),
+        settings: $state.snapshot(this.settings),
+        ...this.reviewOptions(files)
       });
     } catch (error) {
       this.running = false;
       this.error = error instanceof Error ? error.message : 'Could not start conversion.';
     }
   }
+  get remainingFiles(): InputFile[] {
+    return this.files.filter(
+      (file) => !['success', 'skipped'].includes(this.statuses[file.id] ?? '')
+    );
+  }
+  private colorChoicesFor(files: InputFile[]): Record<string, ColorInterpretation | null> {
+    return Object.fromEntries(
+      files
+        .filter((file) => /\.(?:iff|exr)$/i.test(file.path))
+        .map((file) => [file.id, file.colorInterpretation ?? null])
+    );
+  }
+  private encodingOverridesFor(files: InputFile[]): Record<string, FileEncodingSettings | null> {
+    return Object.fromEntries(
+      files
+        .filter((file) => /\.(?:iff|exr)$/i.test(file.path))
+        .map((file) => [
+          file.id,
+          file.encodingOverrides ? $state.snapshot(file.encodingOverrides) : null
+        ])
+    );
+  }
+  private reviewedIdentitiesFor(files: InputFile[]): Record<string, SourceIdentity | null> {
+    return Object.fromEntries(
+      files
+        .filter((file) => /\.(?:iff|exr)$/i.test(file.path))
+        .map((file) => [
+          file.id,
+          file.reviewedSourceIdentity ? $state.snapshot(file.reviewedSourceIdentity) : null
+        ])
+    );
+  }
+  private exrSelectionsFor(files: InputFile[]): Record<string, ExrChannelSelection | null> {
+    return Object.fromEntries(
+      files
+        .filter((file) => /\.exr$/i.test(file.path))
+        .map((file) => [file.id, file.exrSelection ? $state.snapshot(file.exrSelection) : null])
+    );
+  }
+  private reviewOptions(files: InputFile[]) {
+    if (!files.some((file) => /\.(?:iff|exr)$/i.test(file.path))) return {};
+    return {
+      colorInterpretations: this.colorChoicesFor(files),
+      encodingOverrides: this.encodingOverridesFor(files),
+      reviewedSourceIdentities: this.reviewedIdentitiesFor(files),
+      exrSelections: this.exrSelectionsFor(files)
+    };
+  }
+  openSourceReview(id: string): void {
+    const file = this.files.find((entry) => entry.id === id);
+    if (file && /\.(?:iff|exr)$/i.test(file.path)) this.sourceReviewId = id;
+  }
+  applySourceReview(
+    id: string,
+    choice: ColorInterpretation,
+    overrides: FileEncodingSettings,
+    identity: SourceIdentity,
+    exrSelection?: ExrChannelSelection
+  ): void {
+    this.files = this.files.map((file) =>
+      file.id === id
+        ? {
+            ...file,
+            colorInterpretation: choice,
+            encodingOverrides: { ...overrides },
+            reviewedSourceIdentity: identity,
+            exrSelection
+          }
+        : file
+    );
+    if (['error', 'needs-review'].includes(this.statuses[id]))
+      this.statuses = { ...this.statuses, [id]: 'reviewed' };
+  }
+  clearSourceReview(id: string): void {
+    this.files = this.files.map((file) =>
+      file.id === id
+        ? {
+            ...file,
+            colorInterpretation: undefined,
+            encodingOverrides: undefined,
+            reviewedSourceIdentity: undefined,
+            exrSelection: undefined
+          }
+        : file
+    );
+    if (this.statuses[id] === 'reviewed')
+      this.statuses = { ...this.statuses, [id]: 'needs-review' };
+  }
   async cancel(): Promise<void> {
     this.cancelling = true;
     await this.perform(() => window.desktop.cancelBatch());
+  }
+  async togglePause(): Promise<void> {
+    await this.perform(() => window.desktop.setBatchPaused(!this.paused));
+  }
+  async dismissOriginalReviews(ids: string[]): Promise<void> {
+    if (!ids.length || this.originalReviewBusy) return;
+    this.originalReviewBusy = true;
+    try {
+      await this.perform(async () => {
+        for (let offset = 0; offset < ids.length; offset += 500) {
+          const group = ids.slice(offset, offset + 500);
+          await window.desktop.dismissOriginalReviews(group);
+          const dismissed = new Set(group);
+          this.originalReviews = this.originalReviews.filter((entry) => !dismissed.has(entry.id));
+        }
+      });
+    } finally {
+      this.originalReviewBusy = false;
+    }
+  }
+  async retryOriginal(id: string): Promise<void> {
+    await this.perform(async () => {
+      const updated = await window.desktop.retryOriginal(id);
+      this.originalReviews = this.originalReviews.map((entry) =>
+        entry.id === id ? updated : entry
+      );
+      this.applyOriginalLocation(updated);
+    });
+  }
+  async reviewOriginal(
+    id: string,
+    action: 'move' | 'archive' | 'recycle' | 'delete'
+  ): Promise<void> {
+    await this.perform(async () => {
+      const updated = await window.desktop.reviewOriginal(id, action);
+      this.originalReviews = this.originalReviews.map((entry) =>
+        entry.id === id ? updated : entry
+      );
+      this.applyOriginalLocation(updated);
+    });
+  }
+  private applyOriginalLocation(review: OriginalReview): void {
+    const updated = (result: ConversionResult): ConversionResult =>
+      result.original?.id === review.id ? { ...result, original: review } : result;
+    this.previousResults = this.previousResults.map(updated);
+    this.archivedQueues = this.archivedQueues.map((archive) => ({
+      ...archive,
+      results: archive.results?.map(updated)
+    }));
+    this.results = Object.fromEntries(
+      Object.entries(this.results).map(([id, result]) => [
+        id,
+        id === review.fileId || result.original?.id === review.id
+          ? { ...result, original: review }
+          : result
+      ])
+    );
+    const matches = (file: InputFile): boolean =>
+      file.id === review.fileId || file.path.toLowerCase() === review.sourcePath.toLowerCase();
+    const relocated =
+      review.stagingPath ?? (review.status === 'moved' ? review.destinationPath : undefined);
+    if (relocated) {
+      const path = relocated;
+      const name = path.split(/[\\/]/).at(-1) ?? path;
+      this.files = this.files.map((file) =>
+        matches(file) ? { ...file, path, name, directory: path.slice(0, -(name.length + 1)) } : file
+      );
+    }
+    if (
+      review.status === 'recycled' ||
+      review.status === 'deleted' ||
+      review.status === 'archived'
+    ) {
+      if (this.files.some((file) => file.id === this.selectedId && matches(file)))
+        this.selectedId = '';
+      this.files = this.files.filter((file) => !matches(file));
+    }
+  }
+  async exportResults(saved?: ConversionResult[]): Promise<void> {
+    const entries = saved ? $state.snapshot(saved) : Object.values($state.snapshot(this.results));
+    await this.perform(() => window.desktop.exportResults(entries));
   }
   handleConversion(event: ConversionEvent): void {
     if (event.type === 'started') {
       this.total = event.total;
       this.addLog('info', `Started batch: ${event.total} files.`);
     }
+    if (event.type === 'warning') this.addLog('warning', `${event.name}: ${event.message}`);
     if (event.type === 'file') {
       this.statuses = { ...this.statuses, [event.fileId]: event.status };
+      if (event.fileId && event.status !== 'running')
+        this.results = {
+          ...this.results,
+          [event.fileId]: {
+            name: event.name,
+            status: event.status,
+            message: event.message,
+            outputPath: event.outputPath,
+            inputBytes: event.inputBytes,
+            outputBytes: event.outputBytes,
+            original: event.original,
+            reviewIssue: event.reviewIssue
+          }
+        };
       this.addLog(
         event.status,
         `${event.name}: ${event.message}${event.outputPath && event.status === 'success' ? `\n${event.outputPath}` : ''}`
       );
+      if (event.original) {
+        this.addLog(
+          event.original.status === 'blocked' || event.original.status === 'failed'
+            ? 'error'
+            : 'info',
+          `${event.name}: ${event.original.message}`
+        );
+        this.applyOriginalLocation(event.original);
+      }
+    }
+    if (event.type === 'original-review') {
+      this.originalReviewOpen = true;
+      this.originalReviews = [
+        ...new Map(
+          [...this.originalReviews, ...event.entries].map((entry) => [entry.id, entry])
+        ).values()
+      ];
     }
     if (event.type === 'progress') {
       this.completed = event.completed;
       this.total = event.total;
     }
+    if (event.type === 'pause-state') this.paused = event.paused;
     if (event.type === 'finished') {
       this.running = false;
       this.cancelling = false;
+      this.paused = false;
       this.summary = event.summary;
+      void window.desktop
+        .bootstrap()
+        .then((initial) => {
+          this.recoverableQueue = initial.recoverableQueue ?? null;
+          this.archivedQueues = initial.archivedQueues ?? [];
+          this.previousResults = initial.previousResults ?? [];
+          for (const review of initial.originalReviews ?? []) this.applyOriginalLocation(review);
+        })
+        .catch(() => {});
       this.addLog(
         'info',
-        `${event.summary.cancelled ? 'Stopped' : 'Finished'}: ${event.summary.succeeded} converted, ${event.summary.failed} failed, ${event.summary.skipped} skipped.`
+        `${event.summary.cancelled ? 'Stopped' : 'Finished'}: ${event.summary.succeeded} converted, ${event.summary.failed} failed, ${event.summary.skipped} skipped${event.summary.needsReview ? `, ${event.summary.needsReview} need review` : ''}.`
       );
     }
   }

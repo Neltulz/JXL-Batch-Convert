@@ -1,7 +1,13 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import type { Snippet } from 'svelte';
   import type { AppInfo } from '../../../shared/types';
-  let { info, onerror }: { info: AppInfo; onerror: (message: string) => void } = $props();
+  import { noLagTooltip } from './ui/overlays/no-lag-tooltip';
+  let {
+    info,
+    onerror,
+    children
+  }: { info: AppInfo; onerror: (message: string) => void; children: Snippet } = $props();
   let maximized = $state(false);
   async function control(action: () => Promise<unknown>): Promise<void> {
     try {
@@ -28,23 +34,25 @@
      Do not add a competing DOM dblclick handler: drag regions consume pointer events. -->
 <header class="titlebar">
   <div class="brand">
-    <span class="brand-icon" aria-hidden="true">▥</span><span>{info.title}</span><span
-      class="version"
-    >
+    <span class="brand-icon" aria-hidden="true">▥</span><span class="brand-title">
+      {info.title}
+    </span><span class="version">
       {info.version ? `v${info.version}` : ''}
     </span>
   </div>
+  <div class="title-menu">{@render children()}</div>
+  <div class="drag-space"></div>
   <div class="window-controls">
     <button
       aria-label="Minimize"
-      title="Minimize"
+      use:noLagTooltip={'Minimize'}
       onclick={() => control(() => window.desktop.minimize())}
     >
       <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M1 6.5h10" /></svg>
     </button>
     <button
       aria-label={maximized ? 'Restore' : 'Maximize'}
-      title={maximized ? 'Restore' : 'Maximize'}
+      use:noLagTooltip={maximized ? 'Restore' : 'Maximize'}
       onclick={() =>
         control(async () => {
           maximized = (await window.desktop.toggleMaximize()).maximized;
@@ -59,7 +67,7 @@
     <button
       class="close"
       aria-label="Close"
-      title="Close"
+      use:noLagTooltip={'Close'}
       onclick={() => control(() => window.desktop.close())}
     >
       <svg viewBox="0 0 12 12" aria-hidden="true"><path d="m1.5 1.5 9 9m0-9-9 9" /></svg>
@@ -69,10 +77,10 @@
 
 <style>
   .titlebar {
-    height: 48px;
+    height: 38px;
+    flex-shrink: 0;
     display: flex;
     align-items: center;
-    justify-content: space-between;
     background: var(--panel);
     border-bottom: 1px solid var(--border);
     user-select: none;
@@ -80,9 +88,10 @@
   }
   .brand {
     display: flex;
-    gap: 12px;
+    gap: 8px;
     align-items: center;
-    padding-left: 18px;
+    padding: 0 8px 0 12px;
+    white-space: nowrap;
     font-size: 14px;
     font-weight: 650;
     letter-spacing: 0.04em;
@@ -103,13 +112,22 @@
     font-weight: 400;
     letter-spacing: 0;
   }
+  .title-menu {
+    flex-shrink: 0;
+    -webkit-app-region: no-drag;
+  }
+  .drag-space {
+    flex: 1;
+    min-width: 8px;
+    height: 100%;
+  }
   .window-controls {
     height: 100%;
     display: flex;
     -webkit-app-region: no-drag;
   }
   .window-controls button {
-    width: 48px;
+    width: 40px;
     height: 100%;
     border: 0;
     border-radius: 0;
@@ -130,5 +148,18 @@
     fill: none;
     stroke: currentColor;
     stroke-width: 1;
+  }
+  @media (max-width: 600px) {
+    .brand-title {
+      display: none;
+    }
+  }
+  @media (max-width: 420px) {
+    .version {
+      display: none;
+    }
+    .window-controls button {
+      width: 32px;
+    }
   }
 </style>

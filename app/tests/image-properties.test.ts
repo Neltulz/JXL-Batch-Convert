@@ -17,11 +17,11 @@ import { removeTestDirectory } from './helpers/temp';
 it.each([
   [{}, ''],
   [{ bitDepth: 8 }, ''],
-  [{ bitDepth: 10 }, ' (10bit)'],
-  [{ bitDepth: 12 }, ' (12bit)'],
-  [{ bitDepth: 16 }, ' (16bit)'],
-  [{ bitDepth: 8, hdr: 'PQ' as const }, ' (HDR-PQ)'],
-  [{ bitDepth: 10, hdr: 'HLG' as const }, ' (HDR-HLG 10bit)'],
+  [{ bitDepth: 10 }, ' [src-10bit]'],
+  [{ bitDepth: 12 }, ' [src-12bit]'],
+  [{ bitDepth: 16 }, ' [src-16bit]'],
+  [{ bitDepth: 8, hdr: 'PQ' as const }, ' [HDR-PQ]'],
+  [{ bitDepth: 10, hdr: 'HLG' as const }, ' [HDR-HLG src-10bit]'],
   [{ bitDepth: NaN }, ''],
   [{ bitDepth: 10.5 }, '']
 ])('formats detected source properties %j as %s', (properties, expected) => {
@@ -68,10 +68,53 @@ it('appends image tags independently of the encoding-settings suffix', () => {
   const settings = { ...defaultSettings(), outputMode: 'original' as const };
   expect(
     basename(outputPath(file, { ...settings, appendNames: false }, { bitDepth: 10, hdr: 'PQ' }))
-  ).toBe('photo (HDR-PQ 10bit).jxl');
+  ).toBe('photo [HDR-PQ src-10bit].jxl');
   expect(basename(outputPath(file, settings, { bitDepth: 10, hdr: 'PQ' }))).toBe(
-    'photo (HDR-PQ 10bit) (d1 e7).jxl'
+    'photo [HDR-PQ src-10bit] [d1 e7 out-16bit].jxl'
   );
+  expect(
+    basename(outputPath(file, { ...settings, outputBitDepth: 16 }, { bitDepth: 10, hdr: 'PQ' }))
+  ).toBe('photo [HDR-PQ src-10bit] [d1 e7 out-16bit].jxl');
+});
+it.each([
+  ['srgb', 'sRGB'],
+  ['linear-srgb', 'LsRGB']
+] as const)('labels the chosen IFF color space %s in the output filename', (iffColor, label) => {
+  const file: InputFile = {
+    id: 'i',
+    name: 'image.IFF',
+    path: 'image.IFF',
+    directory: '.',
+    extension: '.IFF',
+    size: 1
+  };
+  const settings = { ...defaultSettings(), outputMode: 'original' as const, iffColor };
+  expect(basename(outputPath(file, settings))).toBe(`image [d1 e7 ${label}].jxl`);
+  expect(basename(outputPath(file, { ...settings, appendNames: false }))).toBe(
+    `image [${label}].jxl`
+  );
+  expect(basename(outputPath({ ...file, name: 'image.png', path: 'image.png' }, settings))).toBe(
+    'image [d1 e7].jxl'
+  );
+});
+it('only labels photon noise when the encoder will actually apply it', () => {
+  const file: InputFile = {
+    id: 'x',
+    name: 'x.png',
+    path: 'x.png',
+    directory: '.',
+    extension: '.png',
+    size: 1
+  };
+  const settings = {
+    ...defaultSettings(),
+    outputMode: 'original' as const,
+    noise: true,
+    noiseIso: 3200
+  };
+  expect(outputPath(file, settings)).toContain('noise3200');
+  expect(outputPath(file, { ...settings, distance: 0 })).not.toContain('noise3200');
+  expect(outputPath(file, { ...settings, mathMode: 'modular' })).not.toContain('noise3200');
 });
 it('reads PNG source depth and CICP using metadata only', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'jxl-properties-test-'));
@@ -111,7 +154,7 @@ it('reserves tagged paths, protects sources and applies skip/backup/rename polic
       files.map((file) => [file.id, { bitDepth: 10, hdr: 'PQ' as const }])
     );
     const settings = { ...defaultSettings(), appendNames: false, outputMode: 'original' as const };
-    const path = join(directory, 'photo (HDR-PQ 10bit).jxl');
+    const path = join(directory, 'photo [HDR-PQ src-10bit].jxl');
     await writeFile(path, 'existing');
     const plans = await planOutputs(files, { ...settings, existingAction: 'skip' }, properties);
     expect(plans[0].destination).toBe(path);
@@ -122,13 +165,13 @@ it('reserves tagged paths, protects sources and applies skip/backup/rename polic
       { ...settings, existingAction: 'rename-old' },
       properties
     );
-    expect(basename(backup[0].backup!)).toBe('photo (HDR-PQ 10bit).old.jxl');
+    expect(basename(backup[0].backup!)).toBe('photo [HDR-PQ src-10bit].old.jxl');
     const renamed = await planOutputs(
       files.slice(0, 1),
       { ...settings, existingAction: 'rename-new' },
       properties
     );
-    expect(basename(renamed[0].destination)).toBe('photo (HDR-PQ 10bit) (1).jxl');
+    expect(basename(renamed[0].destination)).toBe('photo [HDR-PQ src-10bit] (1).jxl');
     const source = { ...files[0], id: 'source', name: basename(path), path, extension: '.jxl' };
     const protectedPlans = await planOutputs([files[0], source], settings, properties);
     expect(protectedPlans[0].destination).not.toBe(path);

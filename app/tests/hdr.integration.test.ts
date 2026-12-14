@@ -75,10 +75,12 @@ describe.skipIf(
             type: 'finished',
             summary: { succeeded: 1, failed: 0 }
           });
-          const output = join(
-            settings.outputDir,
-            `source HDR (HDR-${transfer === 16 ? 'PQ' : 'HLG'} ${depth}bit).jxl`
+          const success = events.find(
+            (event) => event.type === 'file' && event.status === 'success'
           );
+          if (!success || success.type !== 'file' || !success.outputPath)
+            throw new Error('Missing output');
+          const output = success.outputPath;
           const inspected = await runTool(tools.inspector, ['-v', output], signal);
           expect(inspected.stdout).toContain('16-bit');
           await expect(

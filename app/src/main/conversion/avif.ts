@@ -1,8 +1,9 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { runTool } from './encoder';
 import { readPngMetadata, type PngMetadata } from './png-metadata';
+import { createTemporaryDirectory } from './temporary-directory';
 
 export interface AvifTools {
   decoder: string;
@@ -20,7 +21,7 @@ export async function prepareAvif(
   threads: number,
   signal: AbortSignal
 ): Promise<PreparedAvif> {
-  const directory = await mkdtemp(join(tmpdir(), 'jxl-avif-'));
+  const directory = await createTemporaryDirectory('avif');
   const cleanup = async (): Promise<void> => {
     if (dirname(resolve(directory)) !== resolve(tmpdir()))
       throw new Error('Invalid AVIF temporary directory.');

@@ -6,7 +6,8 @@ export interface PngMetadata {
   transfer?: number;
   hasIcc: boolean;
 }
-export async function readPngMetadata(file: string): Promise<PngMetadata> {
+export async function readPngMetadata(file: string, signal?: AbortSignal): Promise<PngMetadata> {
+  signal?.throwIfAborted();
   const handle = await open(file, 'r');
   try {
     const header = Buffer.alloc(33);
@@ -19,6 +20,7 @@ export async function readPngMetadata(file: string): Promise<PngMetadata> {
     let position = 8;
     // Color metadata precedes image data. Seek past chunks without loading image pixels.
     for (let count = 0; count < 10000; count++) {
+      signal?.throwIfAborted();
       const chunk = Buffer.alloc(8);
       if ((await handle.read(chunk, 0, 8, position)).bytesRead !== 8)
         throw new Error('Truncated PNG metadata.');

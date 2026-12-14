@@ -5,7 +5,7 @@
   let {
     label,
     children,
-    title,
+    tooltip,
     variant = 'ghost',
     ...attributes
   }: Omit<ButtonProps, 'children' | 'iconOnly' | 'aria-label'> & {
@@ -14,7 +14,7 @@
   } = $props();
 </script>
 
-<Button {...attributes} {variant} iconOnly aria-label={label} title={title ?? label}>
+<Button {...attributes} {variant} iconOnly aria-label={label} tooltip={tooltip ?? label}>
   <span class="icon" aria-hidden="true">{@render children()}</span>
 </Button>
 

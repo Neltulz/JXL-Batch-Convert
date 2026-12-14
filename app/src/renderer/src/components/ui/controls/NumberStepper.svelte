@@ -1,22 +1,25 @@
 <script lang="ts">
+  import { noLagTooltip } from '../overlays/no-lag-tooltip';
   let {
     disabled,
+    quiet = false,
     canIncrease,
     canDecrease,
     onstep
   }: {
     disabled?: boolean;
+    quiet?: boolean;
     canIncrease: boolean;
     canDecrease: boolean;
     onstep: (direction: number) => void;
   } = $props();
 </script>
 
-<span class="stepper">
+<span class="stepper" class:quiet>
   <button
     type="button"
     aria-label="Increase value"
-    title="Increase value"
+    use:noLagTooltip={'Increase value'}
     disabled={disabled || !canIncrease}
     onclick={() => onstep(1)}
   >
@@ -25,7 +28,7 @@
   <button
     type="button"
     aria-label="Decrease value"
-    title="Decrease value"
+    use:noLagTooltip={'Decrease value'}
     disabled={disabled || !canDecrease}
     onclick={() => onstep(-1)}
   >
@@ -53,6 +56,16 @@
   }
   button + button {
     border-top: 1px solid var(--border);
+  }
+  .stepper.quiet {
+    border-radius: 0 7px 7px 0;
+    overflow: hidden;
+  }
+  .stepper.quiet button:first-child {
+    border-top-right-radius: 7px;
+  }
+  .stepper.quiet button:last-child {
+    border-bottom-right-radius: 7px;
   }
   button:hover:enabled {
     color: var(--accent-secondary);

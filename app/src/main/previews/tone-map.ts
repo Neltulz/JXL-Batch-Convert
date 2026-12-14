@@ -11,7 +11,8 @@ export async function toneMapPreview(
   directory: string,
   decoder: string,
   limits: string[],
-  signal: AbortSignal
+  signal: AbortSignal,
+  maxDimension = 192
 ): Promise<string> {
   if (![1, 9, 12].includes(color.primaries ?? 0) || ![16, 18].includes(color.transfer ?? 0))
     throw new Error('HDR preview color encoding is unsupported.');
@@ -32,7 +33,7 @@ export async function toneMapPreview(
       'colorspace',
       'sRGB',
       '-resize',
-      '192x192>',
+      `${maxDimension}x${maxDimension}>`,
       '-depth',
       '16',
       `PNG64:${encodedPng}`

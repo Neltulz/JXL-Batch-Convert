@@ -6,5 +6,9 @@ export default defineConfig({
   plugins: [svelte({ configFile: resolve('svelte.config.js') })],
   server: { hmr: false },
   resolve: { conditions: ['browser'] },
-  test: { include: ['tests/ui/**/*.test.ts'], environment: 'happy-dom' }
+  test: {
+    include: ['tests/ui/**/*.test.ts'],
+    environment: 'happy-dom',
+    setupFiles: ['tests/ui/setup.ts']
+  }
 });

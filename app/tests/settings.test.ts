@@ -7,8 +7,76 @@ import { join } from 'node:path';
 import { defaultSettings, applyPreset } from '../src/shared/settings';
 import { SettingsStore } from '../src/main/settings/store';
 import { importLegacySettings } from '../src/main/settings/legacy';
+import { migrateSettings } from '../src/main/settings/migrate';
 
 describe('settings', () => {
+  it('defaults both JXL file-date options on, including for older saved settings', () => {
+    const {
+      copyOutputCreationTime: _created,
+      copyOutputModifiedTime: _modified,
+      ...old
+    } = defaultSettings();
+    expect(settingsSchema.parse(old)).toMatchObject({
+      copyOutputCreationTime: true,
+      copyOutputModifiedTime: true
+    });
+    expect(
+      settingsSchema.parse({ ...old, copyOutputCreationTime: false, copyOutputModifiedTime: false })
+    ).toMatchObject({ copyOutputCreationTime: false, copyOutputModifiedTime: false });
+  });
+  it('defaults JPEG handling to re-encode with lossless fallback without changing saved choices', () => {
+    const defaults = defaultSettings();
+    expect(defaults).toMatchObject({ forceVardct: true, jpegFallback: true });
+    expect(settingsSchema.parse({ ...defaults, forceVardct: false }).forceVardct).toBe(false);
+  });
+  it('defaults untagged sRGB assumptions on and preserves an explicit opt-out', () => {
+    const { assumeUntaggedSrgb: _missing, ...older } = defaultSettings();
+    expect(settingsSchema.parse(older).assumeUntaggedSrgb).toBe(true);
+    expect(settingsSchema.parse({ ...older, assumeUntaggedSrgb: false }).assumeUntaggedSrgb).toBe(
+      false
+    );
+  });
+  it('defaults new configurations to moving without changing saved or older choices', () => {
+    const defaults = defaultSettings();
+    expect(defaults.originalAction).toBe('move');
+    expect(settingsSchema.parse({ ...defaults, originalAction: 'keep' }).originalAction).toBe(
+      'keep'
+    );
+    const { originalAction: _action, ...older } = defaults;
+    expect(settingsSchema.parse(older).originalAction).toBe('keep');
+  });
+  it('defaults existing outputs to rename new while preserving saved choices', () => {
+    const defaults = defaultSettings();
+    expect(defaults.existingAction).toBe('rename-new');
+    expect(settingsSchema.parse({ ...defaults, existingAction: 'overwrite' }).existingAction).toBe(
+      'overwrite'
+    );
+  });
+  it('defaults protected originals to moving while retaining an explicitly saved choice', () => {
+    const defaults = defaultSettings();
+    expect(defaults.protectedOriginalAction).toBe('archive');
+    const { protectedOriginalAction: _action, ...older } = defaults;
+    expect(settingsSchema.parse(older).protectedOriginalAction).toBe('move');
+    expect(
+      settingsSchema.parse({ ...older, protectedOriginalAction: 'keep' }).protectedOriginalAction
+    ).toBe('keep');
+  });
+  it('migrates and persists the optional quality view without changing the distance target', async () => {
+    const { showQuality: _view, ...older } = { ...defaultSettings(), distance: 0.01 };
+    expect(settingsSchema.parse(older)).toMatchObject({ showQuality: false, distance: 0.01 });
+    expect(importLegacySettings(older, '')).toMatchObject({ showQuality: false, distance: 0.01 });
+    const directory = await mkdtemp(join(tmpdir(), 'jxl-quality-view-test-'));
+    try {
+      const file = join(directory, 'settings.json');
+      await new SettingsStore(file, '').save({ ...older, showQuality: true });
+      const reloaded = new SettingsStore(file, '');
+      await reloaded.load();
+      expect(reloaded.get()).toMatchObject({ showQuality: true, distance: 0.01 });
+      expect(JSON.parse(await readFile(file, 'utf8'))).not.toHaveProperty('quality');
+    } finally {
+      await removeTestDirectory(directory);
+    }
+  });
   it('defaults older settings to automatic depth and rejects unsupported output depths', () => {
     const { outputBitDepth: _depth, ...old } = defaultSettings();
     expect(settingsSchema.parse(old).outputBitDepth).toBe('auto');
@@ -31,7 +99,7 @@ describe('settings', () => {
     expect(applyPreset(settings, 'default')).toEqual(settings);
     const directory = await mkdtemp(join(tmpdir(), 'jxl-defaults-test-'));
     try {
-      const store = new SettingsStore(join(directory, 'settings.json'), 'encoder.exe');
+      const store = new SettingsStore(join(directory, 'settings.json'), 'encoder.exe', 2);
       await store.save(applyPreset(settings, 'lossless'));
       expect(await store.reset()).toEqual(settings);
     } finally {
@@ -156,4 +224,40 @@ describe('settings', () => {
       await removeTestDirectory(directory);
     }
   });
+});
+
+it('preserves legacy recycle archive placement while migrating existing settings', () => {
+  const {
+    protectedOriginalDestination: _destination,
+    protectedCustomSubfolder: _folder,
+    ...old
+  } = defaultSettings();
+  const archived = settingsSchema.parse(
+    migrateSettings({ ...old, originalAction: 'recycle', protectedOriginalAction: 'archive' })
+  );
+  expect(archived.protectedOriginalDestination).toBe('input');
+  const moved = settingsSchema.parse(
+    migrateSettings({ ...old, originalAction: 'recycle', protectedOriginalAction: 'move' })
+  );
+  expect(moved.protectedOriginalDestination).toBe('configured');
+  const explicit = settingsSchema.parse(
+    migrateSettings({
+      ...old,
+      originalAction: 'recycle',
+      protectedOriginalAction: 'archive',
+      protectedOriginalDestination: 'custom'
+    })
+  );
+  expect(explicit.protectedOriginalDestination).toBe('custom');
+});
+
+it('validates protected custom subfolders as single safe folder names', () => {
+  for (const name of ['../escape', 'bad/name', 'CON', 'trailing.', ''])
+    expect(
+      settingsSchema.safeParse({ ...defaultSettings(), protectedCustomSubfolder: name }).success
+    ).toBe(false);
+  expect(
+    settingsSchema.safeParse({ ...defaultSettings(), protectedCustomSubfolder: 'Protected files' })
+      .success
+  ).toBe(true);
 });

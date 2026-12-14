@@ -14,6 +14,15 @@ extraResources:
       - djxl.exe
       - avifdec.exe
       - jxlinfo.exe
+      - jxr-decode.exe
+      - exr-alpha.exe
+      - oiiotool.exe
+      - 7za.exe
+      - 7zip-LICENSE.txt
+      - openimageio-licenses/**
+      - openexr-licenses/**
+      - remove-original.exe
+      - remove-owned-temp.exe
       - '*.dll'
       - libjxl-licenses/**
       - libavif-LICENSE

@@ -1,15 +1,19 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
+  import NoLagTooltipTrigger from '../overlays/NoLagTooltipTrigger.svelte';
+  import type { TooltipContent } from '../overlays/no-lag-tooltip';
   const generatedId = $props.id();
   let {
     label,
     hint,
+    help,
     error,
     id = generatedId,
     children
   }: {
     label: string;
     hint?: string;
+    help?: TooltipContent;
     error?: string;
     id?: string;
     children: Snippet<
@@ -19,7 +23,10 @@
 </script>
 
 <div class="field">
-  <label for={id}>{label}</label>
+  <div class="field-label">
+    <label for={id}>{label}</label>
+    {#if help}<NoLagTooltipTrigger text={help} label={`About ${label}`} />{/if}
+  </div>
   {@render children({
     id,
     'aria-describedby': error ? `${id}-error` : hint ? `${id}-hint` : undefined,
@@ -43,6 +50,18 @@
   label {
     color: var(--text);
     font-size: 12px;
+  }
+  .field-label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .field:has(
+      :global(:is(input:disabled, textarea:disabled, select:disabled, button[role='combobox']:disabled))
+    )
+    .field-label
+    > label {
+    opacity: 0.5;
   }
   .hint,
   .error {

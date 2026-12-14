@@ -5,6 +5,8 @@ import { randomUUID } from 'node:crypto';
 import { defaultSettings } from '../../shared/settings';
 import type { Settings } from '../../shared/types';
 import { migrateSettings } from './migrate';
+import { availableParallelism } from 'node:os';
+import { recommendedJobCount } from '../../shared/cpu-recommendations';
 
 export class SettingsStore {
   private current: Settings;
@@ -12,9 +14,10 @@ export class SettingsStore {
   warning?: string;
   constructor(
     readonly file: string,
-    private readonly defaultEncoder: string
+    private readonly defaultEncoder: string,
+    private readonly recommendedJobs = recommendedJobCount(availableParallelism())
   ) {
-    this.current = defaultSettings(defaultEncoder);
+    this.current = { ...defaultSettings(defaultEncoder), maxJobs: this.recommendedJobs };
   }
   async load(): Promise<void> {
     try {
@@ -48,6 +51,6 @@ export class SettingsStore {
     return this.get();
   }
   reset(): Promise<Settings> {
-    return this.save(defaultSettings(this.defaultEncoder));
+    return this.save({ ...defaultSettings(this.defaultEncoder), maxJobs: this.recommendedJobs });
   }
 }

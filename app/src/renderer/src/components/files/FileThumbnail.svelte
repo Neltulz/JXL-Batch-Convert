@@ -1,18 +1,39 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { requestThumbnail } from '../../lib/thumbnails';
-  let { fileId, format }: { fileId: string; format: string } = $props();
+  import { requestThumbnail, validThumbnail } from '../../lib/thumbnails';
+  import type { ThumbnailPreview } from '../../../../shared/types';
+  import Spinner from '../ui/feedback/Spinner.svelte';
+  let {
+    fileId,
+    format,
+    refreshPreview,
+    onvisible
+  }: {
+    fileId: string;
+    format: string;
+    refreshPreview?: ThumbnailPreview | null;
+    onvisible?: () => void;
+  } = $props();
   let host: HTMLSpanElement;
   let source = $state<string | null>(null);
   let failed = $state(false);
+  let generation = 0;
+  $effect(() => {
+    if (validThumbnail(refreshPreview)) {
+      generation++;
+      source = refreshPreview.dataUrl;
+      failed = false;
+    }
+  });
   onMount(() => {
     let alive = true;
     let requested = false;
     async function load(): Promise<void> {
       if (requested) return;
       requested = true;
+      const started = generation;
       const result = await requestThumbnail(fileId);
-      if (alive) {
+      if (alive && started === generation) {
         source = result?.dataUrl ?? null;
         failed = !source;
       }
@@ -24,13 +45,17 @@
             (entries) => {
               if (entries.some((entry) => entry.isIntersecting)) {
                 observer?.disconnect();
+                onvisible?.();
                 void load();
               }
             },
             { rootMargin: '96px' }
           );
     if (observer) observer.observe(host);
-    else void load();
+    else {
+      onvisible?.();
+      void load();
+    }
     return () => {
       alive = false;
       observer?.disconnect();
@@ -42,7 +67,7 @@
   bind:this={host}
   class="thumbnail"
   aria-hidden="true"
-  title={failed ? 'Preview unavailable' : 'Display preview'}
+  data-preview={failed ? 'unavailable' : source ? 'ready' : 'pending'}
 >
   {#if source}<img
       src={source}
@@ -55,10 +80,11 @@
         failed = true;
       }}
     />
-  {:else}<svg viewBox="0 0 24 24">
+  {:else if failed}<svg viewBox="0 0 24 24">
       <path d="M4 4h16v16H4zM4 17l5-5 4 4 3-3 4 4" /><circle cx="15.5" cy="8.5" r="1.5" />
     </svg>
-    <span class="format">{format}</span>{/if}
+    <span class="format">{format}</span>
+  {:else}<Spinner label="Loading preview" size={24} />{/if}
 </span>
 
 <style>
@@ -83,6 +109,14 @@
     width: 100%;
     height: 100%;
     object-fit: cover;
+    background-color: color-mix(in srgb, var(--text) 22%, var(--bg));
+    background-image: conic-gradient(
+      color-mix(in srgb, var(--text) 38%, var(--bg)) 25%,
+      transparent 0 50%,
+      color-mix(in srgb, var(--text) 38%, var(--bg)) 0 75%,
+      transparent 0
+    );
+    background-size: 12px 12px;
   }
   svg {
     width: 25px;

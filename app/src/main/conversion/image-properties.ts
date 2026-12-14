@@ -1,11 +1,14 @@
 import { extname } from 'node:path';
 import { runTool } from './encoder';
 import { readPngMetadata } from './png-metadata';
+import { inspectJxr, jxrDecoder } from './jxr';
+import { rasterCoders } from '../../shared/formats';
+import { iffTool, inspectIff } from './iff';
 
 /** Detected source properties, not the precision of a decoded intermediate. */
 export interface ImageProperties {
   bitDepth?: number;
-  hdr?: 'PQ' | 'HLG';
+  hdr?: 'PQ' | 'HLG' | 'scRGB';
 }
 export interface ImageInspectionTools {
   avifDecoder?: string;
@@ -35,10 +38,10 @@ export function imagePropertyTag(info: ImageProperties = {}): string {
   const tags = [
     info.hdr ? `HDR-${info.hdr}` : '',
     Number.isInteger(info.bitDepth) && info.bitDepth! >= 10 && info.bitDepth! <= 64
-      ? `${info.bitDepth}bit`
+      ? `src-${info.bitDepth}bit`
       : ''
   ].filter(Boolean);
-  return tags.length ? ` (${tags.join(' ')})` : '';
+  return tags.length ? ` [${tags.join(' ')}]` : '';
 }
 export async function inspectImageProperties(
   file: string,
@@ -46,6 +49,14 @@ export async function inspectImageProperties(
   signal: AbortSignal
 ): Promise<ImageProperties> {
   const extension = extname(file).toLowerCase();
+  if (extension === '.iff' && tools.imageDecoder)
+    return { bitDepth: (await inspectIff(file, iffTool(tools.imageDecoder), signal)).depth };
+  // ImageMagick reports its working depth for EXR, not the source channel type.
+  if (extension === '.exr') return {};
+  if (['.jxr', '.wdp', '.hdp'].includes(extension) && tools.imageDecoder) {
+    const info = await inspectJxr(file, jxrDecoder(tools.imageDecoder), signal);
+    return { bitDepth: info.bitDepth, hdr: info.linear && !info.hasIcc ? 'scRGB' : undefined };
+  }
   if (extension === '.png' || extension === '.apng') {
     const metadata = await readPngMetadata(file);
     return properties(metadata.depth, metadata.transfer);
@@ -79,7 +90,7 @@ export async function inspectImageProperties(
         '-ping',
         '-format',
         extension === '.heic' || extension === '.heif' ? '%z|%[heic:cicp]' : '%z',
-        `${file}[0]`
+        `${rasterCoders[extension.slice(1)] ? `${rasterCoders[extension.slice(1)]}:` : ''}${file}[0]`
       ],
       signal
     );
@@ -87,7 +98,9 @@ export async function inspectImageProperties(
     const transfer = Number(cicp?.split('/')[1]);
     // ImageMagick's SUN coder reports its Q16 working precision even for
     // 24-bit RGB rasters (8 bits/channel). Do not label that as 16-bit source.
-    const sourceDepth = extension === '.ras' ? Math.min(Number(depth), 8) : Number(depth);
+    const sourceDepth = ['.ras', '.sun'].includes(extension)
+      ? Math.min(Number(depth), 8)
+      : Number(depth);
     return properties(sourceDepth, transfer);
   }
   throw new Error('No metadata inspector is available for this input format.');

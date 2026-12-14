@@ -3,6 +3,31 @@
   import { bytes } from '../lib/format';
   import Button from './ui/controls/Button.svelte';
   let { model }: { model: AppController } = $props();
+  let failedOnly = $state(false);
+  let copyIssuesOnly = $state(true);
+  let copyStatus = $state('');
+  let clearedResults = $state.raw<Record<string, (typeof model.results)[string]>>({});
+  async function copy(kind: 'short' | 'verbose'): Promise<void> {
+    try {
+      const limit = kind === 'short' ? 20 : 200;
+      const maxLength = kind === 'short' ? 500 : 4000;
+      await window.desktop.copyDiagnostics({
+        kind,
+        issuesOnly: copyIssuesOnly,
+        entries: model.logs
+          .filter(
+            ({ level }) =>
+              !copyIssuesOnly || ['error', 'warning', 'warn', 'needs-review'].includes(level)
+          )
+          .slice(-limit)
+          .map(({ level, message }) => ({ level, message: message.slice(0, maxLength) })),
+        ...(model.error ? { error: model.error.slice(0, 4000) } : {})
+      });
+      copyStatus = kind === 'short' ? 'Short log copied.' : 'Verbose diagnostics copied.';
+    } catch (error) {
+      copyStatus = `Could not copy: ${error instanceof Error ? error.message : 'unknown error'}`;
+    }
+  }
 </script>
 
 <section class="panel log-panel">
@@ -12,21 +37,76 @@
       onclick={() => {
         model.logs = [];
         model.summary = null;
+        clearedResults = { ...model.results };
+        copyStatus = '';
       }}
     >
       Clear log
     </Button>
+    <Button onclick={() => copy('short')}>Copy short log</Button>
+    <Button onclick={() => copy('verbose')} tooltip="Includes settings and local paths">
+      Copy diagnostics
+    </Button>
+    <label class="copy-filter">
+      <input type="checkbox" bind:checked={copyIssuesOnly} /> Copy warnings and errors only
+    </label>
+    <Button
+      class="log-filter"
+      onclick={() => {
+        failedOnly = !failedOnly;
+      }}
+    >
+      {failedOnly ? 'Show all' : 'Show failures'}
+    </Button>
+    {#if Object.keys(model.statuses).length}<Button onclick={() => model.exportResults()}>
+        Export results…
+      </Button>{/if}
+    {#if !model.running && Object.values(model.statuses).some( (status) => ['error', 'needs-review', 'reviewed'].includes(status) )}
+      <Button onclick={() => model.start(true)}>Retry failed / reviewed</Button>
+    {/if}
   </div>
+  {#if copyStatus}<p class="copy-status" role="status">{copyStatus}</p>{/if}
   <div class="entries" role="log" aria-live="polite" aria-relevant="additions">
     {#if !model.logs.length}<p class="hint">
         Conversion results and encoder messages will appear here.
       </p>{/if}
-    {#each model.logs as entry (entry.id)}<pre class={entry.level}>{entry.message}</pre>{/each}
+    {#each model.logs.filter((entry) => !failedOnly || ['error', 'warning', 'needs-review'].includes(entry.level)) as entry (entry.id)}<pre
+        class={entry.level}>{entry.message}</pre>{/each}
+    {#each Object.entries(model.results) as [fileId, result] (fileId)}
+      {#if clearedResults[fileId] !== result}
+        {#if ['error', 'needs-review'].includes(result.status) && model.files.some((file) => file.id === fileId && ['.exr', '.iff'].includes(file.extension.toLowerCase()))}
+          <div class="issue-action">
+            <span>
+              {result.name}: {model.statuses[fileId] === 'reviewed'
+                ? 'Settings selected — ready to retry.'
+                : result.message ||
+                  (result.status === 'needs-review' ? 'Needs review' : 'Conversion issue')}
+            </span>
+            <Button
+              disabled={model.statuses[fileId] === 'running'}
+              onclick={() => model.openSourceReview(fileId)}
+            >
+              Review source…
+            </Button>
+          </div>
+        {/if}
+        {#if (!failedOnly || result.status === 'error') && result.status === 'success'}<div>
+            <span>
+              {result.name}: {bytes(result.inputBytes ?? 0)} → {bytes(result.outputBytes ?? 0)}
+            </span>
+            <Button onclick={() => model.perform(() => window.desktop.revealOutput(fileId))}>
+              Show output
+            </Button>
+          </div>{/if}
+      {/if}
+    {/each}
   </div>
   {#if model.summary}<div class="summary">
       <strong>{model.summary.cancelled ? 'Stopped' : 'Batch complete'}</strong><span>
         {model.summary.succeeded} converted · {model.summary.failed} failed · {model.summary
           .skipped} skipped
+        {#if model.summary.needsReview}
+          · {model.summary.needsReview} needs review{/if}
       </span><span>
         {bytes(model.summary.inputBytes)} → {bytes(model.summary.outputBytes)} · {(
           model.summary.elapsedMs / 1000
@@ -45,11 +125,39 @@
     border: 0;
     border-radius: 0;
   }
+  .copy-status {
+    margin: 0;
+    padding: 0 16px 8px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .issue-action {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-block: 10px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+  }
+  .panel-heading {
+    flex-wrap: wrap;
+  }
+  .copy-filter {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+  }
   .entries {
     flex: 1;
     overflow: auto;
     min-height: 0;
     padding: 0 16px 16px;
+  }
+  :global(.log-filter) {
+    min-width: 10em;
   }
   pre {
     white-space: pre-wrap;
@@ -71,6 +179,12 @@
   .skipped,
   .cancelled {
     color: var(--muted);
+  }
+  .needs-review {
+    color: var(--warning, #d29922);
+  }
+  .warning {
+    color: var(--warning, #d29922);
   }
   .summary {
     display: grid;

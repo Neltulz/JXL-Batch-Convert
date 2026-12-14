@@ -1,8 +1,18 @@
 /** Rename retired presets without changing saved quality or other preferences. */
 export function migrateSettings(value: unknown): unknown {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
-  const settings = value as Record<string, unknown>;
-  if (settings.preset !== 'hdr-lossless' && settings.preset !== 'hdr-balanced') return value;
+  const input = value as Record<string, unknown>;
+  const settings =
+    input.protectedOriginalDestination === undefined
+      ? {
+          ...input,
+          protectedOriginalDestination:
+            input.originalAction === 'recycle' && input.protectedOriginalAction === 'archive'
+              ? 'input'
+              : 'configured'
+        }
+      : input;
+  if (settings.preset !== 'hdr-lossless' && settings.preset !== 'hdr-balanced') return settings;
   const matchesLossless =
     settings.preset === 'hdr-lossless' &&
     settings.distance === 0 &&

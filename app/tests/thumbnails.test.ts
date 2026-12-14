@@ -29,11 +29,15 @@ function service(
   inputs: InputFile[],
   render: (file: InputFile, signal: AbortSignal) => Promise<ThumbnailPreview>
 ): ThumbnailService {
-  const result = new ThumbnailService((id) => {
-    const file = inputs.find((item) => item.id === id);
-    if (!file) throw new Error('Unknown catalog ID');
-    return file;
-  }, render);
+  const result = new ThumbnailService(
+    (id) => {
+      const file = inputs.find((item) => item.id === id);
+      if (!file) throw new Error('Unknown catalog ID');
+      return file;
+    },
+    render,
+    2
+  );
   services.push(result);
   return result;
 }
@@ -83,4 +87,41 @@ it('keeps preview failures separate from conversion and caches a temporary fallb
   expect(await thumbnails.get('0')).toBeNull();
   expect(await thumbnails.get('0')).toBeNull();
   expect(render).toHaveBeenCalledOnce();
+});
+it('shares the thumbnail and controlled failure without decoding a second time', async () => {
+  const inputs = await files();
+  const render = vi.fn().mockRejectedValue(new Error('private decoder stderr C:\\secrets'));
+  const thumbnails = service(inputs, render);
+  const [thumbnail, result] = await Promise.all([thumbnails.get('0'), thumbnails.getResult('0')]);
+  expect(thumbnail).toBeNull();
+  expect(result).toEqual({
+    value: null,
+    error: 'Preview unavailable: the image could not be read by the decoder.'
+  });
+  expect(render).toHaveBeenCalledOnce();
+});
+it('quiesces active and queued source reads before the original is handled, then invalidates cached facts', async () => {
+  const inputs = await files(3);
+  const render = vi.fn(
+    (_file: InputFile, signal: AbortSignal) =>
+      new Promise<ThumbnailPreview>((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new Error('Stopped')), { once: true });
+      })
+  );
+  const thumbnails = service(inputs, render);
+  const active = thumbnails.getResult('0');
+  const second = thumbnails.getResult('1');
+  await vi.waitFor(() => expect(render).toHaveBeenCalledTimes(2));
+  const queued = thumbnails.getResult('2');
+  const releaseQueued = await thumbnails.quiesce('2');
+  expect((await queued).error).toContain('paused');
+  const releaseActive = await thumbnails.quiesce('0');
+  expect((await active).error).toContain('paused');
+  expect((await thumbnails.getResult('0')).error).toContain('paused');
+  render.mockResolvedValue(preview);
+  releaseActive();
+  releaseQueued();
+  expect(await thumbnails.get('0')).toEqual(preview);
+  thumbnails.dispose();
+  await second;
 });

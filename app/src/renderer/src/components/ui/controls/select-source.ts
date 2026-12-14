@@ -3,6 +3,7 @@ export interface SelectChoice {
   value: string;
   label: string;
   disabled: boolean;
+  warning?: boolean;
   group?: string;
 }
 /** Read the native source so option snippets, optgroups and forms keep working. */
@@ -19,6 +20,7 @@ export function observeSelect(
           value: option.value,
           label: option.getAttribute('label') ?? option.textContent?.trim() ?? '',
           disabled: option.disabled || !!group?.disabled,
+          warning: option.hasAttribute('data-warning'),
           group: group?.label
         };
       }),

@@ -5,6 +5,7 @@ import { SettingsStore } from './settings/store';
 import { BatchService } from './conversion/batch';
 import { createWindow, loadWindow } from './window/create';
 import { registerIpc } from './ipc/register';
+import { cleanupTemporaryDirectories } from './conversion/temporary-directory';
 
 app.setName('JXL Batch Convert');
 if (!app.requestSingleInstanceLock()) app.quit();
@@ -12,6 +13,7 @@ else {
   void app
     .whenReady()
     .then(async () => {
+      await cleanupTemporaryDirectories();
       const bin = app.isPackaged
         ? join(process.resourcesPath, 'bin')
         : join(app.getAppPath(), 'bin');

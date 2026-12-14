@@ -46,12 +46,14 @@ it('renders a three-line card with a thumbnail and keeps selection/removal separ
   expect(card.querySelector('.metadata')!.textContent).toContain('Queued');
   expect(card.querySelector('.folder')!.textContent).toBe('E:\\images');
   expect(getThumbnail).not.toHaveBeenCalled();
+  expect(card.querySelector('[data-preview="pending"] .spinner')).not.toBeNull();
   flushSync(() => visible[0]());
   await vi.waitFor(() => {
     flushSync();
     expect(card.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,preview');
   });
   expect(getThumbnail).toHaveBeenCalledExactlyOnceWith('image-id');
+  expect(card.querySelector('.spinner')).toBeNull();
   flushSync(() => card.querySelector<HTMLButtonElement>('.file-select')!.click());
   expect(model.selectedId).toBe('image-id');
   expect(card.querySelector('.file-select')!.getAttribute('aria-pressed')).toBe('true');
@@ -81,9 +83,27 @@ it('shows a format placeholder when thumbnail generation fails', async () => {
   flushSync(() => visible[0]());
   await vi.waitFor(() => {
     flushSync();
-    expect(root.querySelector('[title="Preview unavailable"]')).not.toBeNull();
+    expect(root.querySelector('[data-preview="unavailable"]')).not.toBeNull();
   });
   expect(root.querySelector('img')).toBeNull();
+  expect(root.querySelector('.spinner')).toBeNull();
   expect(root.querySelector('.format')!.textContent).toBe('JXL');
   expect(model.error).toBe('');
+});
+
+it('shows archived interrupted and pending file paths for review', () => {
+  const model = new AppController();
+  model.archivedQueues = [
+    {
+      path: 'archive.json',
+      files: [
+        { path: 'interrupted.png', state: 'active' },
+        { path: 'pending.png', state: 'pending' }
+      ]
+    }
+  ];
+  const root = render(FileQueue, { model });
+  expect(root.textContent).toContain('Archived batch records (1)');
+  expect(root.textContent).toContain('Interrupted; review before retrying: interrupted.png');
+  expect(root.textContent).toContain('Not started: pending.png');
 });

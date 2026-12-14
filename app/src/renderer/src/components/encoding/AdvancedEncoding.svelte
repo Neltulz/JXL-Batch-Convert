@@ -1,0 +1,389 @@
+<script lang="ts">
+  import type { Settings } from '../../../../shared/types';
+  import { defaultSettings } from '../../../../shared/settings';
+  import { settingsGroupReset } from '../../../../shared/settings-group-reset';
+  import { Checkbox, NumberInput, Select } from '../ui/controls';
+  import SliderField from '../ui/controls/SliderField.svelte';
+  import ResetIcon from '../ui/controls/ResetIcon.svelte';
+  import { ResponsiveField } from '../ui/layout';
+  import SettingsGroup from '../ui/layout/SettingsGroup.svelte';
+  import SettingsRow from '../ui/layout/SettingsRow.svelte';
+  import NoLagTooltipTrigger from '../ui/overlays/NoLagTooltipTrigger.svelte';
+  import { advancedHelp } from './advanced-help';
+  import { distanceColor } from './quality-slider';
+  let {
+    settings,
+    onlyJpegTranscode,
+    noAlphaInputs,
+    unsupported,
+    update,
+    updateNumber
+  }: {
+    settings: Settings;
+    open?: boolean;
+    onopenchange?: (open: boolean) => void;
+    onlyJpegTranscode: boolean;
+    noAlphaInputs: boolean;
+    unsupported: (option: string) => boolean;
+    update: (patch: Partial<Settings>) => void;
+    updateNumber: (
+      key: 'noiseIso' | 'fasterDecoding' | 'alphaDistance',
+      input: HTMLInputElement
+    ) => void;
+  } = $props();
+  const defaults = defaultSettings();
+  function jpegMode(value: Settings): 'transcode' | 'fallback' | 'encode' {
+    return !value.forceVardct && value.outputBitDepth === 'auto'
+      ? 'transcode'
+      : value.jpegFallback && value.outputBitDepth === 'auto' && value.distance > 0
+        ? 'fallback'
+        : 'encode';
+  }
+</script>
+
+<div class="checks">
+  <SettingsGroup
+    title="Encoding and source color"
+    onreset={settingsGroupReset(
+      settings,
+      defaults,
+      [
+        'mathMode',
+        'iffColor',
+        'exrAssumeSrgb',
+        'assumeUntaggedSrgb',
+        'forceVardct',
+        'jpegFallback'
+      ],
+      update
+    )}
+  >
+    <SettingsRow>
+      <ResponsiveField
+        label="Encoding mode"
+        help={advancedHelp.mode}
+        helpLabel="About encoding mode"
+        onreset={settings.mathMode !== defaults.mathMode
+          ? () => update({ mathMode: defaults.mathMode })
+          : undefined}
+        resetDisabled={onlyJpegTranscode}
+      >
+        {#snippet children(attributes)}<Select
+            {...attributes}
+            fitOptions
+            disabled={onlyJpegTranscode}
+            value={settings.mathMode}
+            onchange={(event) =>
+              update({
+                mathMode: event.currentTarget.value as Settings['mathMode'],
+                noise: false
+              })}
+          >
+            <option value="vardct">VarDCT</option><option value="modular">Modular</option>
+          </Select>{/snippet}
+      </ResponsiveField>
+    </SettingsRow>
+    <SettingsRow>
+      <ResponsiveField
+        label="IFF source color"
+        helpLabel="About IFF source color"
+        onreset={settings.iffColor !== defaults.iffColor
+          ? () => update({ iffColor: defaults.iffColor })
+          : undefined}
+        help={{
+          heading: 'IFF source color',
+          text: 'Maya IFF does not reliably identify its color space. Choose the source interpretation; the wrong choice changes the meaning of its colors.'
+        }}
+      >
+        {#snippet children(attributes)}<Select
+            {...attributes}
+            fitOptions
+            value={settings.iffColor}
+            onchange={(event) =>
+              update({ iffColor: event.currentTarget.value as Settings['iffColor'] })}
+          >
+            <option value="unknown">Auto — review when needed</option>
+            <option value="srgb">sRGB</option>
+            <option value="linear-srgb">Linear sRGB</option>
+            <option value="acescg">ACEScg (linear AP1)</option>
+          </Select>{/snippet}
+      </ResponsiveField>
+    </SettingsRow>
+    <SettingsRow>
+      <ResponsiveField
+        label="Untagged EXR color"
+        helpLabel="About untagged EXR color"
+        help={advancedHelp.exr}
+        onreset={settings.exrAssumeSrgb !== defaults.exrAssumeSrgb
+          ? () => update({ exrAssumeSrgb: defaults.exrAssumeSrgb })
+          : undefined}
+      >
+        {#snippet children(attributes)}<Select
+            {...attributes}
+            fitOptions
+            value={settings.exrAssumeSrgb ? 'linear-srgb' : 'review'}
+            onchange={(event) =>
+              update({ exrAssumeSrgb: event.currentTarget.value === 'linear-srgb' })}
+          >
+            <option value="review">Auto — review when needed</option>
+            <option value="linear-srgb">Assume linear sRGB</option>
+          </Select>{/snippet}
+      </ResponsiveField>
+    </SettingsRow>
+    <SettingsRow>
+      <ResponsiveField
+        label="Assume untagged images are sRGB"
+        helpLabel="About untagged image color"
+        help={{
+          heading: 'Untagged image color',
+          text: 'Assume sRGB for untagged PNG and JFIF JPEG images. EXR and IFF use their own source color settings. The original is preserved when this assumption is used.'
+        }}
+        onreset={settings.assumeUntaggedSrgb !== defaults.assumeUntaggedSrgb
+          ? () => update({ assumeUntaggedSrgb: defaults.assumeUntaggedSrgb })
+          : undefined}
+      >
+        {#snippet children(attributes)}<Checkbox
+            {...attributes}
+            label=""
+            checked={settings.assumeUntaggedSrgb}
+            oncheckedchange={(assumeUntaggedSrgb) => update({ assumeUntaggedSrgb })}
+          />{/snippet}
+      </ResponsiveField>
+    </SettingsRow>
+    <SettingsRow>
+      <ResponsiveField
+        label="JPEG handling"
+        help={advancedHelp.jpeg}
+        helpLabel="About JPEG handling"
+        onreset={jpegMode(settings) !==
+        jpegMode({
+          ...defaults,
+          outputBitDepth: settings.outputBitDepth,
+          distance: settings.distance
+        })
+          ? () => update({ forceVardct: defaults.forceVardct, jpegFallback: defaults.jpegFallback })
+          : undefined}
+      >
+        {#snippet children(attributes)}<Select
+            {...attributes}
+            fitOptions
+            value={jpegMode(settings)}
+            onchange={(event) =>
+              update({
+                forceVardct: event.currentTarget.value !== 'transcode',
+                jpegFallback: event.currentTarget.value === 'fallback'
+              })}
+          >
+            <option value="transcode" disabled={settings.outputBitDepth !== 'auto'}>
+              Lossless JPEG transcode
+            </option>
+            <option value="encode">Re-encode pixels</option>
+            <option
+              value="fallback"
+              disabled={settings.outputBitDepth !== 'auto' || settings.distance === 0}
+            >
+              Re-encode with lossless fallback
+            </option>
+          </Select>{/snippet}
+      </ResponsiveField>
+    </SettingsRow>
+  </SettingsGroup>
+  <SettingsGroup
+    title="Progressive rendering and performance"
+    onreset={settingsGroupReset(
+      settings,
+      defaults,
+      ['progressive', 'groupOrder', 'fasterDecoding', 'buffering'],
+      update
+    )}
+  >
+    <SettingsRow>
+      <div class="help-row">
+        <Checkbox
+          label="Progressive rendering"
+          disabled={onlyJpegTranscode}
+          checked={settings.progressive}
+          oncheckedchange={(progressive) => update({ progressive })}
+        /><NoLagTooltipTrigger
+          label="About progressive rendering"
+          text={advancedHelp.progressive}
+        />
+        {#if settings.progressive !== defaults.progressive}<ResetIcon
+            label="Progressive rendering"
+            disabled={onlyJpegTranscode}
+            onreset={() => update({ progressive: defaults.progressive })}
+          />{/if}
+      </div>
+    </SettingsRow>
+    {#if settings.progressive}<SettingsRow>
+        <ResponsiveField
+          label="Progressive loading order"
+          help={advancedHelp.order}
+          helpLabel="About progressive loading order"
+          onreset={settings.groupOrder !== defaults.groupOrder
+            ? () => update({ groupOrder: defaults.groupOrder })
+            : undefined}
+          resetDisabled={onlyJpegTranscode || unsupported('--group_order')}
+        >
+          {#snippet children(attributes)}<Select
+              {...attributes}
+              fitOptions
+              disabled={onlyJpegTranscode || !settings.progressive || unsupported('--group_order')}
+              value={settings.groupOrder}
+              onchange={(event) =>
+                update({ groupOrder: event.currentTarget.value as Settings['groupOrder'] })}
+            >
+              <option value="auto">Encoder default</option><option value="scanline">
+                Scanline
+              </option><option value="center">Center first</option>
+            </Select>{/snippet}
+        </ResponsiveField>
+      </SettingsRow>{/if}
+    <SettingsRow>
+      <SliderField
+        horizontal
+        quietInput
+        showLabelReset
+        label="Faster decoding (0–4)"
+        help={advancedHelp.faster}
+        disabled={onlyJpegTranscode || unsupported('--faster_decoding')}
+        min={0}
+        max={4}
+        step={1}
+        value={settings.fasterDecoding}
+        resetValue={0}
+        onvaluechange={(fasterDecoding) => update({ fasterDecoding })}
+      />
+    </SettingsRow>
+    <SettingsRow>
+      <ResponsiveField
+        label="Encoder input buffering"
+        help={advancedHelp.buffering}
+        onreset={settings.buffering !== defaults.buffering
+          ? () => update({ buffering: defaults.buffering })
+          : undefined}
+        resetDisabled={onlyJpegTranscode || unsupported('--buffering')}
+      >
+        {#snippet children(attributes)}<Select
+            {...attributes}
+            fitOptions
+            disabled={onlyJpegTranscode || unsupported('--buffering')}
+            value={settings.buffering}
+            onchange={(event) =>
+              update({ buffering: event.currentTarget.value as Settings['buffering'] })}
+          >
+            <option value="auto">Auto</option><option value="full">Full image</option><option
+              value="streaming"
+            >
+              Streaming
+            </option>
+          </Select>{/snippet}
+      </ResponsiveField>
+    </SettingsRow>
+  </SettingsGroup>
+  <SettingsGroup
+    title="Transparency"
+    onreset={settingsGroupReset(settings, defaults, ['alphaDistance', 'keepInvisible'], update)}
+  >
+    <SettingsRow>
+      <SliderField
+        horizontal
+        quietInput
+        showLabelReset
+        label="Alpha distance (0–25)"
+        help={advancedHelp.alpha}
+        colorForValue={distanceColor}
+        disabled={noAlphaInputs || unsupported('--alpha_distance')}
+        min={0}
+        max={25}
+        step={0.1}
+        value={settings.alphaDistance}
+        resetValue={defaults.alphaDistance}
+        onvaluechange={(alphaDistance) => update({ alphaDistance })}
+      />
+    </SettingsRow>
+    <SettingsRow>
+      <div class="help-row">
+        <Checkbox
+          label="Preserve RGB beneath fully transparent pixels"
+          disabled={noAlphaInputs || unsupported('--keep_invisible')}
+          checked={settings.keepInvisible}
+          oncheckedchange={(keepInvisible) => update({ keepInvisible })}
+        /><NoLagTooltipTrigger
+          label="About colors under transparency"
+          text={advancedHelp.invisible}
+        />
+        {#if settings.keepInvisible !== defaults.keepInvisible}<ResetIcon
+            label="Preserve RGB beneath fully transparent pixels"
+            disabled={noAlphaInputs || unsupported('--keep_invisible')}
+            onreset={() => update({ keepInvisible: defaults.keepInvisible })}
+          />{/if}
+      </div>
+    </SettingsRow>
+  </SettingsGroup>
+  <SettingsGroup
+    title="Noise"
+    onreset={settingsGroupReset(settings, defaults, ['noise', 'noiseIso'], update)}
+  >
+    <SettingsRow>
+      <div class="noise">
+        <Checkbox
+          label="Photon noise synthesis"
+          disabled={onlyJpegTranscode || settings.mathMode === 'modular' || settings.distance === 0}
+          checked={settings.noise}
+          oncheckedchange={(noise) => update({ noise })}
+        />
+        <NoLagTooltipTrigger label="About photon noise synthesis" text={advancedHelp.noise} />
+        {#if settings.noise !== defaults.noise}<ResetIcon
+            label="Photon noise synthesis"
+            disabled={onlyJpegTranscode ||
+              settings.mathMode === 'modular' ||
+              settings.distance === 0}
+            onreset={() => update({ noise: defaults.noise })}
+          />{/if}
+      </div>
+    </SettingsRow>
+    {#if settings.noise}<SettingsRow>
+        <ResponsiveField
+          label="ISO"
+          help={advancedHelp.iso}
+          helpLabel="About noise ISO"
+          onreset={settings.noiseIso !== defaults.noiseIso
+            ? () => update({ noiseIso: defaults.noiseIso })
+            : undefined}
+          resetDisabled={onlyJpegTranscode || !settings.noise}
+        >
+          {#snippet children(attributes)}<NumberInput
+              {...attributes}
+              min={0}
+              max={100000}
+              disabled={onlyJpegTranscode || !settings.noise}
+              value={settings.noiseIso}
+              required
+              resetValue={defaults.noiseIso}
+              onchange={(event) => updateNumber('noiseIso', event.currentTarget)}
+            />{/snippet}
+        </ResponsiveField>
+      </SettingsRow>{/if}
+  </SettingsGroup>
+</div>
+
+<style>
+  .checks {
+    display: grid;
+    gap: 8px;
+    margin-top: 0;
+  }
+  .noise {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  .help-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+</style>

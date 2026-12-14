@@ -32,6 +32,19 @@ for (const tool of [
   'djxl.exe',
   'avifdec.exe',
   'jxlinfo.exe',
+  'jxr-decode.exe',
+  'exr-alpha.exe',
+  'oiiotool.exe',
+  '7za.exe',
+  '7zip-LICENSE.txt',
+  'openimageio-licenses/openimageio.txt',
+  'openexr-licenses/openexr.txt',
+  'openexr-licenses/imath.txt',
+  'openexr-licenses/libdeflate.txt',
+  'openexr-licenses/openjph.txt',
+  'openexr-licenses/zstd.txt',
+  'remove-original.exe',
+  'remove-owned-temp.exe',
   'imagemagick/magick.exe'
 ]) {
   const hash = async (file) =>

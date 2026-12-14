@@ -1,6 +1,7 @@
 <script lang="ts">
   import Spinner from '../feedback/Spinner.svelte';
   import type { ButtonProps } from './types';
+  import { noLagTooltip } from '../overlays/no-lag-tooltip';
   let {
     children,
     variant = 'default',
@@ -11,6 +12,7 @@
     type = 'button',
     class: className,
     element = $bindable(),
+    tooltip,
     ...attributes
   }: ButtonProps = $props();
 </script>
@@ -18,6 +20,7 @@
 <button
   bind:this={element}
   {...attributes}
+  use:noLagTooltip={tooltip}
   {type}
   disabled={disabled || busy}
   aria-busy={busy || undefined}

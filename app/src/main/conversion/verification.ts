@@ -15,8 +15,12 @@ export async function verifyHighDepthOutput(
     throw new Error('JXL verification failed: PQ transfer function was lost.');
   if (metadata.transfer === 18 && !/Transfer function:\s*HLG\b/i.test(info))
     throw new Error('JXL verification failed: HLG transfer function was lost.');
-  if ([16, 18].includes(metadata.transfer ?? 0) && !/Primaries:\s*Rec\.2100/i.test(info))
-    throw new Error('JXL verification failed: BT.2020 primaries were lost.');
+  if ([16, 18].includes(metadata.transfer ?? 0)) {
+    if (!/Primaries:\s*Rec\.2100/i.test(info))
+      throw new Error('JXL verification failed: BT.2020 primaries were lost.');
+    if (!/White point:\s*D65\b/i.test(info))
+      throw new Error('JXL verification failed: D65 white point was lost.');
+  }
 }
 
 function assertBitDepth(info: string, expected: number): void {

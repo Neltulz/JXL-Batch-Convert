@@ -42,6 +42,34 @@ export const rasterCoders: Record<string, string> = {
   xbm: 'XBM',
   xpm: 'XPM',
   sgi: 'SGI',
-  ras: 'SUN'
+  rgb: 'SGI',
+  rgba: 'SGI',
+  bw: 'SGI',
+  ras: 'SUN',
+  sun: 'SUN',
+  ff: 'FARBFELD',
+  farbfeld: 'FARBFELD',
+  dcx: 'DCX',
+  pict: 'PICT',
+  pct: 'PICT',
+  six: 'SIXEL',
+  sixel: 'SIXEL',
+  wbmp: 'WBMP',
+  otb: 'OTB',
+  mtv: 'MTV',
+  palm: 'PALM',
+  pdb: 'PDB',
+  cal: 'CALS',
+  cals: 'CALS',
+  mng: 'MNG'
 };
-export const imageExtensions = ['avif', ...directExtensions, ...Object.keys(rasterCoders)];
+export const imageExtensions = [
+  'iff',
+  'exr',
+  'avif',
+  'jxr',
+  'wdp',
+  'hdp',
+  ...directExtensions,
+  ...Object.keys(rasterCoders)
+];

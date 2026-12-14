@@ -3,7 +3,7 @@
   let {
     children,
     tone = 'neutral'
-  }: { children: Snippet; tone?: 'neutral' | 'success' | 'danger' | 'info' } = $props();
+  }: { children: Snippet; tone?: 'neutral' | 'success' | 'danger' | 'info' | 'warning' } = $props();
 </script>
 
 <span class={['badge', tone]}>{@render children()}</span>
@@ -28,5 +28,8 @@
   }
   .info {
     color: var(--accent-secondary);
+  }
+  .warning {
+    color: var(--warning, #d29922);
   }
 </style>

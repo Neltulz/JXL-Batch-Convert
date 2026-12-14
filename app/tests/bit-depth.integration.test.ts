@@ -68,10 +68,12 @@ describe.skipIf(
               type: 'finished',
               summary: { succeeded: 1, failed: 0 }
             });
-            const output = join(
-              outputDir,
-              `source (HDR-${transfer === 16 ? 'PQ' : 'HLG'} 10bit).jxl`
+            const success = events.find(
+              (event) => event.type === 'file' && event.status === 'success'
             );
+            if (!success || success.type !== 'file' || !success.outputPath)
+              throw new Error('Missing output');
+            const output = success.outputPath;
             const info = await runTool(tools.inspector, ['-v', output], signal);
             expect(info.stdout).toMatch(new RegExp(`\\b${outputBitDepth}-bit`));
             expect(info.stdout).toContain(`Transfer function: ${transfer === 16 ? 'PQ' : 'HLG'}`);

@@ -14,6 +14,10 @@ These rules apply to all agents working in this repository and its subdirectorie
 - Keep conversion and path logic independent of Electron so it can be tested through terminal commands without launching or controlling a GUI.
 - Derive the displayed program version from package metadata through the main process; do not hardcode a separate version in the titlebar.
 
+## Tooltips
+
+- Prefer the shared NoLag tooltip components and actions for explanatory hover and focus help. Do not use HTML `title` attributes for tooltips; retain accessible names and keyboard access.
+
 ## No screen control or device access
 
 - Do not take control of the user's screen, desktop, mouse, keyboard, browser, or application windows. Do not use computer-use tools, remote desktop tools, UI automation, simulated input, or equivalent mechanisms.

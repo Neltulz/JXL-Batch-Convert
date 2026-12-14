@@ -14,10 +14,12 @@
   let {
     value = $bindable(''),
     options = [],
+    fitOptions = false,
     children,
     onchange,
     onvaluechange,
     disabled = false,
+    open = $bindable(false),
     id = generatedId,
     class: className,
     style,
@@ -32,15 +34,16 @@
   }: Omit<HTMLSelectAttributes, 'value' | 'multiple' | 'children'> & {
     value?: string;
     options?: readonly SelectOption[];
+    fitOptions?: boolean;
     children?: Snippet;
     onvaluechange?: (value: string) => void;
+    open?: boolean;
   } = $props();
   let native = $state<HTMLSelectElement>();
   let trigger = $state<HTMLButtonElement>();
   let popup = $state<HTMLDivElement>();
   let choices = $state<SelectChoice[]>([]);
   let inheritedDisabled = $state(false);
-  let open = $state(false);
   let active = $state(-1);
   let search = '';
   let timer: ReturnType<typeof setTimeout>;
@@ -147,9 +150,15 @@
 
 <div
   class={['select-host', className]}
+  class:fit-options={fitOptions}
   {style}
   use:dismissLayer={{ enabled: open, ondismiss: (reason) => close(reason === 'escape') }}
 >
+  {#if fitOptions}
+    <span class="option-sizer" aria-hidden="true">
+      {#each choices as choice}<span>{choice.label}{choice.warning ? ' ⚠' : ''}</span>{/each}
+    </span>
+  {/if}
   <button
     bind:this={trigger}
     {id}
@@ -242,6 +251,31 @@
     display: inline-block;
     min-width: 0;
     vertical-align: middle;
+  }
+  .select-host.fit-options {
+    display: inline-grid;
+    grid-template-columns: minmax(0, 1fr);
+    width: max-content;
+    max-width: 100%;
+  }
+  .fit-options .ui-select,
+  .option-sizer {
+    grid-area: 1 / 1;
+  }
+  .option-sizer {
+    display: grid;
+    max-width: 100%;
+    overflow: hidden;
+    visibility: hidden;
+    pointer-events: none;
+    white-space: nowrap;
+    width: max-content;
+    padding: 0 57px 0 11px;
+    box-sizing: border-box;
+    font: inherit;
+  }
+  .option-sizer span {
+    grid-area: 1 / 1;
   }
   .ui-select {
     display: flex;

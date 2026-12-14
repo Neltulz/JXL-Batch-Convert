@@ -20,7 +20,6 @@
 <span class="input-actions">
   {#if onclear}<IconButton
       label="Clear value"
-      title="Clear value"
       size="sm"
       disabled={disabled || empty}
       onclick={onclear}
@@ -29,7 +28,7 @@
     </IconButton>{/if}
   {#if onreset}<IconButton
       label="Reset to default"
-      title={resetLabel}
+      tooltip={resetLabel}
       size="sm"
       disabled={disabled || unchanged}
       onclick={onreset}

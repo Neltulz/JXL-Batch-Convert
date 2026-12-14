@@ -20,6 +20,15 @@
             void model.addFiles();
           }
         },
+        {
+          kind: 'item',
+          id: 'folder',
+          label: 'Add folder...',
+          disabled: model.running || !model.ready || model.scanning,
+          action: () => {
+            void model.addFolder();
+          }
+        },
         { kind: 'separator', id: 'file-input-separator' },
         {
           kind: 'item',
@@ -81,6 +90,25 @@
       items: [
         {
           kind: 'item',
+          id: 'zoom-in',
+          label: 'Zoom in (Ctrl + +)',
+          action: () => model.stepZoom(1)
+        },
+        {
+          kind: 'item',
+          id: 'zoom-out',
+          label: 'Zoom out (Ctrl + -)',
+          action: () => model.stepZoom(-1)
+        },
+        {
+          kind: 'item',
+          id: 'zoom-reset',
+          label: `Actual size (${model.settings.zoomPercent}%) (Ctrl + 0)`,
+          action: () => model.setZoom(100)
+        },
+        { kind: 'separator', id: 'zoom-separator' },
+        {
+          kind: 'item',
           id: 'theme',
           label: 'Theme',
           children: (['dark', 'light', 'system'] as Theme[]).map((theme) => ({
@@ -110,7 +138,7 @@
   ]);
 </script>
 
-<MenuBar {menus} />
+<MenuBar {menus} compact />
 {#if about}<AboutDialog
     info={model.info}
     onclose={() => {

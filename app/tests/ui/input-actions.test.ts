@@ -52,7 +52,7 @@ it('preserves the original fallback default after editing and offers no mutating
     render(TextInput, { value: 'directory', readonly: true }).querySelector('button')
   ).toBeNull();
 });
-it('leaves valid persisted settings intact while a numeric field is empty and restores the application default', () => {
+it('keeps valid settings intact when a slider value is empty or invalid', () => {
   const change = vi.fn();
   const root = render(EncodingSettings, {
     settings: { ...defaultSettings(), effort: 10 },
@@ -62,9 +62,15 @@ it('leaves valid persisted settings intact while a numeric field is empty and re
   const effortId = [...root.querySelectorAll('label')].find(
     (label) => label.textContent === 'Effort'
   )!.htmlFor;
-  const frame = root.querySelector(`[id="${effortId}"]`)!.parentElement!;
-  click(frame, 'Clear value');
+  const input = root.querySelector<HTMLInputElement>(`[id="${effortId}"]`)!;
+  flushSync(() => {
+    input.value = '';
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  });
   expect(change).not.toHaveBeenCalled();
-  click(frame, 'Reset to default');
+  flushSync(() => {
+    input.value = '7';
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  });
   expect(change).toHaveBeenLastCalledWith(expect.objectContaining({ effort: 7 }));
 });

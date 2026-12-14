@@ -27,7 +27,7 @@
     id={`${id}-${index}`}
     tabindex="-1"
     aria-selected={choice.value === value}
-    aria-label={choice.group ? `${choice.group}: ${choice.label}` : undefined}
+    aria-label={choice.warning ? `${choice.group ? `${choice.group}: ` : ''}${choice.label} (warning)` : choice.group ? `${choice.group}: ${choice.label}` : undefined}
     disabled={choice.disabled}
     class:active={active === index}
     class:selected={choice.value === value}
@@ -37,7 +37,7 @@
   >
     <span class="check" aria-hidden="true">
       {#if choice.value === value}<svg viewBox="0 0 16 16"><path d="m3 8 3 3 7-7" /></svg>{/if}
-    </span><span class="label">{choice.label}</span>
+    </span><span class="label">{choice.label}{#if choice.warning}<span class="warning" aria-hidden="true"> ⚠</span>{/if}</span>
   </button>
 {:else}<div class="empty">No options available</div>{/each}
 
@@ -90,6 +90,10 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .warning {
+    color: #e6ad3c;
+    font-size: 11px;
   }
   .group-label {
     padding: 10px 14px 5px;
