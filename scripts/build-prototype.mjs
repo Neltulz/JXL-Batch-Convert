@@ -6,6 +6,7 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { copyVerifiedNsis } from './prototype-nsis-cache.mjs';
+import { publishInstaller } from './publish-installer.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
@@ -46,3 +47,5 @@ const result = spawnSync(process.execPath, [
 });
 if (result.error) throw result.error;
 if (result.status !== 0) process.exit(result.status ?? 1);
+const installer = path.join(target, 'release', 'bundle', 'nsis', `${prototype.productName}_${prototype.version}_x64-setup.exe`);
+console.log(`Installer: ${publishInstaller(installer, path.join(root, 'installers'))}`);

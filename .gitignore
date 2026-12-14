@@ -6,6 +6,7 @@ node_modules/
 src-tauri/target/
 src-tauri/gen/
 /target/
+/installers/
 .npm/
 .yarn/cache/
 .yarn/unplugged/

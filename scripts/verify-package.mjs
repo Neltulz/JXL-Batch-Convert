@@ -63,7 +63,14 @@ async function filesBelow(directory, prefix = '') {
   }
   return files;
 }
-const resources = await filesBelow(join(root, 'bin'));
+const omittedImageMagickFiles = new Set([
+  'ChangeLog.md', 'compare.exe', 'composite.exe', 'conjure.exe', 'identify.exe',
+  'mogrify.exe', 'montage.exe', 'stream.exe'
+]);
+const resources = (await filesBelow(join(root, 'bin'))).filter((file) => {
+  const parts = file.split(/[\\/]/);
+  return !(parts.length === 2 && parts[0] === 'imagemagick' && omittedImageMagickFiles.has(parts[1]));
+});
 for (const file of await filesBelow(join(root, 'licenses', 'decoder', 'tiff-dependencies'))) {
   if (await hash(join(root, 'licenses', 'decoder', 'tiff-dependencies', file)) !== await hash(join(staged, 'bin', 'decoder-licenses', 'tiff-dependencies', file)))
     throw new Error(`TIFF dependency license does not match its source copy: ${file}`);
@@ -71,6 +78,14 @@ for (const file of await filesBelow(join(root, 'licenses', 'decoder', 'tiff-depe
 for (const file of resources) {
   if (await hash(join(root, 'bin', file)) !== await hash(join(staged, 'bin', file)))
     throw new Error(`Packaged resource does not match project tool: ${file}`);
+}
+for (const file of omittedImageMagickFiles) {
+  try {
+    await stat(join(staged, 'bin', 'imagemagick', file));
+    throw new Error(`Unneeded ImageMagick file is still packaged: ${file}`);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
 }
 if (process.argv[3] === '--prototype' && await hash(join(root, 'LICENSE')) !== await hash(join(staged, 'LICENSE')))
   throw new Error('Packaged project license does not match.');
