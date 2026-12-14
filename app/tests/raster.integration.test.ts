@@ -88,7 +88,7 @@ describe.skipIf(
       const decoded = join(directory, 'decoded.png');
       await runTool(
         djxl,
-        [join(directory, '_JXLBC_Out/source [src-16bit].jxl'), decoded, '--bits_per_sample=16'],
+        [join(directory, '_JXLBC_Output/source [src-16bit].jxl'), decoded, '--bits_per_sample=16'],
         signal
       );
       expect(pngSamples(await readFile(decoded))).toEqual(expected);

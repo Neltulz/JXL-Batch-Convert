@@ -1,6 +1,6 @@
 {
   "name": "jxl-batch-convert",
-  "version": "0.2.12",
+  "version": "0.2.13",
   "description": "Batch JPEG XL conversion for Windows",
   "author": "Neil V. Moore",
   "private": true,

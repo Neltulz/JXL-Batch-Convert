@@ -53,7 +53,8 @@ export function defaultSettings(cjxlPath = ''): Settings {
     keepOriginalIfNotSmaller: true,
     outputMode: 'subfolder',
     outputDir: '',
-    subfolder: '_JXLBC_Out',
+    subfolder: '_JXLBC_Output',
+    folderDefaultsVersion: 1,
     existingAction: 'rename-new',
     theme: 'dark'
   };

@@ -306,6 +306,7 @@ export function registerIpc({
           current.protectedCustomSubfolder,
           '_JXLBC_Originals',
           '_JXLBC_Out',
+          '_JXLBC_Output',
           '_Originals',
           '_JXL_Output',
           'Originals [preserved]',

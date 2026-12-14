@@ -53,6 +53,7 @@ export interface Settings {
   outputMode: 'original' | 'specific' | 'subfolder';
   outputDir: string;
   subfolder: string;
+  folderDefaultsVersion: 1;
   existingAction: 'skip' | 'overwrite' | 'rename-old' | 'rename-new';
   theme: Theme;
 }

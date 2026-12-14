@@ -7,9 +7,62 @@ import { join } from 'node:path';
 import { defaultSettings, applyPreset } from '../src/shared/settings';
 import { SettingsStore } from '../src/main/settings/store';
 import { importLegacySettings } from '../src/main/settings/legacy';
-import { migrateSettings } from '../src/main/settings/migrate';
+import { migrateFolderDefaults, migrateSettings } from '../src/main/settings/migrate';
 
 describe('settings', () => {
+  it('uses the current output and original folder defaults', () => {
+    expect(defaultSettings()).toMatchObject({
+      subfolder: '_JXLBC_Output',
+      originalSubfolder: '_JXLBC_Originals',
+      protectedCustomSubfolder: '_JXLBC_Originals'
+    });
+  });
+  it.each(['_JXL_Output', '_JXLBC_Out', 'jxl_output'])(
+    'migrates the old %s output default',
+    (subfolder) => {
+      const { folderDefaultsVersion: _version, ...old } = defaultSettings();
+      expect(
+        migrateFolderDefaults({ ...old, subfolder, originalSubfolder: '_Originals' })
+      ).toMatchObject({
+        subfolder: '_JXLBC_Output',
+        originalSubfolder: '_JXLBC_Originals',
+        folderDefaultsVersion: 1
+      });
+      expect(
+        migrateFolderDefaults({ ...old, subfolder: 'My output', originalSubfolder: 'My originals' })
+      ).toMatchObject({ subfolder: 'My output', originalSubfolder: 'My originals' });
+    }
+  );
+  it('persists the folder migration once and respects subsequent explicit choices', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'jxl-folder-migration-'));
+    try {
+      const file = join(directory, 'settings.json');
+      const { folderDefaultsVersion: _version, ...old } = defaultSettings();
+      await writeFile(
+        file,
+        JSON.stringify({
+          ...old,
+          subfolder: '_JXL_Output',
+          originalSubfolder: '_Originals',
+          effort: 4
+        })
+      );
+      const store = new SettingsStore(file, '');
+      await store.load();
+      expect(store.get()).toMatchObject({
+        subfolder: '_JXLBC_Output',
+        originalSubfolder: '_JXLBC_Originals',
+        effort: 4
+      });
+      expect(JSON.parse(await readFile(file, 'utf8')).folderDefaultsVersion).toBe(1);
+      await store.save({ ...store.get(), subfolder: '_JXL_Output' });
+      const reloaded = new SettingsStore(file, '');
+      await reloaded.load();
+      expect(reloaded.get().subfolder).toBe('_JXL_Output');
+    } finally {
+      await removeTestDirectory(directory);
+    }
+  });
   it('defaults both JXL file-date options on, including for older saved settings', () => {
     const {
       copyOutputCreationTime: _created,

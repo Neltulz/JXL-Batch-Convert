@@ -53,6 +53,7 @@ jxl_config.json5
 jxl_config.json5.backup*
 jxl_output/
 _JXLBC_Out/
+_JXLBC_Output/
 _JXLBC_Originals/
 *.jxl
 !/app/assets/**/*.jxl

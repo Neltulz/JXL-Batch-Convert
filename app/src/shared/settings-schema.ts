@@ -95,6 +95,7 @@ export const settingsSchema = z
     keepOriginalIfNotSmaller: z.boolean().default(true),
     outputMode: z.enum(['original', 'specific', 'subfolder']),
     outputDir: z.string().max(32767),
+    folderDefaultsVersion: z.literal(1).default(1),
     subfolder: z
       .string()
       .min(1)

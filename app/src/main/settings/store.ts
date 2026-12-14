@@ -4,7 +4,7 @@ import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { defaultSettings } from '../../shared/settings';
 import type { Settings } from '../../shared/types';
-import { migrateSettings } from './migrate';
+import { migrateFolderDefaults, migrateSettings } from './migrate';
 import { availableParallelism } from 'node:os';
 import { recommendedJobCount } from '../../shared/cpu-recommendations';
 
@@ -21,9 +21,16 @@ export class SettingsStore {
   }
   async load(): Promise<void> {
     try {
-      this.current = settingsSchema.parse(
-        migrateSettings(JSON.parse(await readFile(this.file, 'utf8')))
-      );
+      const loaded = JSON.parse(await readFile(this.file, 'utf8'));
+      this.current = settingsSchema.parse(migrateFolderDefaults(migrateSettings(loaded)));
+      if (loaded && typeof loaded === 'object' && loaded.folderDefaultsVersion !== 1) {
+        try {
+          await this.save(this.current);
+        } catch {
+          this.warning =
+            'Updated folder defaults could not be saved; saved settings were preserved.';
+        }
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         this.warning =

@@ -11,7 +11,7 @@ const pages = [
     'Output filenames',
     { appendNames: true, outputPrefix: '', outputSuffix: '', existingAction: 'rename-new' }
   ],
-  ['Output folder', { outputMode: 'subfolder', outputDir: '', subfolder: '_JXLBC_Out' }],
+  ['Output folder', { outputMode: 'subfolder', outputDir: '', subfolder: '_JXLBC_Output' }],
   [
     'Original handling',
     { originalAction: 'move', originalSubfolder: '_JXLBC_Originals', keepOriginalIfNotSmaller: true }
