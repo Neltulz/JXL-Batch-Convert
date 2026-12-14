@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-archive-queue"
+description = "Enables the archive_queue command without any pre-configured scope."
+commands.allow = ["archive_queue"]
+
+[[permission]]
+identifier = "deny-archive-queue"
+description = "Denies the archive_queue command without any pre-configured scope."
+commands.deny = ["archive_queue"]

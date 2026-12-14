@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-exr-channels"
+description = "Enables the exr_channels command without any pre-configured scope."
+commands.allow = ["exr_channels"]
+
+[[permission]]
+identifier = "deny-exr-channels"
+description = "Denies the exr_channels command without any pre-configured scope."
+commands.deny = ["exr_channels"]

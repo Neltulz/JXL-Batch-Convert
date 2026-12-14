@@ -1,0 +1,17 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "JXL Batch Convert Prototype",
+  "version": "0.2.15",
+  "identifier": "com.creepios.jxlbatchconvert.prototype",
+  "app": {
+    "windows": [{ "label": "main", "title": "JXL Batch Convert Prototype", "width": 1440, "height": 900, "minWidth": 800, "minHeight": 600, "dragDropEnabled": true, "decorations": false }]
+  },
+  "bundle": {
+    "active": true,
+    "useLocalToolsDir": true,
+    "targets": ["nsis"],
+    "licenseFile": "../LICENSE",
+    "resources": { "../LICENSE": "LICENSE" },
+    "windows": { "nsis": { "installMode": "currentUser" } }
+  }
+}

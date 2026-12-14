@@ -1,0 +1,21 @@
+License texts from the crates.io registry packages listed below, with versions pinned in src-tauri/Cargo.lock. Dependency inventory: cargo tree --offline --manifest-path src-tauri/Cargo.toml -p tiff. Both runtime and build-time dependencies are included; original package license filenames are preserved.
+
+tiff-0.11.3
+fax-0.2.7
+weezl-0.1.12
+zune-jpeg-0.5.15
+zune-core-0.5.4
+half-2.7.1
+zerocopy-0.8.66
+flate2-1.1.11
+miniz_oxide-0.9.1
+crc32fast-1.5.6
+cfg-if-1.0.5
+adler2-2.0.1
+simd-adler32-0.3.10
+quick-error-2.0.1
+proc-macro2-1.0.107
+unicode-ident-1.0.27
+quote-1.0.47
+syn-2.0.119
+zerocopy-derive-0.8.66

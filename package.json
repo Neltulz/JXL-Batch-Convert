@@ -1,0 +1,40 @@
+{
+  "name": "jxl-batch-convert-tauri",
+  "version": "0.2.15",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "test:ui": "vitest run --config vitest.ui.config.mts",
+    "test:rust": "node scripts/test-rust.mjs",
+    "build:prototype": "node scripts/build-prototype.mjs",
+    "tools:install": "node scripts/install-tools.mjs && node scripts/build-jxr.mjs && node scripts/build-jxr-icc.mjs && node scripts/build-exr.mjs && node scripts/build-webp-helper.mjs && node scripts/build-heic-helper.mjs && node scripts/build-tiff-helper.mjs",
+    "tauri": "node scripts/tauri.mjs"
+  },
+  "dependencies": {
+    "@dnd-kit/abstract": "0.5.3",
+    "@dnd-kit/helpers": "0.5.3",
+    "@dnd-kit/svelte": "0.5.3",
+    "@tauri-apps/api": "2.11.1",
+    "bits-ui": "^2.0.0",
+    "json5": "^2.2.3",
+    "zod": "^4.6.7"
+  },
+  "overrides": {
+    "@dnd-kit/dom": "0.5.3",
+    "@dnd-kit/collision": "0.5.3"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.3.2",
+    "@tauri-apps/cli": "2.11.5",
+    "@types/node": "^22.0.0",
+    "happy-dom": "^21.0.4",
+    "svelte": "^5.59.2",
+    "svelte-check": "^4.7.8",
+    "typescript": "~6.0.3",
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2"
+  }
+}

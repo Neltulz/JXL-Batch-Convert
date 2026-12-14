@@ -1,0 +1,27 @@
+{
+  "libjxl": {
+    "version": "0.13.0",
+    "url": "https://github.com/libjxl/libjxl/releases/download/v0.13.0/jxl-x64-windows-static.zip",
+    "sha256": "e394519c05ea9e5b83947f89b40afbf1ea7c631a608406c5de945a4c5bdcdcb7",
+    "executables": ["cjxl.exe", "djxl.exe", "jxlinfo.exe"]
+  },
+  "imagemagick": {
+    "version": "7.1.2-36",
+    "url": "https://github.com/ImageMagick/ImageMagick/releases/download/7.1.2-36/ImageMagick-7.1.2-36-portable-Q16-HDRI-x64.7z",
+    "sha256": "e7c705840e2d989eb9fdbd5c2ac87c5b7a9f95b97daee1a1e6e66aa152548ae5",
+    "executables": [],
+    "directory": "imagemagick"
+  },
+  "libavif": {
+    "version": "1.4.2",
+    "url": "https://github.com/AOMediaCodec/libavif/releases/download/v1.4.2/windows-artifacts.zip",
+    "sha256": "cb2d9fea43dcbab1d0707e3b37eb7b08070ad2fb60a2c188c39ec12382c0484a",
+    "executables": ["avifdec.exe", "avifenc.exe"]
+  },
+  "sevenzip": {
+    "version": "26.06",
+    "url": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-extra.7z",
+    "sha256": "396c180f12d2247c24b0b1fcd482c6fc2a2700f61211ffede1061dd971f5e104",
+    "executables": []
+  }
+}

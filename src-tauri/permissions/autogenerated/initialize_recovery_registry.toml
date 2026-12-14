@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-initialize-recovery-registry"
+description = "Enables the initialize_recovery_registry command without any pre-configured scope."
+commands.allow = ["initialize_recovery_registry"]
+
+[[permission]]
+identifier = "deny-initialize-recovery-registry"
+description = "Denies the initialize_recovery_registry command without any pre-configured scope."
+commands.deny = ["initialize_recovery_registry"]

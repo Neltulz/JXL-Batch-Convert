@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-inspect-recovery-entry"
+description = "Enables the inspect_recovery_entry command without any pre-configured scope."
+commands.allow = ["inspect_recovery_entry"]
+
+[[permission]]
+identifier = "deny-inspect-recovery-entry"
+description = "Denies the inspect_recovery_entry command without any pre-configured scope."
+commands.deny = ["inspect_recovery_entry"]

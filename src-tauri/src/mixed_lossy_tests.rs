@@ -1,0 +1,421 @@
+use super::*;
+use std::{collections::HashMap, fs, time::Duration};
+#[test]
+fn lossy_jfif_is_checkpointed_and_other_jfif_requests_review() {
+    check_mixed_lossy(false, false);
+}
+#[test]
+fn progressive_jfif_is_checkpointed_and_metadata_still_requires_review() {
+    check_mixed_lossy(true, false);
+}
+#[test]
+fn oriented_srgb_photo_is_checkpointed_and_ambiguous_metadata_requires_review() {
+    check_mixed_lossy(false, true);
+}
+fn check_mixed_lossy(progressive: bool, photo: bool) {
+    let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("bin");
+    let magick = bin.join("imagemagick/magick.exe");
+    let encoder = bin.join("cjxl.exe");
+    let decoder = bin.join("djxl.exe");
+    let inspector = bin.join("jxlinfo.exe");
+    if [&magick, &encoder, &decoder, &inspector]
+        .iter()
+        .any(|p| !p.is_file())
+    {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("mixed-lossy-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let good = root.join("good.jpg");
+    let bad = root.join("complex.jpg");
+    let cancel = AtomicBool::new(false);
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "-size".into(),
+        "32x20".into(),
+        "gradient:red-blue".into(),
+        "-interlace".into(),
+        if progressive { "plane" } else { "none" }.into(),
+    ];
+    if photo {
+        args.push("-profile".into());
+        args.push(bin.join("imagemagick/sRGB.icc").into_os_string());
+    }
+    args.push(good.as_os_str().into());
+    crate::process_runner::run_tool(&magick, &args, &cancel, Duration::from_secs(30)).unwrap();
+    if photo {
+        let exif = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let mut bytes = fs::read(&good).unwrap();
+        let mut segment = vec![0xff, 0xe1];
+        segment.extend(((exif.len() + 2) as u16).to_be_bytes());
+        segment.extend(exif);
+        bytes.splice(2..2, segment);
+        fs::write(&good, bytes).unwrap();
+    }
+    let before = fs::read(&good).unwrap();
+    let mut complex = before.clone();
+    complex.splice(2..2, [0xff, 0xe1, 0, 2]);
+    fs::write(&bad, &complex).unwrap();
+    let a = uuid::Uuid::new_v4().to_string();
+    let b = uuid::Uuid::new_v4().to_string();
+    let paths: HashMap<_, _> = [(a.clone(), good.clone()), (b.clone(), bad.clone())].into();
+    let ids = vec![a.clone(), b.clone()];
+    let mut s = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+    s["originalAction"] = json!("keep");
+    s["protectedOriginalAction"] = json!("keep");
+    s["keepOriginalIfNotSmaller"] = json!(true);
+    s["outputMode"] = json!("original");
+    s["existingAction"] = json!("rename-new");
+    s["appendNames"] = json!(false);
+    s["copyOutputCreationTime"] = json!(false);
+    s["copyOutputModifiedTime"] = json!(false);
+    s["distance"] = json!(1.0);
+    s["effort"] = json!(4);
+    s["mathMode"] = json!("vardct");
+    s["forceVardct"] = json!(true);
+    s["encoderThreads"] = json!(1);
+    s["encoderTimeoutMinutes"] = json!(1);
+    s["jpegFallback"] = json!(false);
+    s["assumeUntaggedSrgb"] = json!(true);
+    let settings = Settings::parse(s.clone()).unwrap();
+    let checkpoint = root.join("checkpoint.json");
+    let pt = Tools {
+        encoder: &encoder,
+        decoder: &decoder,
+        inspector: &inspector,
+    };
+    let jt = JpegTools {
+        encoder: &encoder,
+        decoder: &decoder,
+    };
+    let mut choices = crate::per_file_settings::Choices::default();
+    choices.encoding.insert(
+        a.clone(),
+        Some(crate::per_file_settings::EncodingOverride {
+            distance: Some(1.7),
+            effort: Some(5),
+            output_bit_depth: None,
+        }),
+    );
+    choices.identities.insert(
+        a.clone(),
+        Some(
+            crate::source_identity::SourceSnapshot::capture(&good, &cancel)
+                .unwrap()
+                .identity,
+        ),
+    );
+    let report = run_resolved_observed(
+        |id| {
+            paths
+                .get(id)
+                .cloned()
+                .ok_or_else(|| io::Error::other("unknown"))
+        },
+        &ids,
+        &settings,
+        &choices,
+        checkpoint.clone(),
+        &root.join("journal"),
+        &root,
+        &magick,
+        &pt,
+        &jt,
+        &BatchControl::new(),
+        &cancel,
+        |event| {
+            if matches!(
+                event,
+                crate::checkpointed_batch::CheckpointNotice::Progress(BatchEvent::Started { .. })
+            ) {
+                fs::write(good.with_extension("jxl"), b"sentinel").unwrap();
+            }
+        },
+    )
+    .unwrap();
+    let Some(crate::batch_scheduler::JobResult::Success(
+        crate::checkpointed_batch::Completed::Success(crate::mixed_batch::MixedReceipt::LossyJfif(
+            Some(receipt),
+        )),
+    )) = &report.results.items[0]
+    else {
+        panic!("missing lossy receipt")
+    };
+    let review = crate::output_commit::review_intent(&receipt.intent_path).unwrap();
+    assert_eq!(
+        review.intent.encoding_evidence,
+        Some(crate::output_commit::EncodingEvidence::LossyPixels)
+    );
+    let saved = QueueCheckpoint::new(checkpoint.clone())
+        .read()
+        .unwrap()
+        .unwrap();
+    assert!(crate::queue_recovery::assess(&fs::read(checkpoint).unwrap(), &HashMap::new()).is_ok());
+    assert_eq!(saved.states[&a], QueueState::Succeeded);
+    assert_eq!(saved.results[&a]["encoding"], "lossy-jfif");
+    assert_eq!(saved.results[&a]["distance"], 1.7);
+    assert_eq!(saved.results[&a]["effort"], 5);
+    assert_eq!(
+        saved.files[0]["reviewedChoices"]["encoding"]["distance"],
+        1.7
+    );
+    assert_eq!(saved.results[&a]["originalAction"], "kept");
+    let actual = PathBuf::from(saved.results[&a]["outputPath"].as_str().unwrap());
+    assert_eq!(fs::read(good.with_extension("jxl")).unwrap(), b"sentinel");
+    assert_ne!(actual, good.with_extension("jxl"));
+    assert_eq!(
+        saved.files[0]["plannedOutput"],
+        actual.to_string_lossy().as_ref()
+    );
+    let output_bytes = fs::metadata(actual).unwrap().len();
+    assert_eq!(saved.results[&a]["inputBytes"], before.len() as u64);
+    assert_eq!(saved.results[&a]["outputBytes"], output_bytes);
+    assert_eq!(
+        saved.results[&a]["outputNotSmaller"],
+        output_bytes >= before.len() as u64
+    );
+    assert_eq!(
+        saved.results[&a]["keepOriginalIfNotSmallerMatched"],
+        output_bytes >= before.len() as u64
+    );
+    assert_eq!(saved.states[&b], QueueState::Failed);
+    assert_eq!(saved.results[&b]["status"], "error");
+    assert_eq!(
+        saved.results[&b]["message"],
+        "JFIF layout or metadata needs review"
+    );
+    assert_eq!(fs::read(&good).unwrap(), before);
+    assert_eq!(fs::read(&bad).unwrap(), complex);
+    assert!(!bad.with_extension("jxl").exists());
+    s["jpegFallback"] = json!(true);
+    let fallback_enabled = Settings::parse(s).unwrap();
+    let next = root.join("fallback-enabled.json");
+    let report = run_resolved(
+        |id| {
+            paths
+                .get(id)
+                .cloned()
+                .ok_or_else(|| io::Error::other("unknown"))
+        },
+        &[a.clone()],
+        &fallback_enabled,
+        next.clone(),
+        &root.join("journal"),
+        &root,
+        &magick,
+        &pt,
+        &jt,
+        &BatchControl::new(),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert!(matches!(
+        report.results.items[0],
+        Some(crate::batch_scheduler::JobResult::Success(_))
+    ));
+    let saved = QueueCheckpoint::new(next).read().unwrap().unwrap();
+    assert_eq!(saved.results[&a]["status"], "success");
+    assert_eq!(fs::read(&good).unwrap(), before);
+    fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn fallback_is_verified_named_checkpointed_and_does_not_change_originals() {
+    use crate::{
+        batch_scheduler::JobResult, checkpointed_batch::Completed, mixed_batch::MixedReceipt,
+    };
+    let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("bin");
+    let (magick, encoder, decoder, inspector) = (
+        bin.join("imagemagick/magick.exe"),
+        bin.join("cjxl.exe"),
+        bin.join("djxl.exe"),
+        bin.join("jxlinfo.exe"),
+    );
+    if [&magick, &encoder, &decoder, &inspector]
+        .iter()
+        .any(|p| !p.is_file())
+    {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("mixed-fallback-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let cancel = AtomicBool::new(false);
+    let timeout = Duration::from_secs(30);
+    let small = root.join("small.jpg");
+    let big = root.join("big.jpg");
+    crate::process_runner::run_tool(
+        &magick,
+        &[
+            "-size".into(),
+            "64x64".into(),
+            "xc:#804020".into(),
+            "+noise".into(),
+            "Random".into(),
+            "-strip".into(),
+            "-quality".into(),
+            "1".into(),
+            small.as_os_str().into(),
+        ],
+        &cancel,
+        timeout,
+    )
+    .unwrap();
+    crate::process_runner::run_tool(
+        &magick,
+        &[
+            "-size".into(),
+            "256x256".into(),
+            "gradient:red-blue".into(),
+            "-strip".into(),
+            "-quality".into(),
+            "95".into(),
+            big.as_os_str().into(),
+        ],
+        &cancel,
+        timeout,
+    )
+    .unwrap();
+    let source_time = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&small)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(source_time))
+        .unwrap();
+    let originals = [fs::read(&small).unwrap(), fs::read(&big).unwrap()];
+    let a = uuid::Uuid::new_v4().to_string();
+    let b = uuid::Uuid::new_v4().to_string();
+    let ids = vec![a.clone(), b.clone()];
+    let paths: HashMap<_, _> = [(a.clone(), small.clone()), (b.clone(), big.clone())].into();
+    let sentinel = root.join("small [JPEG transcode e7].jxl");
+    fs::write(&sentinel, b"sentinel").unwrap();
+    let mut v = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+    for (key, value) in [
+        ("originalAction", json!("keep")),
+        ("protectedOriginalAction", json!("keep")),
+        ("keepOriginalIfNotSmaller", json!(true)),
+        ("outputMode", json!("original")),
+        ("existingAction", json!("rename-new")),
+        ("appendNames", json!(true)),
+        ("copyOutputCreationTime", json!(false)),
+        ("copyOutputModifiedTime", json!(true)),
+        ("distance", json!(5)),
+        ("effort", json!(4)),
+        ("mathMode", json!("vardct")),
+        ("forceVardct", json!(true)),
+        ("encoderThreads", json!(1)),
+        ("encoderTimeoutMinutes", json!(1)),
+        ("jpegFallback", json!(true)),
+        ("assumeUntaggedSrgb", json!(true)),
+    ] {
+        v[key] = value;
+    }
+    let settings = Settings::parse(v).unwrap();
+    let mut choices = crate::per_file_settings::Choices::default();
+    choices.encoding.insert(
+        a.clone(),
+        Some(crate::per_file_settings::EncodingOverride {
+            distance: Some(0.1),
+            effort: Some(4),
+            output_bit_depth: None,
+        }),
+    );
+    choices.identities.insert(
+        a.clone(),
+        Some(SourceSnapshot::capture(&small, &cancel).unwrap().identity),
+    );
+    let pt = Tools {
+        encoder: &encoder,
+        decoder: &decoder,
+        inspector: &inspector,
+    };
+    let jt = JpegTools {
+        encoder: &encoder,
+        decoder: &decoder,
+    };
+    let checkpoint = root.join("checkpoint.json");
+    let mut results = Vec::new();
+    let report = run_resolved_observed(
+        |id| {
+            paths
+                .get(id)
+                .cloned()
+                .ok_or_else(|| io::Error::other("unknown"))
+        },
+        &ids,
+        &settings,
+        &choices,
+        checkpoint.clone(),
+        &root.join("journal"),
+        &root,
+        &magick,
+        &pt,
+        &jt,
+        &BatchControl::new(),
+        &cancel,
+        |event| {
+            if let crate::checkpointed_batch::CheckpointNotice::Result { index, .. } = event {
+                results.push(index)
+            }
+        },
+    )
+    .unwrap();
+    let Some(JobResult::Success(Completed::Success(MixedReceipt::JpegFallback(Some(receipt))))) =
+        &report.results.items[0]
+    else {
+        panic!("Expected fallback receipt")
+    };
+    let intent = crate::output_commit::review_intent(&receipt.intent_path).unwrap();
+    assert_eq!(
+        intent.intent.encoding_evidence,
+        Some(crate::output_commit::EncodingEvidence::JpegTranscodeFallback)
+    );
+    assert_eq!(
+        fs::metadata(&receipt.destination)
+            .unwrap()
+            .modified()
+            .unwrap(),
+        source_time
+    );
+    assert!(matches!(
+        &report.results.items[1],
+        Some(JobResult::Success(Completed::Success(
+            MixedReceipt::LossyJfif(Some(_))
+        )))
+    ));
+    results.sort();
+    assert_eq!(results, vec![0, 1]);
+    let saved = QueueCheckpoint::new(checkpoint.clone())
+        .read()
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.results[&a]["encoding"], "jpeg-transcode");
+    assert_eq!(saved.results[&a]["effort"], 7);
+    assert_eq!(saved.results[&a]["requestedDistance"], 0.1);
+    assert_eq!(saved.results[&a]["fallback"], true);
+    assert!(saved.results[&a]["retainedTemporary"].is_null());
+    assert!(saved.results[&a]["outputPath"]
+        .as_str()
+        .unwrap()
+        .contains("[JPEG transcode e7] (1).jxl"));
+    assert_eq!(
+        saved.files[0]["plannedOutput"],
+        saved.results[&a]["outputPath"]
+    );
+    assert_eq!(saved.files[0]["plannedEncoding"]["kind"], "jpeg-transcode");
+    assert_eq!(saved.results[&b]["encoding"], "lossy-jfif");
+    assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
+    assert_eq!(fs::read(&small).unwrap(), originals[0]);
+    assert_eq!(fs::read(&big).unwrap(), originals[1]);
+    assert!(crate::queue_recovery::assess(&fs::read(checkpoint).unwrap(), &HashMap::new()).is_ok());
+    assert!(!fs::read_dir(&root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().ends_with(".tmp.jxl")));
+    fs::remove_dir_all(root).unwrap();
+}

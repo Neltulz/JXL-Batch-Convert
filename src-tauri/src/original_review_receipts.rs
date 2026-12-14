@@ -1,0 +1,136 @@
+//! Session-only, bounded verified conversion receipts. Never reconstructed from journals.
+use crate::output_commit::CommitReceipt;
+use std::{
+    collections::HashMap,
+    io,
+    sync::{Arc, Mutex},
+};
+
+pub struct ReviewReceipt {
+    pub receipt: CommitReceipt,
+    pub keep_if_not_smaller: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, sync::atomic::AtomicBool};
+    #[test]
+    fn receipt_is_session_only_single_use_and_clear_invalidates_pending_review() {
+        let root =
+            std::env::temp_dir().join(format!("jxl-review-receipt-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("source.png");
+        fs::write(&source, b"owned source").unwrap();
+        let cancel = AtomicBool::new(false);
+        let stage =
+            crate::output_transaction::StagedOutput::create(&root, &root.join("journal")).unwrap();
+        stage
+            .write_bounded(b"verified output", 1024, &cancel)
+            .unwrap();
+        let verified = stage.capture_after_encoding(&cancel).unwrap();
+        let snapshot = crate::source_identity::SourceSnapshot::capture(&source, &cancel).unwrap();
+        let receipt = crate::output_commit::commit_png(
+            crate::pixel_conversion::ConvertedStage::fixture(
+                stage,
+                verified,
+                source.clone(),
+                snapshot,
+            ),
+            &source,
+            &root.join("out.jxl"),
+            &cancel,
+        )
+        .unwrap();
+        let registry = ReceiptRegistry::default();
+        let id = uuid::Uuid::new_v4().to_string();
+        registry.insert(id.clone(), receipt, true).unwrap();
+        let pending = registry.get(&id).unwrap();
+        assert!(pending.keep_if_not_smaller);
+        assert!(registry.get(&uuid::Uuid::new_v4().to_string()).is_err());
+        registry.clear().unwrap();
+        assert!(registry.consume(&id, &pending).is_err());
+        let old = Arc::try_unwrap(pending).ok().unwrap();
+        registry
+            .insert(id.clone(), old.receipt, old.keep_if_not_smaller)
+            .unwrap();
+        let pending = registry.get(&id).unwrap();
+        registry.consume(&id, &pending).unwrap();
+        assert!(registry.consume(&id, &pending).is_err());
+        assert!(registry.get(&id).is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"owned source");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct ReceiptRegistry(Arc<Mutex<HashMap<String, Arc<ReviewReceipt>>>>);
+
+impl ReceiptRegistry {
+    pub fn clear(&self) -> io::Result<()> {
+        self.0
+            .lock()
+            .map_err(|_| io::Error::other("Review receipts unavailable"))?
+            .clear();
+        Ok(())
+    }
+    pub fn insert(
+        &self,
+        id: String,
+        receipt: CommitReceipt,
+        keep_if_not_smaller: bool,
+    ) -> io::Result<()> {
+        if uuid::Uuid::parse_str(&id).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid catalog ID",
+            ));
+        }
+        let mut entries = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("Review receipts unavailable"))?;
+        if entries.len() >= 10_000 || entries.contains_key(&id) {
+            return Err(io::Error::other("Review receipt capacity or duplicate ID"));
+        }
+        entries.insert(
+            id,
+            Arc::new(ReviewReceipt {
+                receipt,
+                keep_if_not_smaller,
+            }),
+        );
+        Ok(())
+    }
+    pub fn get(&self, id: &str) -> io::Result<Arc<ReviewReceipt>> {
+        self.0
+            .lock()
+            .map_err(|_| io::Error::other("Review receipts unavailable"))?
+            .get(id)
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No verified session receipt"))
+    }
+    /// Consume exactly the reviewed entry; a new batch or concurrent action invalidates it.
+    pub fn consume(
+        &self,
+        id: &str,
+        expected: &Arc<ReviewReceipt>,
+    ) -> io::Result<Arc<ReviewReceipt>> {
+        let mut entries = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("Review receipts unavailable"))?;
+        if !entries
+            .get(id)
+            .is_some_and(|current| Arc::ptr_eq(current, expected))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Review receipt changed or was already used",
+            ));
+        }
+        entries
+            .remove(id)
+            .ok_or_else(|| io::Error::other("Review receipt unavailable"))
+    }
+}

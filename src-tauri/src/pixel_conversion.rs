@@ -1,0 +1,2390 @@
+//! Restricted, unpublished conversion experiment for explicitly tagged
+//! 8/16-bit grayscale, grayscale-alpha, RGB and RGBA, or indexed PNGs. This does not commit output or authorize original-file actions.
+//!
+//! The tool paths must be selected and trusted by the caller. Stage and source
+//! identities are checked around the encoder and independent decoder/inspector.
+//! The current staging and process runner modules still have documented race
+//! and process-tree limitations; this is not ready for production use.
+
+use crate::{
+    encoder_arguments::{encoder_arguments, EncoderSettings, OutputBitDepth},
+    output_transaction::{StagedOutput, VerifiedStage},
+    process_runner::run_tool,
+    source_identity::{SourceIdentity, SourceSnapshot},
+    verification::{verify_original_eligibility, SourceInfo},
+};
+use std::{
+    ffi::OsString,
+    fs::File,
+    io::{self, Read},
+    path::Path,
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
+
+const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Narrow pixel-lossless JFIF conversion with an explicit sRGB assumption.
+/// The marker parser rejects ancillary content; an independent JPEG decoder
+/// supplies bounded RGB samples which must exactly match an independent JXL
+/// decode before a conversion capability is returned.
+pub fn convert_jfif_pixels_lossless(
+    source: &Path,
+    destination_dir: &Path,
+    journal_dir: &Path,
+    tools: Tools<'_>,
+    reference_decoder: &Path,
+    explicit_srgb: bool,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    expected: &SourceIdentity,
+) -> io::Result<ConvertedStage> {
+    convert_jfif_pixels_with_limit(
+        source,
+        destination_dir,
+        journal_dir,
+        tools,
+        reference_decoder,
+        explicit_srgb,
+        cancel,
+        timeout,
+        expected,
+        None,
+    )
+}
+pub(crate) fn convert_jfif_pixels_with_limit(
+    source: &Path,
+    destination_dir: &Path,
+    journal_dir: &Path,
+    tools: Tools<'_>,
+    reference_decoder: &Path,
+    explicit_srgb: bool,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    expected: &SourceIdentity,
+    output_limit: Option<u64>,
+) -> io::Result<ConvertedStage> {
+    if !explicit_srgb
+        || !source.is_absolute()
+        || !reference_decoder.is_absolute()
+        || source.extension().and_then(|v| v.to_str()).is_none_or(|v| {
+            !matches!(
+                v.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "jpe" | "jfif"
+            )
+        })
+    {
+        return Err(invalid(
+            "JFIF conversion requires explicit sRGB and an absolute JPEG source",
+        ));
+    }
+    let source_text = source
+        .to_str()
+        .filter(|v| !v.contains(['[', ']', '%', '\r', '\n']))
+        .ok_or_else(|| invalid("JPEG path is ambiguous for the reference decoder"))?;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| invalid("Invalid deadline"))?;
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|v| !v.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "JPEG conversion timed out"))
+    };
+    let snapshot = SourceSnapshot::capture(source, cancel)?;
+    if snapshot.identity != *expected {
+        return Err(invalid("JPEG source changed since acceptance"));
+    }
+    let info = crate::jpeg_inspection::inspect(source)?;
+    let bytes = usize::from(info.width)
+        .checked_mul(usize::from(info.height))
+        .and_then(|n| n.checked_mul(3))
+        .filter(|n| *n > 0 && *n <= 12 * 1024 * 1024)
+        .ok_or_else(|| invalid("JPEG samples exceed verification budget"))?;
+    snapshot.assert_unchanged(cancel)?;
+    let reference = crate::process_runner::run_tool_binary(
+        reference_decoder,
+        &[
+            "-limit".into(),
+            "thread".into(),
+            "1".into(),
+            "-limit".into(),
+            "memory".into(),
+            "128MiB".into(),
+            "-limit".into(),
+            "map".into(),
+            "256MiB".into(),
+            "-limit".into(),
+            "disk".into(),
+            "0".into(),
+            format!("JPEG:{source_text}").into(),
+            "-colorspace".into(),
+            "sRGB".into(),
+            "-depth".into(),
+            "8".into(),
+            "RGB:-".into(),
+        ],
+        cancel,
+        remaining()?,
+        bytes,
+    )
+    .map_err(io::Error::other)?;
+    if reference.len() != bytes {
+        return Err(invalid(
+            "Reference JPEG decoder returned an unexpected sample count",
+        ));
+    }
+    snapshot.assert_unchanged(cancel)?;
+    let stage = StagedOutput::create(destination_dir, journal_dir)?;
+    encode_bounded(
+        tools.encoder,
+        vec![
+            source.as_os_str().into(),
+            "-".into(),
+            "--lossless_jpeg=0".into(),
+            "--distance=0".into(),
+            "--modular=1".into(),
+            "--effort=3".into(),
+            "--num_threads=1".into(),
+            "--container=1".into(),
+        ],
+        cancel,
+        deadline,
+        &stage,
+        output_limit,
+    )?;
+    let verified = stage.capture_after_encoding(cancel)?;
+    let inspection = run(
+        tools.inspector,
+        vec!["-v".into(), stage.path().as_os_str().into()],
+        cancel,
+        deadline,
+    )?;
+    let declared = SourceInfo {
+        width: info.width.into(),
+        height: info.height.into(),
+        orientation: info.orientation,
+        frames: 1,
+        depth: 8,
+        has_alpha: false,
+        alpha_proven_opaque: true,
+        colorspace: "sRGB".into(),
+        profiles: vec![],
+        source_srgb_proven: true,
+    };
+    let verified_metadata =
+        verify_original_eligibility(Some(&declared), Some(8), true, Some(&inspection));
+    if !verified_metadata.verified {
+        return Err(invalid(format!(
+            "JPEG output metadata verification failed: {}",
+            verified_metadata.reasons.join("; ")
+        )));
+    }
+    let decoded = crate::process_runner::run_tool_binary(
+        tools.decoder,
+        &[
+            stage.path().as_os_str().into(),
+            "-".into(),
+            "--output_format=png".into(),
+            "--bits_per_sample=8".into(),
+            "--color_space=RGB_D65_SRG_Rel_SRG".into(),
+            "--num_threads=1".into(),
+        ],
+        cancel,
+        remaining()?,
+        16 * 1024 * 1024,
+    )
+    .map_err(io::Error::other)?;
+    let samples = crate::bmp_verify::BmpRgb {
+        width: info.width.into(),
+        height: info.height.into(),
+        pixels: reference,
+    };
+    crate::bmp_png_compare::compare_bytes(&samples, &decoded, cancel)?;
+    verified.assert_unchanged(cancel)?;
+    snapshot.assert_unchanged(cancel)?;
+    Ok(ConvertedStage {
+        stage,
+        verified,
+        source_path: source.to_owned(),
+        source_snapshot: snapshot,
+    })
+}
+
+/// Private pixel-lossless 24-bit BMP path. An explicit sRGB assumption is
+/// required. The independent BMP reader supplies RGB samples; an independent
+/// decoder emits bounded PNG on stdout for exact comparison without an
+/// externally replaceable decoded verification file.
+pub fn convert_bmp_lossless(
+    source: &Path,
+    destination_dir: &Path,
+    journal_dir: &Path,
+    scratch_root: &Path,
+    tools: Tools<'_>,
+    explicit_srgb: bool,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    expected: &SourceIdentity,
+) -> io::Result<ConvertedStage> {
+    convert_bmp_lossless_with_limit(
+        source,
+        destination_dir,
+        journal_dir,
+        scratch_root,
+        tools,
+        explicit_srgb,
+        cancel,
+        timeout,
+        expected,
+        None,
+    )
+}
+pub(crate) fn convert_bmp_lossless_with_limit(
+    source: &Path,
+    destination_dir: &Path,
+    journal_dir: &Path,
+    scratch_root: &Path,
+    tools: Tools<'_>,
+    explicit_srgb: bool,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    expected: &SourceIdentity,
+    output_limit: Option<u64>,
+) -> io::Result<ConvertedStage> {
+    use std::{
+        fs::{self, OpenOptions},
+        io::Write,
+    };
+    if !explicit_srgb
+        || source
+            .extension()
+            .and_then(|v| v.to_str())
+            .is_none_or(|v| !v.eq_ignore_ascii_case("bmp"))
+        || !scratch_root.is_absolute()
+    {
+        return Err(invalid("BMP requires explicit sRGB and a supported source"));
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| invalid("Invalid deadline"))?;
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "BMP conversion timed out"))
+    };
+    let source_snapshot = SourceSnapshot::capture(source, cancel)?;
+    if source_snapshot.identity != *expected {
+        return Err(invalid("BMP source changed since acceptance"));
+    }
+    let bmp = crate::bmp_verify::read_bmp(source, cancel)?;
+    if bmp.pixels.len() > 12 * 1024 * 1024 {
+        return Err(invalid("BMP samples exceed verification budget"));
+    }
+    source_snapshot.assert_unchanged(cancel)?;
+    let _root_guard = crate::output_commit::journal_io::LockedDirectory::open(scratch_root)?;
+    let scratch = scratch_root.join(format!("jxl-bmp-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&scratch)?;
+    let _scratch_guard = crate::output_commit::journal_io::LockedDirectory::open(&scratch)?;
+    let intermediate = scratch.join("intermediate.png");
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, bmp.width, bmp.height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        let mut writer = encoder.write_header().map_err(io::Error::other)?;
+        writer
+            .write_image_data(&bmp.pixels)
+            .map_err(io::Error::other)?;
+    }
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(invalid("BMP intermediate exceeds budget"));
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&intermediate)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    crate::bmp_png_compare::compare(&bmp, &intermediate, cancel)?;
+    let intermediate_snapshot = SourceSnapshot::capture(&intermediate, cancel)?;
+    let mut converted = convert_png_with_limit(
+        &intermediate,
+        destination_dir,
+        journal_dir,
+        Tools {
+            encoder: tools.encoder,
+            decoder: tools.decoder,
+            inspector: tools.inspector,
+        },
+        cancel,
+        remaining()?,
+        Some(&intermediate_snapshot.identity),
+        &PngEncoding::default(),
+        output_limit,
+    )?;
+    let decoded = crate::process_runner::run_tool_binary(
+        tools.decoder,
+        &[
+            converted.stage.path().as_os_str().into(),
+            "-".into(),
+            "--output_format=png".into(),
+            "--bits_per_sample=8".into(),
+            "--color_space=RGB_D65_SRG_Rel_SRG".into(),
+            "--num_threads=1".into(),
+        ],
+        cancel,
+        remaining()?,
+        16 * 1024 * 1024,
+    )
+    .map_err(io::Error::other)?;
+    crate::bmp_png_compare::compare_bytes(&bmp, &decoded, cancel)?;
+    intermediate_snapshot.assert_unchanged(cancel)?;
+    converted.verified.assert_unchanged(cancel)?;
+    source_snapshot.assert_unchanged(cancel)?;
+    converted.source_path = source.to_owned();
+    converted.source_snapshot = source_snapshot;
+    Ok(converted)
+}
+
+/// A WebP stage deliberately cannot be converted into an original-action receipt.
+/// Publication and timestamp handling remain gated until a dedicated receipt exists.
+#[cfg(windows)]
+pub(crate) struct WebpConverted {
+    _converted: ConvertedStage,
+    pub(crate) lossy: bool,
+}
+#[cfg(windows)]
+impl WebpConverted {
+    pub(crate) fn into_converted(self) -> ConvertedStage {
+        self._converted
+    }
+}
+
+/// Narrow WebP conversion with independent RGB/RGBA and exact alpha verification.
+/// The helper runs under a process memory cap and all source files remain intact.
+#[cfg(windows)]
+pub(crate) fn convert_webp(
+    source: &Path,
+    destination_dir: &Path,
+    journal_dir: &Path,
+    scratch_root: &Path,
+    tools: Tools<'_>,
+    helper: &Path,
+    explicit_srgb: bool,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    expected: &SourceIdentity,
+    output_limit: Option<u64>,
+    encoding: &PngEncoding,
+) -> io::Result<WebpConverted> {
+    use std::{fs::OpenOptions, io::Write};
+    if !explicit_srgb || !scratch_root.is_absolute() {
+        return Err(invalid(
+            "WebP requires explicit sRGB and a valid scratch root",
+        ));
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| invalid("Invalid deadline"))?;
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "WebP conversion timed out"))
+    };
+    let source_snapshot = SourceSnapshot::capture(source, cancel)?;
+    if source_snapshot.identity != *expected {
+        return Err(invalid("WebP source changed since acceptance"));
+    }
+    let source_pin = source_snapshot.pin_read_only(cancel)?;
+    let rgb = crate::webp_reference::read(source, helper, true, cancel)?;
+    if rgb.pixels.len() > 12 * 1024 * 1024 {
+        return Err(invalid("WebP samples exceed verification budget"));
+    }
+    let mut scratch = crate::restricted_scratch::RestrictedScratch::create(scratch_root)?;
+    let intermediate = scratch.path.join("intermediate.png");
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, rgb.width, rgb.height);
+        encoder.set_color(if rgb.alpha {
+            png::ColorType::Rgba
+        } else {
+            png::ColorType::Rgb
+        });
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        encoder
+            .write_header()
+            .map_err(io::Error::other)?
+            .write_image_data(&rgb.pixels)
+            .map_err(io::Error::other)?;
+    }
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(invalid("WebP intermediate exceeds budget"));
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&intermediate)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    let intermediate_snapshot = SourceSnapshot::capture(&intermediate, cancel)?;
+    let intermediate_pin = intermediate_snapshot.pin_read_only(cancel)?;
+    crate::png_samples::compare(&intermediate, &bytes, true, cancel)?;
+    let mut converted = convert_png_with_limit(
+        &intermediate,
+        destination_dir,
+        journal_dir,
+        Tools {
+            encoder: tools.encoder,
+            decoder: tools.decoder,
+            inspector: tools.inspector,
+        },
+        cancel,
+        remaining()?,
+        Some(&intermediate_snapshot.identity),
+        encoding,
+        output_limit,
+    )?;
+    let stage_snapshot = SourceSnapshot::capture(converted.stage.path(), cancel)?;
+    if &stage_snapshot.identity != converted.verified.identity() {
+        return Err(invalid("WebP output stage changed"));
+    }
+    let stage_pin = stage_snapshot.pin_read_only(cancel)?;
+    let decoded = crate::process_runner::run_tool_binary(
+        tools.decoder,
+        &[
+            converted.stage.path().as_os_str().into(),
+            "-".into(),
+            "--output_format=png".into(),
+            "--bits_per_sample=8".into(),
+            "--color_space=RGB_D65_SRG_Rel_SRG".into(),
+            "--num_threads=1".into(),
+        ],
+        cancel,
+        remaining()?,
+        16 * 1024 * 1024,
+    )
+    .map_err(io::Error::other)?;
+    crate::png_samples::compare(
+        &intermediate,
+        &decoded,
+        encoding.encoder().distance == 0.0,
+        cancel,
+    )?;
+    stage_pin.assert_unchanged(cancel)?;
+    intermediate_pin.assert_unchanged(cancel)?;
+    source_pin.assert_unchanged(cancel)?;
+    scratch.register(&intermediate, &intermediate_snapshot.identity)?;
+    scratch.seal()?;
+    converted.source_path = source.to_owned();
+    converted.source_snapshot = source_snapshot;
+    drop(intermediate_pin);
+    drop(intermediate_snapshot);
+    scratch.cleanup(&[
+        converted.source_snapshot.identity.clone(),
+        converted.verified.identity().clone(),
+    ])?;
+    Ok(WebpConverted {
+        _converted: converted,
+        lossy: encoding.encoder().distance != 0.0,
+    })
+}
+
+/// TGA evidence cannot authorize any original-file action.
+#[cfg(windows)]
+pub(crate) struct TgaConverted {
+    _converted: ConvertedStage,
+    pub(crate) lossy: bool,
+}
+#[cfg(windows)]
+impl TgaConverted {
+    pub(crate) fn into_converted(self) -> ConvertedStage {
+        self._converted
+    }
+}
+
+/// Narrow TGA conversion with independent RGB/RGBA and exact alpha verification.
+/// The helper runs under a process memory cap and all source files remain intact.
+#[cfg(windows)]
+pub(crate) fn convert_tga(
+    source: &Path,
+    destination_dir: &Path,
+    journal_dir: &Path,
+    scratch_root: &Path,
+    tools: Tools<'_>,
+    explicit_srgb: bool,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    expected: &SourceIdentity,
+    output_limit: Option<u64>,
+    encoding: &PngEncoding,
+) -> io::Result<TgaConverted> {
+    use std::{fs::OpenOptions, io::Write};
+    if !explicit_srgb || !scratch_root.is_absolute() {
+        return Err(invalid(
+            "TGA requires explicit sRGB and a valid scratch root",
+        ));
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| invalid("Invalid deadline"))?;
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "TGA conversion timed out"))
+    };
+    let source_snapshot = SourceSnapshot::capture(source, cancel)?;
+    if source_snapshot.identity != *expected {
+        return Err(invalid("TGA source changed since acceptance"));
+    }
+    let source_pin = source_snapshot.pin_read_only(cancel)?;
+    let rgb = crate::tga_reference::read(source, cancel)?;
+    if rgb.pixels.len() > 12 * 1024 * 1024 {
+        return Err(invalid("TGA samples exceed verification budget"));
+    }
+    let mut scratch = crate::restricted_scratch::RestrictedScratch::create(scratch_root)?;
+    let intermediate = scratch.path.join("intermediate.png");
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, rgb.width, rgb.height);
+        encoder.set_color(if rgb.alpha {
+            png::ColorType::Rgba
+        } else {
+            png::ColorType::Rgb
+        });
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        encoder
+            .write_header()
+            .map_err(io::Error::other)?
+            .write_image_data(&rgb.pixels)
+            .map_err(io::Error::other)?;
+    }
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(invalid("TGA intermediate exceeds budget"));
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&intermediate)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    let intermediate_snapshot = SourceSnapshot::capture(&intermediate, cancel)?;
+    let intermediate_pin = intermediate_snapshot.pin_read_only(cancel)?;
+    crate::png_samples::compare(&intermediate, &bytes, true, cancel)?;
+    let mut converted = convert_png_with_limit(
+        &intermediate,
+        destination_dir,
+        journal_dir,
+        Tools {
+            encoder: tools.encoder,
+            decoder: tools.decoder,
+            inspector: tools.inspector,
+        },
+        cancel,
+        remaining()?,
+        Some(&intermediate_snapshot.identity),
+        encoding,
+        output_limit,
+    )?;
+    let stage_snapshot = SourceSnapshot::capture(converted.stage.path(), cancel)?;
+    if &stage_snapshot.identity != converted.verified.identity() {
+        return Err(invalid("TGA output stage changed"));
+    }
+    let stage_pin = stage_snapshot.pin_read_only(cancel)?;
+    let decoded = crate::process_runner::run_tool_binary(
+        tools.decoder,
+        &[
+            converted.stage.path().as_os_str().into(),
+            "-".into(),
+            "--output_format=png".into(),
+            "--bits_per_sample=8".into(),
+            "--color_space=RGB_D65_SRG_Rel_SRG".into(),
+            "--num_threads=1".into(),
+        ],
+        cancel,
+        remaining()?,
+        16 * 1024 * 1024,
+    )
+    .map_err(io::Error::other)?;
+    crate::png_samples::compare(
+        &intermediate,
+        &decoded,
+        encoding.encoder().distance == 0.0,
+        cancel,
+    )?;
+    stage_pin.assert_unchanged(cancel)?;
+    intermediate_pin.assert_unchanged(cancel)?;
+    source_pin.assert_unchanged(cancel)?;
+    scratch.register(&intermediate, &intermediate_snapshot.identity)?;
+    scratch.seal()?;
+    converted.source_path = source.to_owned();
+    converted.source_snapshot = source_snapshot;
+    drop(intermediate_pin);
+    drop(intermediate_snapshot);
+    scratch.cleanup(&[
+        converted.source_snapshot.identity.clone(),
+        converted.verified.identity().clone(),
+    ])?;
+    Ok(TgaConverted {
+        _converted: converted,
+        lossy: encoding.encoder().distance != 0.0,
+    })
+}
+
+/// BMP evidence cannot authorize any original-file action.
+#[cfg(windows)]
+pub(crate) struct BmpPixelConverted {
+    _converted: ConvertedStage,
+    pub(crate) lossy: bool,
+}
+#[cfg(windows)]
+impl BmpPixelConverted {
+    pub(crate) fn into_converted(self) -> ConvertedStage {
+        self._converted
+    }
+}
+
+/// Narrow BMP conversion with independent RGB/RGBA and exact alpha verification.
+/// The helper runs under a process memory cap and all source files remain intact.
+#[cfg(windows)]
+pub(crate) fn convert_bmp_pixel(
+    source: &Path,
+    destination_dir: &Path,
+    journal_dir: &Path,
+    scratch_root: &Path,
+    tools: Tools<'_>,
+    explicit_srgb: bool,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    expected: &SourceIdentity,
+    output_limit: Option<u64>,
+    encoding: &PngEncoding,
+) -> io::Result<BmpPixelConverted> {
+    use std::{fs::OpenOptions, io::Write};
+    if !explicit_srgb || !scratch_root.is_absolute() {
+        return Err(invalid(
+            "BMP requires explicit sRGB and a valid scratch root",
+        ));
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| invalid("Invalid deadline"))?;
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "BMP conversion timed out"))
+    };
+    let source_snapshot = SourceSnapshot::capture(source, cancel)?;
+    if source_snapshot.identity != *expected {
+        return Err(invalid("BMP source changed since acceptance"));
+    }
+    let source_pin = source_snapshot.pin_read_only(cancel)?;
+    let rgb = crate::bmp_verify::read_bmp(source, cancel)?;
+    if rgb.pixels.len() > 12 * 1024 * 1024 {
+        return Err(invalid("BMP samples exceed verification budget"));
+    }
+    let mut scratch = crate::restricted_scratch::RestrictedScratch::create(scratch_root)?;
+    let intermediate = scratch.path.join("intermediate.png");
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, rgb.width, rgb.height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        encoder
+            .write_header()
+            .map_err(io::Error::other)?
+            .write_image_data(&rgb.pixels)
+            .map_err(io::Error::other)?;
+    }
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(invalid("BMP intermediate exceeds budget"));
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&intermediate)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    let intermediate_snapshot = SourceSnapshot::capture(&intermediate, cancel)?;
+    let intermediate_pin = intermediate_snapshot.pin_read_only(cancel)?;
+    crate::png_samples::compare(&intermediate, &bytes, true, cancel)?;
+    let mut converted = convert_png_with_limit(
+        &intermediate,
+        destination_dir,
+        journal_dir,
+        Tools {
+            encoder: tools.encoder,
+            decoder: tools.decoder,
+            inspector: tools.inspector,
+        },
+        cancel,
+        remaining()?,
+        Some(&intermediate_snapshot.identity),
+        encoding,
+        output_limit,
+    )?;
+    let stage_snapshot = SourceSnapshot::capture(converted.stage.path(), cancel)?;
+    if &stage_snapshot.identity != converted.verified.identity() {
+        return Err(invalid("BMP output stage changed"));
+    }
+    let stage_pin = stage_snapshot.pin_read_only(cancel)?;
+    let decoded = crate::process_runner::run_tool_binary(
+        tools.decoder,
+        &[
+            converted.stage.path().as_os_str().into(),
+            "-".into(),
+            "--output_format=png".into(),
+            "--bits_per_sample=8".into(),
+            "--color_space=RGB_D65_SRG_Rel_SRG".into(),
+            "--num_threads=1".into(),
+        ],
+        cancel,
+        remaining()?,
+        16 * 1024 * 1024,
+    )
+    .map_err(io::Error::other)?;
+    crate::png_samples::compare(
+        &intermediate,
+        &decoded,
+        encoding.encoder().distance == 0.0,
+        cancel,
+    )?;
+    stage_pin.assert_unchanged(cancel)?;
+    intermediate_pin.assert_unchanged(cancel)?;
+    source_pin.assert_unchanged(cancel)?;
+    scratch.register(&intermediate, &intermediate_snapshot.identity)?;
+    scratch.seal()?;
+    converted.source_path = source.to_owned();
+    converted.source_snapshot = source_snapshot;
+    drop(intermediate_pin);
+    drop(intermediate_snapshot);
+    scratch.cleanup(&[
+        converted.source_snapshot.identity.clone(),
+        converted.verified.identity().clone(),
+    ])?;
+    Ok(BmpPixelConverted {
+        _converted: converted,
+        lossy: encoding.encoder().distance != 0.0,
+    })
+}
+
+/// GIF evidence cannot authorize any original-file action.
+#[cfg(windows)]
+pub(crate) struct GifConverted {
+    _converted: ConvertedStage,
+    pub(crate) lossy: bool,
+}
+#[cfg(windows)]
+impl GifConverted {
+    pub(crate) fn into_converted(self) -> ConvertedStage {
+        self._converted
+    }
+}
+
+/// Narrow GIF conversion with independent RGB/RGBA and exact alpha verification.
+/// The helper runs under a process memory cap and all source files remain intact.
+#[cfg(windows)]
+pub(crate) fn convert_gif(
+    source: &Path,
+    destination_dir: &Path,
+    journal_dir: &Path,
+    scratch_root: &Path,
+    tools: Tools<'_>,
+    explicit_srgb: bool,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    expected: &SourceIdentity,
+    output_limit: Option<u64>,
+    encoding: &PngEncoding,
+) -> io::Result<GifConverted> {
+    use std::{fs::OpenOptions, io::Write};
+    if !explicit_srgb || !scratch_root.is_absolute() {
+        return Err(invalid(
+            "GIF requires explicit sRGB and a valid scratch root",
+        ));
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| invalid("Invalid deadline"))?;
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "GIF conversion timed out"))
+    };
+    let source_snapshot = SourceSnapshot::capture(source, cancel)?;
+    if source_snapshot.identity != *expected {
+        return Err(invalid("GIF source changed since acceptance"));
+    }
+    let source_pin = source_snapshot.pin_read_only(cancel)?;
+    let rgb = crate::gif_reference::read(source, cancel)?;
+    if rgb.pixels.len() > 12 * 1024 * 1024 {
+        return Err(invalid("GIF samples exceed verification budget"));
+    }
+    let mut scratch = crate::restricted_scratch::RestrictedScratch::create(scratch_root)?;
+    let intermediate = scratch.path.join("intermediate.png");
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, rgb.width, rgb.height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        encoder
+            .write_header()
+            .map_err(io::Error::other)?
+            .write_image_data(&rgb.pixels)
+            .map_err(io::Error::other)?;
+    }
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(invalid("GIF intermediate exceeds budget"));
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&intermediate)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    let intermediate_snapshot = SourceSnapshot::capture(&intermediate, cancel)?;
+    let intermediate_pin = intermediate_snapshot.pin_read_only(cancel)?;
+    crate::png_samples::compare(&intermediate, &bytes, true, cancel)?;
+    let mut converted = convert_png_with_limit(
+        &intermediate,
+        destination_dir,
+        journal_dir,
+        Tools {
+            encoder: tools.encoder,
+            decoder: tools.decoder,
+            inspector: tools.inspector,
+        },
+        cancel,
+        remaining()?,
+        Some(&intermediate_snapshot.identity),
+        encoding,
+        output_limit,
+    )?;
+    let stage_snapshot = SourceSnapshot::capture(converted.stage.path(), cancel)?;
+    if &stage_snapshot.identity != converted.verified.identity() {
+        return Err(invalid("GIF output stage changed"));
+    }
+    let stage_pin = stage_snapshot.pin_read_only(cancel)?;
+    let decoded = crate::process_runner::run_tool_binary(
+        tools.decoder,
+        &[
+            converted.stage.path().as_os_str().into(),
+            "-".into(),
+            "--output_format=png".into(),
+            "--bits_per_sample=8".into(),
+            "--color_space=RGB_D65_SRG_Rel_SRG".into(),
+            "--num_threads=1".into(),
+        ],
+        cancel,
+        remaining()?,
+        16 * 1024 * 1024,
+    )
+    .map_err(io::Error::other)?;
+    crate::png_samples::compare(
+        &intermediate,
+        &decoded,
+        encoding.encoder().distance == 0.0,
+        cancel,
+    )?;
+    stage_pin.assert_unchanged(cancel)?;
+    intermediate_pin.assert_unchanged(cancel)?;
+    source_pin.assert_unchanged(cancel)?;
+    scratch.register(&intermediate, &intermediate_snapshot.identity)?;
+    scratch.seal()?;
+    converted.source_path = source.to_owned();
+    converted.source_snapshot = source_snapshot;
+    drop(intermediate_pin);
+    drop(intermediate_snapshot);
+    scratch.cleanup(&[
+        converted.source_snapshot.identity.clone(),
+        converted.verified.identity().clone(),
+    ])?;
+    Ok(GifConverted {
+        _converted: converted,
+        lossy: encoding.encoder().distance != 0.0,
+    })
+}
+
+/// HEIC output capability cannot authorize an original-file action.
+#[cfg(windows)]
+pub(crate) struct HeicConverted {
+    _converted: ConvertedStage,
+    pub(crate) lossy: bool,
+}
+#[cfg(windows)]
+impl HeicConverted {
+    pub(crate) fn into_converted(self) -> ConvertedStage {
+        self._converted
+    }
+}
+#[cfg(windows)]
+pub(crate) fn convert_heic(
+    source: &Path,
+    destination_dir: &Path,
+    journal_dir: &Path,
+    scratch_root: &Path,
+    tools: Tools<'_>,
+    helper: &Path,
+    magick: &Path,
+    explicit_srgb: bool,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    expected: &SourceIdentity,
+    output_limit: Option<u64>,
+    encoding: &PngEncoding,
+) -> io::Result<HeicConverted> {
+    use std::{fs::OpenOptions, io::Write};
+    if !explicit_srgb || !scratch_root.is_absolute() {
+        return Err(invalid(
+            "HEIC requires explicit sRGB and a valid scratch root",
+        ));
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| invalid("Invalid deadline"))?;
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "HEIC conversion timed out"))
+    };
+    let source_snapshot = SourceSnapshot::capture(source, cancel)?;
+    if source_snapshot.identity != *expected {
+        return Err(invalid("HEIC source changed since acceptance"));
+    }
+    let source_pin = source_snapshot.pin_read_only(cancel)?;
+    let rgb = crate::heic_reference::read(source, helper, magick, true, cancel)?;
+    if rgb.pixels.len() > 12 * 1024 * 1024 {
+        return Err(invalid("HEIC samples exceed verification budget"));
+    }
+    let mut scratch = crate::restricted_scratch::RestrictedScratch::create(scratch_root)?;
+    let intermediate = scratch.path.join("intermediate.png");
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, rgb.width, rgb.height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        encoder
+            .write_header()
+            .map_err(io::Error::other)?
+            .write_image_data(&rgb.pixels)
+            .map_err(io::Error::other)?;
+    }
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(invalid("HEIC intermediate exceeds budget"));
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&intermediate)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    let intermediate_snapshot = SourceSnapshot::capture(&intermediate, cancel)?;
+    let intermediate_pin = intermediate_snapshot.pin_read_only(cancel)?;
+    crate::png_samples::compare(&intermediate, &bytes, true, cancel)?;
+    let mut converted = convert_png_with_limit(
+        &intermediate,
+        destination_dir,
+        journal_dir,
+        Tools {
+            encoder: tools.encoder,
+            decoder: tools.decoder,
+            inspector: tools.inspector,
+        },
+        cancel,
+        remaining()?,
+        Some(&intermediate_snapshot.identity),
+        encoding,
+        output_limit,
+    )?;
+    let stage_snapshot = SourceSnapshot::capture(converted.stage.path(), cancel)?;
+    if &stage_snapshot.identity != converted.verified.identity() {
+        return Err(invalid("HEIC output stage changed"));
+    }
+    let stage_pin = stage_snapshot.pin_read_only(cancel)?;
+    let decoded = crate::process_runner::run_tool_binary(
+        tools.decoder,
+        &[
+            converted.stage.path().as_os_str().into(),
+            "-".into(),
+            "--output_format=png".into(),
+            "--bits_per_sample=8".into(),
+            "--color_space=RGB_D65_SRG_Rel_SRG".into(),
+            "--num_threads=1".into(),
+        ],
+        cancel,
+        remaining()?,
+        16 * 1024 * 1024,
+    )
+    .map_err(io::Error::other)?;
+    crate::png_samples::compare(
+        &intermediate,
+        &decoded,
+        encoding.encoder().distance == 0.0,
+        cancel,
+    )?;
+    stage_pin.assert_unchanged(cancel)?;
+    intermediate_pin.assert_unchanged(cancel)?;
+    source_pin.assert_unchanged(cancel)?;
+    scratch.register(&intermediate, &intermediate_snapshot.identity)?;
+    scratch.seal()?;
+    converted.source_path = source.to_owned();
+    converted.source_snapshot = source_snapshot;
+    drop(intermediate_pin);
+    drop(intermediate_snapshot);
+    scratch.cleanup(&[
+        converted.source_snapshot.identity.clone(),
+        converted.verified.identity().clone(),
+    ])?;
+    Ok(HeicConverted {
+        _converted: converted,
+        lossy: encoding.encoder().distance != 0.0,
+    })
+}
+
+pub struct Tools<'a> {
+    pub encoder: &'a Path,
+    pub decoder: &'a Path,
+    pub inspector: &'a Path,
+}
+
+#[derive(Clone, Debug)]
+pub struct PngEncoding {
+    encoder: EncoderSettings,
+    threads: i32,
+    assume_untagged_srgb: bool,
+}
+impl PngEncoding {
+    pub fn new(encoder: EncoderSettings, threads: i32) -> io::Result<Self> {
+        let supported_depth = matches!(
+            encoder.output_bit_depth,
+            OutputBitDepth::Auto | OutputBitDepth::Bits(8) | OutputBitDepth::Bits(16)
+        );
+        if !supported_depth
+            || !(0..=64).contains(&threads)
+            || !(1..=11).contains(&encoder.effort)
+            || !encoder.distance.is_finite()
+            || !(0.0..=25.0).contains(&encoder.distance)
+            || !matches!(encoder.math_mode.as_str(), "modular" | "vardct")
+            || encoder.alpha_distance != 0.0
+            || !encoder.keep_invisible
+            || encoder.progressive
+            || encoder.faster_decoding != 0
+            || encoder.group_order != "auto"
+            || encoder.buffering != "auto"
+            || encoder.noise
+        {
+            return Err(invalid("Unsupported PNG encoding option"));
+        }
+        Ok(Self {
+            encoder,
+            threads,
+            assume_untagged_srgb: false,
+        })
+    }
+    pub fn with_untagged_srgb(mut self, assume: bool) -> Self {
+        self.assume_untagged_srgb = assume;
+        self
+    }
+    pub fn assumes_untagged_srgb(&self) -> bool {
+        self.assume_untagged_srgb
+    }
+    pub fn encoder(&self) -> &EncoderSettings {
+        &self.encoder
+    }
+    pub fn threads(&self) -> i32 {
+        self.threads
+    }
+}
+impl Default for PngEncoding {
+    fn default() -> Self {
+        Self::new(
+            EncoderSettings {
+                output_bit_depth: OutputBitDepth::Auto,
+                force_vardct: false,
+                effort: 3,
+                faster_decoding: 0,
+                alpha_distance: 0.0,
+                keep_invisible: true,
+                progressive: false,
+                group_order: "auto".into(),
+                buffering: "auto".into(),
+                distance: 0.0,
+                math_mode: "modular".into(),
+                noise: false,
+                noise_iso: 10.0,
+            },
+            1,
+        )
+        .expect("valid default encoding")
+    }
+}
+
+/// The output is still an app-owned temporary and must not be published solely
+/// because this function returned successfully.
+pub struct ConvertedStage {
+    stage: StagedOutput,
+    verified: VerifiedStage,
+    source_path: std::path::PathBuf,
+    source_snapshot: SourceSnapshot,
+}
+impl ConvertedStage {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        StagedOutput,
+        VerifiedStage,
+        std::path::PathBuf,
+        SourceSnapshot,
+    ) {
+        (
+            self.stage,
+            self.verified,
+            self.source_path,
+            self.source_snapshot,
+        )
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        stage: StagedOutput,
+        verified: VerifiedStage,
+        source_path: std::path::PathBuf,
+        source_snapshot: SourceSnapshot,
+    ) -> Self {
+        Self {
+            stage,
+            verified,
+            source_path,
+            source_snapshot,
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn stage(&self) -> &StagedOutput {
+        &self.stage
+    }
+}
+
+/// A JPEG capability can only be produced after an independent decoder
+/// reconstructs exactly the original bytes and all identities are rechecked.
+pub fn convert_jpeg_lossless(
+    source: &Path,
+    destination_dir: &Path,
+    journal_dir: &Path,
+    encoder: &Path,
+    decoder: &Path,
+    cancelled: &AtomicBool,
+    timeout: Duration,
+    expected: &SourceIdentity,
+) -> io::Result<ConvertedStage> {
+    convert_jpeg_lossless_with_limit(
+        source,
+        destination_dir,
+        journal_dir,
+        encoder,
+        decoder,
+        cancelled,
+        timeout,
+        expected,
+        None,
+    )
+}
+pub(crate) fn convert_jpeg_lossless_with_limit(
+    source: &Path,
+    destination_dir: &Path,
+    journal_dir: &Path,
+    encoder: &Path,
+    decoder: &Path,
+    cancelled: &AtomicBool,
+    timeout: Duration,
+    expected: &SourceIdentity,
+    output_limit: Option<u64>,
+) -> io::Result<ConvertedStage> {
+    if !source.is_absolute()
+        || !source
+            .extension()
+            .and_then(|v| v.to_str())
+            .is_some_and(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "jpg" | "jpeg" | "jpe" | "jfif"
+                )
+            })
+    {
+        return Err(invalid("Expected an absolute JPEG source path"));
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| invalid("Invalid timeout"))?;
+    let snapshot = SourceSnapshot::capture(source, cancelled)?;
+    if snapshot.identity != *expected {
+        return Err(invalid("Source changed since batch acceptance"));
+    }
+    let stage = StagedOutput::create(destination_dir, journal_dir)?;
+    encode_bounded(
+        encoder,
+        vec![
+            source.as_os_str().into(),
+            "-".into(),
+            "--lossless_jpeg=1".into(),
+            "--num_threads=1".into(),
+            "--container=1".into(),
+        ],
+        cancelled,
+        deadline,
+        &stage,
+        output_limit,
+    )?;
+    let verified = stage.capture_after_encoding(cancelled)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Conversion deadline expired",
+        ));
+    }
+    if !crate::jpeg_reconstruction::verify(
+        stage.path(),
+        decoder,
+        &snapshot.identity,
+        cancelled,
+        remaining,
+    )? {
+        return Err(invalid(
+            "JPEG reconstruction differs from source; stage retained",
+        ));
+    }
+    verified.assert_unchanged(cancelled)?;
+    snapshot.assert_unchanged(cancelled)?;
+    Ok(ConvertedStage {
+        stage,
+        verified,
+        source_path: source.to_owned(),
+        source_snapshot: snapshot,
+    })
+}
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+/// Accept only static PNGs with explicitly tagged sRGB, no profiles,
+/// and no auxiliary chunks. Reject unsupported complexity instead of guessing.
+fn inspect_png(path: &Path, assume_untagged: bool) -> io::Result<(SourceInfo, bool)> {
+    let mut data = Vec::new();
+    File::open(path)?
+        .take(MAX_SOURCE_BYTES + 1)
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > MAX_SOURCE_BYTES {
+        return Err(invalid("PNG exceeds the experimental size limit"));
+    }
+    if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(invalid("Not a PNG file"));
+    }
+    let mut offset = 8usize;
+    let (mut dimensions, mut srgb, mut data_started, mut data_ended, mut end) =
+        (None, false, false, false, false);
+    let (mut indexed, mut palette_entries, mut transparency) = (false, None, false);
+    while offset < data.len() {
+        if data.len() - offset < 12 {
+            return Err(invalid("Truncated PNG chunk"));
+        }
+        let length = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
+        let chunk_end = offset
+            .checked_add(12)
+            .and_then(|n| n.checked_add(length))
+            .filter(|n| *n <= data.len())
+            .ok_or_else(|| invalid("Invalid PNG chunk length"))?;
+        let name = &data[offset + 4..offset + 8];
+        let body = &data[offset + 8..offset + 8 + length];
+        match name {
+            b"IHDR" if offset == 8 && dimensions.is_none() && body.len() == 13 => {
+                let width = u32::from_be_bytes(body[..4].try_into().unwrap());
+                let height = u32::from_be_bytes(body[4..8].try_into().unwrap());
+                let color = body[9];
+                let source_depth = body[8];
+                indexed = color == 3;
+                let supported_depth = if indexed {
+                    matches!(source_depth, 1 | 2 | 4 | 8)
+                } else {
+                    matches!(source_depth, 8 | 16)
+                };
+                if width == 0
+                    || height == 0
+                    || !supported_depth
+                    || !matches!(color, 0 | 2 | 3 | 4 | 6)
+                    || body[10..] != [0, 0, 0]
+                {
+                    return Err(invalid(
+                        "Only static supported sRGB PNG formats are accepted",
+                    ));
+                }
+                dimensions = Some((
+                    width,
+                    height,
+                    if indexed { 8 } else { source_depth },
+                    matches!(color, 4 | 6),
+                    matches!(color, 0 | 4),
+                    source_depth,
+                ));
+            }
+            b"sRGB"
+                if dimensions.is_some()
+                    && !srgb
+                    && !data_started
+                    && palette_entries.is_none()
+                    && body.len() == 1
+                    && body[0] <= 3 =>
+            {
+                srgb = true
+            }
+            b"PLTE"
+                if indexed
+                    && (srgb || assume_untagged)
+                    && !data_started
+                    && palette_entries.is_none()
+                    && !body.is_empty()
+                    && body.len() % 3 == 0
+                    && body.len() / 3 <= (1usize << dimensions.unwrap().5) =>
+            {
+                palette_entries = Some(body.len() / 3);
+            }
+            b"tRNS"
+                if indexed
+                    && !data_started
+                    && !transparency
+                    && palette_entries.is_some_and(|n| !body.is_empty() && body.len() <= n) =>
+            {
+                transparency = true;
+            }
+            b"IDAT"
+                if dimensions.is_some()
+                    && (srgb || assume_untagged)
+                    && !data_ended
+                    && (!indexed || palette_entries.is_some()) =>
+            {
+                data_started = true
+            }
+            b"IEND" if data_started && !end && body.is_empty() && chunk_end == data.len() => {
+                data_ended = true;
+                end = true;
+            }
+            _ => {
+                return Err(invalid(
+                    "PNG has unsupported, duplicate or misplaced metadata",
+                ))
+            }
+        }
+        offset = chunk_end;
+    }
+    if !end || !data_ended {
+        return Err(invalid("PNG is incomplete"));
+    }
+    let (width, height, depth, alpha_channel, gray, _) =
+        dimensions.ok_or_else(|| invalid("PNG dimensions missing"))?;
+    let has_alpha = alpha_channel || transparency;
+    let assumed = !srgb;
+    Ok((
+        SourceInfo {
+            width,
+            height,
+            orientation: 1,
+            frames: 1,
+            depth,
+            has_alpha,
+            alpha_proven_opaque: !has_alpha,
+            colorspace: if gray { "sRGB-gray" } else { "sRGB" }.into(),
+            profiles: vec![],
+            source_srgb_proven: true,
+        },
+        assumed,
+    ))
+}
+
+/// Inspect the source for resource planning without trusting a stale path.
+pub fn png_dimensions(
+    source: &Path,
+    expected: &SourceIdentity,
+    cancelled: &AtomicBool,
+) -> io::Result<crate::resource_estimate::ImageDimensions> {
+    png_properties(source, expected, cancelled, false).map(|v| v.0)
+}
+pub(crate) fn png_properties(
+    source: &Path,
+    expected: &SourceIdentity,
+    cancelled: &AtomicBool,
+    assume_untagged: bool,
+) -> io::Result<(crate::resource_estimate::ImageDimensions, bool)> {
+    let snapshot = SourceSnapshot::capture(source, cancelled)?;
+    if snapshot.identity != *expected {
+        return Err(invalid("Source changed since it was added to the batch"));
+    }
+    let (info, assumed) = inspect_png(source, assume_untagged)?;
+    snapshot.assert_unchanged(cancelled)?;
+    Ok((
+        crate::resource_estimate::ImageDimensions {
+            width: info.width.into(),
+            height: info.height.into(),
+            frames: info.frames.into(),
+        },
+        assumed,
+    ))
+}
+
+fn run(
+    executable: &Path,
+    args: Vec<OsString>,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Conversion deadline expired",
+        ));
+    }
+    let result = run_tool(executable, &args, cancelled, remaining).map_err(io::Error::other)?;
+    Ok(format!("{}\n{}", result.stdout, result.stderr))
+}
+
+fn encode_bounded(
+    executable: &Path,
+    args: Vec<OsString>,
+    cancelled: &AtomicBool,
+    deadline: Instant,
+    stage: &StagedOutput,
+    output_limit: Option<u64>,
+) -> io::Result<()> {
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|v| !v.is_zero())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "Conversion deadline expired"))?;
+    if let Some(limit) = output_limit {
+        #[cfg(windows)]
+        return crate::stage_process::run_to_stage(
+            executable, &args, stage, limit, cancelled, remaining,
+        )
+        .map(|_| ())
+        .map_err(io::Error::other);
+        #[cfg(not(windows))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Streaming stages require Windows",
+        ));
+    }
+    let bytes = crate::process_runner::run_tool_binary(
+        executable,
+        &args,
+        cancelled,
+        remaining,
+        16 * 1024 * 1024,
+    )
+    .map_err(io::Error::other)?;
+    stage.write_bounded(&bytes, 16 * 1024 * 1024, cancelled)
+}
+
+/// Runs only on a worker thread. Failure leaves the source and any owned stage
+/// in place; no original, output, or temporary is ever removed here.
+pub fn convert_png(
+    source: &Path,
+    destination_dir: &Path,
+    journal_dir: &Path,
+    tools: Tools<'_>,
+    cancelled: &AtomicBool,
+    timeout: Duration,
+) -> io::Result<ConvertedStage> {
+    convert_png_checked(
+        source,
+        destination_dir,
+        journal_dir,
+        tools,
+        cancelled,
+        timeout,
+        None,
+    )
+}
+
+/// As above, additionally reject any source whose current full identity differs
+/// from the one captured when the batch was accepted.
+pub fn convert_png_checked(
+    source: &Path,
+    destination_dir: &Path,
+    journal_dir: &Path,
+    tools: Tools<'_>,
+    cancelled: &AtomicBool,
+    timeout: Duration,
+    expected: Option<&SourceIdentity>,
+) -> io::Result<ConvertedStage> {
+    convert_png_with_settings(
+        source,
+        destination_dir,
+        journal_dir,
+        tools,
+        cancelled,
+        timeout,
+        expected,
+        &PngEncoding::default(),
+    )
+}
+
+pub fn convert_png_with_settings(
+    source: &Path,
+    destination_dir: &Path,
+    journal_dir: &Path,
+    tools: Tools<'_>,
+    cancelled: &AtomicBool,
+    timeout: Duration,
+    expected: Option<&SourceIdentity>,
+    encoding: &PngEncoding,
+) -> io::Result<ConvertedStage> {
+    convert_png_with_limit(
+        source,
+        destination_dir,
+        journal_dir,
+        tools,
+        cancelled,
+        timeout,
+        expected,
+        encoding,
+        None,
+    )
+}
+pub(crate) fn convert_png_with_limit(
+    source: &Path,
+    destination_dir: &Path,
+    journal_dir: &Path,
+    tools: Tools<'_>,
+    cancelled: &AtomicBool,
+    timeout: Duration,
+    expected: Option<&SourceIdentity>,
+    encoding: &PngEncoding,
+    output_limit: Option<u64>,
+) -> io::Result<ConvertedStage> {
+    if !source.is_absolute()
+        || source
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_none_or(|s| !s.eq_ignore_ascii_case("png"))
+    {
+        return Err(invalid("Expected an absolute PNG source path"));
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| invalid("Invalid timeout"))?;
+    let snapshot = SourceSnapshot::capture(source, cancelled)?;
+    if expected.is_some_and(|identity| *identity != snapshot.identity) {
+        return Err(invalid("Source changed since it was added to the batch"));
+    }
+    let (info, _) = inspect_png(source, encoding.assumes_untagged_srgb())?;
+    if matches!(encoding.encoder().output_bit_depth, OutputBitDepth::Bits(bits) if bits != info.depth)
+    {
+        return Err(invalid(
+            "Explicit output depth must match source PNG precision",
+        ));
+    }
+    #[cfg(windows)]
+    let _source_pin = snapshot.pin_read_only(cancelled)?;
+    snapshot.assert_unchanged(cancelled)?;
+    let stage = StagedOutput::create(destination_dir, journal_dir)?;
+    let stage_path = stage.path().to_owned();
+    let perform = || -> io::Result<VerifiedStage> {
+        encode_bounded(
+            tools.encoder,
+            encoder_arguments(
+                source,
+                Path::new("-"),
+                encoding.encoder(),
+                encoding.threads(),
+                false,
+            )
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+            cancelled,
+            deadline,
+            &stage,
+            output_limit,
+        )?;
+        let verified = stage.capture_after_encoding(cancelled)?;
+        if verified.identity().size == 0 {
+            return Err(invalid("Encoder produced empty output"));
+        }
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|v| !v.is_zero())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::TimedOut, "PNG verification deadline expired")
+            })?;
+        let sample_bytes = (info.width as usize)
+            .checked_mul(info.height as usize)
+            .and_then(|v| v.checked_mul(if info.has_alpha { 4 } else { 3 }))
+            .and_then(|v| v.checked_mul((info.depth / 8) as usize))
+            .filter(|v| *v <= 64 * 1024 * 1024)
+            .ok_or_else(|| invalid("PNG samples exceed verification size limit"))?;
+        let png_limit = sample_bytes
+            .checked_add(sample_bytes / 8)
+            .and_then(|v| v.checked_add(1024 * 1024))
+            .map(|v| v.min(64 * 1024 * 1024))
+            .ok_or_else(|| invalid("PNG verification limit overflow"))?;
+        let decoded = crate::process_runner::run_png_verification_binary(
+            tools.decoder,
+            &[
+                stage_path.as_os_str().into(),
+                "-".into(),
+                "--output_format=png".into(),
+                format!("--bits_per_sample={}", info.depth).into(),
+                "--num_threads=1".into(),
+            ],
+            cancelled,
+            remaining,
+            png_limit,
+        )
+        .map_err(io::Error::other)?;
+        crate::png_samples::compare(
+            source,
+            &decoded,
+            encoding.encoder().distance == 0.0,
+            cancelled,
+        )?;
+        let inspection = run(
+            tools.inspector,
+            vec!["-v".into(), stage_path.as_os_str().into()],
+            cancelled,
+            deadline,
+        )?;
+        let outcome =
+            verify_original_eligibility(Some(&info), Some(info.depth), true, Some(&inspection));
+        if !outcome.verified {
+            return Err(invalid(format!(
+                "Output verification failed: {}",
+                outcome.reasons.join("; ")
+            )));
+        }
+        verified.assert_unchanged(cancelled)?;
+        snapshot.assert_unchanged(cancelled)?;
+        Ok(verified)
+    };
+    let verified = perform().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("{error}; temporary retained at {}", stage_path.display()),
+        )
+    })?;
+    Ok(ConvertedStage {
+        stage,
+        verified,
+        source_path: source.to_owned(),
+        source_snapshot: snapshot,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn real_gray_rgb_and_alpha_png_depths_are_independently_verified() {
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("bin");
+        let (encoder, decoder, inspector) = (
+            bin.join("cjxl.exe"),
+            bin.join("djxl.exe"),
+            bin.join("jxlinfo.exe"),
+        );
+        if [&encoder, &decoder, &inspector]
+            .iter()
+            .any(|p| !p.is_file())
+        {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("png-depths-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let cancel = AtomicBool::new(false);
+        for depth in [png::BitDepth::Eight, png::BitDepth::Sixteen] {
+            for color in [
+                png::ColorType::Grayscale,
+                png::ColorType::GrayscaleAlpha,
+                png::ColorType::Rgb,
+                png::ColorType::Rgba,
+            ] {
+                let source = root.join(format!("{depth:?}-{color:?}.png"));
+                let channels = match color {
+                    png::ColorType::Grayscale => 1,
+                    png::ColorType::GrayscaleAlpha => 2,
+                    png::ColorType::Rgb => 3,
+                    png::ColorType::Rgba => 4,
+                    _ => unreachable!(),
+                };
+                let mut samples = Vec::new();
+                for i in 0..(13 * 7 * channels) {
+                    if depth == png::BitDepth::Eight {
+                        samples.push(((i * 29) % 256) as u8);
+                    } else {
+                        samples.extend((((i * 911) % 65536) as u16).to_be_bytes());
+                    }
+                }
+                {
+                    let mut out = std::fs::File::create(&source).unwrap();
+                    let mut png = png::Encoder::new(&mut out, 13, 7);
+                    png.set_color(color);
+                    png.set_depth(depth);
+                    png.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+                    png.write_header()
+                        .unwrap()
+                        .write_image_data(&samples)
+                        .unwrap();
+                }
+                let before = std::fs::read(&source).unwrap();
+                let identity = SourceSnapshot::capture(&source, &cancel).unwrap().identity;
+                for distance in [0.0, 1.0] {
+                    let mut settings = PngEncoding::default().encoder().clone();
+                    settings.distance = distance;
+                    if distance > 0.0 {
+                        settings.math_mode = "vardct".into();
+                        settings.force_vardct = true;
+                    }
+                    let encoding = PngEncoding::new(settings, 1).unwrap();
+                    let result = convert_png_with_limit(
+                        &source,
+                        &root,
+                        &root.join("journal"),
+                        Tools {
+                            encoder: &encoder,
+                            decoder: &decoder,
+                            inspector: &inspector,
+                        },
+                        &cancel,
+                        Duration::from_secs(60),
+                        Some(&identity),
+                        &encoding,
+                        Some(16 * 1024 * 1024),
+                    )
+                    .unwrap();
+                    result.verified.assert_unchanged(&cancel).unwrap();
+                    drop(result);
+                    assert_eq!(std::fs::read(&source).unwrap(), before);
+                }
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn real_indexed_png_expands_samples_and_transparency_at_all_depths() {
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("bin");
+        let (encoder, decoder, inspector) = (
+            bin.join("cjxl.exe"),
+            bin.join("djxl.exe"),
+            bin.join("jxlinfo.exe"),
+        );
+        if [&encoder, &decoder, &inspector]
+            .iter()
+            .any(|p| !p.is_file())
+        {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("png-indexed-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let cancel = AtomicBool::new(false);
+        for (depth, bits) in [
+            (png::BitDepth::One, 1usize),
+            (png::BitDepth::Two, 2),
+            (png::BitDepth::Four, 4),
+            (png::BitDepth::Eight, 8),
+        ] {
+            for alpha in [false, true] {
+                let source = root.join(format!("{bits}-{alpha}.png"));
+                let mut row = vec![0u8; (8 * bits + 7) / 8];
+                for x in 0..8 {
+                    let shift = 8 - bits - (x * bits % 8);
+                    row[x * bits / 8] |= ((x % 2) as u8) << shift;
+                }
+                let pixels = [row.as_slice(), row.as_slice()].concat();
+                {
+                    let mut out = std::fs::File::create(&source).unwrap();
+                    let mut png = png::Encoder::new(&mut out, 8, 2);
+                    png.set_color(png::ColorType::Indexed);
+                    png.set_depth(depth);
+                    png.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+                    png.set_palette(vec![4, 20, 200, 220, 70, 13]);
+                    if alpha {
+                        png.set_trns(vec![0, 180]);
+                    }
+                    png.write_header()
+                        .unwrap()
+                        .write_image_data(&pixels)
+                        .unwrap();
+                }
+                let before = std::fs::read(&source).unwrap();
+                let identity = SourceSnapshot::capture(&source, &cancel).unwrap().identity;
+                for distance in [0.0, 1.0] {
+                    let mut settings = PngEncoding::default().encoder().clone();
+                    settings.distance = distance;
+                    if distance > 0.0 {
+                        settings.math_mode = "vardct".into();
+                        settings.force_vardct = true;
+                    }
+                    let encoding = PngEncoding::new(settings, 1).unwrap();
+                    let stage = convert_png_with_limit(
+                        &source,
+                        &root,
+                        &root.join("journal"),
+                        Tools {
+                            encoder: &encoder,
+                            decoder: &decoder,
+                            inspector: &inspector,
+                        },
+                        &cancel,
+                        Duration::from_secs(30),
+                        Some(&identity),
+                        &encoding,
+                        Some(16 * 1024 * 1024),
+                    )
+                    .unwrap();
+                    drop(stage);
+                    assert_eq!(std::fs::read(&source).unwrap(), before);
+                }
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn streamed_png_encoder_supports_output_larger_than_legacy_cap() {
+        use std::io::Write;
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("bin");
+        let (encoder, decoder, inspector) = (
+            bin.join("cjxl.exe"),
+            bin.join("djxl.exe"),
+            bin.join("jxlinfo.exe"),
+        );
+        if [&encoder, &decoder, &inspector]
+            .iter()
+            .any(|p| !p.is_file())
+        {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("jxl-stream-large-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("noise.png");
+        let mut pixels = vec![0u8; 2500 * 2500 * 3];
+        let mut state = 0x1234_5678u32;
+        for pixel in &mut pixels {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            *pixel = state as u8;
+        }
+        {
+            let mut file = std::fs::File::create(&source).unwrap();
+            let mut png = png::Encoder::new(&mut file, 2500, 2500);
+            png.set_color(png::ColorType::Rgb);
+            png.set_depth(png::BitDepth::Eight);
+            png.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+            let mut writer = png.write_header().unwrap();
+            writer.write_image_data(&pixels).unwrap();
+            drop(writer);
+            file.flush().unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let identity = SourceSnapshot::capture(&source, &cancel).unwrap().identity;
+        let converted = convert_png_with_limit(
+            &source,
+            &root,
+            &root.join("journal"),
+            Tools {
+                encoder: &encoder,
+                decoder: &decoder,
+                inspector: &inspector,
+            },
+            &cancel,
+            Duration::from_secs(120),
+            Some(&identity),
+            &PngEncoding::default(),
+            Some(64 * 1024 * 1024),
+        )
+        .unwrap();
+        assert!(converted.verified.identity().size > 16 * 1024 * 1024);
+        assert_eq!(
+            SourceSnapshot::capture(&source, &cancel).unwrap().identity,
+            identity
+        );
+        drop(converted);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn streamed_png_enforces_small_cap_and_retains_original() {
+        let (encoder, decoder, inspector) = (bin("cjxl.exe"), bin("djxl.exe"), bin("jxlinfo.exe"));
+        if !encoder.is_file() || !decoder.is_file() || !inspector.is_file() {
+            return;
+        }
+        let root = temp();
+        let source = root.join("input.png");
+        fs::write(&source, PNG).unwrap();
+        let cancel = AtomicBool::new(false);
+        let identity = SourceSnapshot::capture(&source, &cancel).unwrap().identity;
+        let result = convert_png_with_limit(
+            &source,
+            &root,
+            &root.join("journal"),
+            Tools {
+                encoder: &encoder,
+                decoder: &decoder,
+                inspector: &inspector,
+            },
+            &cancel,
+            Duration::from_secs(30),
+            Some(&identity),
+            &PngEncoding::default(),
+            Some(10),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&source).unwrap(), PNG);
+        let stages: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().ends_with(".tmp.jxl"))
+            })
+            .collect();
+        assert_eq!(stages.len(), 1);
+        assert!(fs::metadata(&stages[0]).unwrap().len() <= 10);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn jfif_lossless_pixels_require_assumption_and_exact_independent_decode() {
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("bin");
+        let (magick, encoder, decoder, inspector) = (
+            bin.join("imagemagick/magick.exe"),
+            bin.join("cjxl.exe"),
+            bin.join("djxl.exe"),
+            bin.join("jxlinfo.exe"),
+        );
+        if [&magick, &encoder, &decoder, &inspector]
+            .iter()
+            .any(|p| !p.is_file())
+        {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("jxl-jfif-pixels-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("source.jpg");
+        let cancel = AtomicBool::new(false);
+        run_tool(
+            &magick,
+            &[
+                "-size".into(),
+                "4x4".into(),
+                "xc:red".into(),
+                "-interlace".into(),
+                "none".into(),
+                source.as_os_str().into(),
+            ],
+            &cancel,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let original = std::fs::read(&source).unwrap();
+        let identity = SourceSnapshot::capture(&source, &cancel).unwrap().identity;
+        let tools = || Tools {
+            encoder: &encoder,
+            decoder: &decoder,
+            inspector: &inspector,
+        };
+        assert!(convert_jfif_pixels_lossless(
+            &source,
+            &root,
+            &root.join("journal"),
+            tools(),
+            &magick,
+            false,
+            &cancel,
+            Duration::from_secs(30),
+            &identity
+        )
+        .is_err());
+        let converted = convert_jfif_pixels_lossless(
+            &source,
+            &root,
+            &root.join("journal"),
+            tools(),
+            &magick,
+            true,
+            &cancel,
+            Duration::from_secs(30),
+            &identity,
+        )
+        .unwrap();
+        assert!(converted.verified.identity().size > 0);
+        let receipt =
+            crate::output_commit::commit_png(converted, &source, &root.join("out.jxl"), &cancel)
+                .unwrap();
+        assert!(
+            crate::output_commit::review_intent(&receipt.intent_path)
+                .unwrap()
+                .completion_marker_present
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        let mut untrusted = original.clone();
+        untrusted.splice(2..2, [0xff, 0xe1, 0, 2]);
+        std::fs::write(&source, &untrusted).unwrap();
+        assert!(convert_jfif_pixels_lossless(
+            &source,
+            &root,
+            &root.join("journal"),
+            tools(),
+            &magick,
+            true,
+            &cancel,
+            Duration::from_secs(30),
+            &identity
+        )
+        .is_err());
+        let changed = SourceSnapshot::capture(&source, &cancel).unwrap().identity;
+        assert!(convert_jfif_pixels_lossless(
+            &source,
+            &root,
+            &root.join("journal"),
+            tools(),
+            &magick,
+            true,
+            &cancel,
+            Duration::from_secs(30),
+            &changed
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), untrusted);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    use std::{fs, path::PathBuf};
+    const PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2,
+        0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 1, 115, 82, 71, 66, 0, 174, 206, 28, 233, 0, 0, 0, 12,
+        73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 201, 254, 146, 239, 0, 0, 0,
+        0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    #[test]
+    fn bmp_lossless_pipe_comparison_preserves_source() {
+        let (encoder, decoder, inspector) = (bin("cjxl.exe"), bin("djxl.exe"), bin("jxlinfo.exe"));
+        if !encoder.is_file() || !decoder.is_file() || !inspector.is_file() {
+            return;
+        }
+        let root = temp();
+        let source = root.join("source.bmp");
+        let mut data = vec![0u8; 70];
+        data[..2].copy_from_slice(b"BM");
+        data[2..6].copy_from_slice(&70u32.to_le_bytes());
+        data[10..14].copy_from_slice(&54u32.to_le_bytes());
+        data[14..18].copy_from_slice(&40u32.to_le_bytes());
+        data[18..22].copy_from_slice(&2i32.to_le_bytes());
+        data[22..26].copy_from_slice(&2i32.to_le_bytes());
+        data[26..28].copy_from_slice(&1u16.to_le_bytes());
+        data[28..30].copy_from_slice(&24u16.to_le_bytes());
+        data[34..38].copy_from_slice(&16u32.to_le_bytes());
+        data[54..62].copy_from_slice(&[255, 0, 0, 255, 255, 255, 0, 0]);
+        data[62..70].copy_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
+        fs::write(&source, &data).unwrap();
+        let cancel = AtomicBool::new(false);
+        let snapshot = SourceSnapshot::capture(&source, &cancel).unwrap();
+        let id = snapshot.identity.clone();
+        drop(snapshot);
+        assert!(convert_bmp_lossless(
+            &source,
+            &root,
+            &root.join("journal"),
+            &root,
+            Tools {
+                encoder: &encoder,
+                decoder: &decoder,
+                inspector: &inspector
+            },
+            false,
+            &cancel,
+            Duration::from_secs(30),
+            &id
+        )
+        .is_err());
+        let result = convert_bmp_lossless(
+            &source,
+            &root,
+            &root.join("journal"),
+            &root,
+            Tools {
+                encoder: &encoder,
+                decoder: &decoder,
+                inspector: &inspector,
+            },
+            true,
+            &cancel,
+            Duration::from_secs(30),
+            &id,
+        )
+        .unwrap();
+        result.verified.assert_unchanged(&cancel).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), data);
+        drop(result);
+        // Top-down BMP uses the same displayed sample order.
+        data[22..26].copy_from_slice(&(-2i32).to_le_bytes());
+        let first: [u8; 8] = data[54..62].try_into().unwrap();
+        let second: [u8; 8] = data[62..70].try_into().unwrap();
+        data[54..62].copy_from_slice(&second);
+        data[62..70].copy_from_slice(&first);
+        fs::write(&source, &data).unwrap();
+        let top = SourceSnapshot::capture(&source, &cancel)
+            .unwrap()
+            .identity
+            .clone();
+        let top_result = convert_bmp_lossless(
+            &source,
+            &root,
+            &root.join("journal"),
+            &root,
+            Tools {
+                encoder: &encoder,
+                decoder: &decoder,
+                inspector: &inspector,
+            },
+            true,
+            &cancel,
+            Duration::from_secs(30),
+            &top,
+        )
+        .unwrap();
+        top_result.verified.assert_unchanged(&cancel).unwrap();
+        drop(top_result);
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            convert_bmp_lossless(
+                &source,
+                &root,
+                &root.join("journal"),
+                &root,
+                Tools {
+                    encoder: &encoder,
+                    decoder: &decoder,
+                    inspector: &inspector
+                },
+                true,
+                &cancelled,
+                Duration::from_secs(30),
+                &top
+            )
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::Interrupted
+        );
+        data[54] = 21;
+        fs::write(&source, &data).unwrap();
+        assert!(convert_bmp_lossless(
+            &source,
+            &root,
+            &root.join("journal"),
+            &root,
+            Tools {
+                encoder: &encoder,
+                decoder: &decoder,
+                inspector: &inspector
+            },
+            true,
+            &cancel,
+            Duration::from_secs(30),
+            &top
+        )
+        .is_err());
+        assert_eq!(fs::read(&source).unwrap(), data);
+        fs::remove_dir_all(root).unwrap();
+    }
+    fn temp() -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "jxl-pixel-conversion-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir(&p).unwrap();
+        p
+    }
+    fn bin(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("bin")
+            .join(name)
+    }
+    #[test]
+    fn converts_a_tagged_png_and_checks_independent_tools() {
+        let encoder = bin("cjxl.exe");
+        let decoder = bin("djxl.exe");
+        let inspector = bin("jxlinfo.exe");
+        if !encoder.is_file() || !decoder.is_file() || !inspector.is_file() {
+            eprintln!("Native tools unavailable; conversion fixture skipped");
+            return;
+        }
+        let root = temp();
+        let input = root.join("source.png");
+        fs::write(&input, PNG).unwrap();
+        let result = convert_png(
+            &input,
+            &root,
+            &root.join("journal"),
+            Tools {
+                encoder: &encoder,
+                decoder: &decoder,
+                inspector: &inspector,
+            },
+            &AtomicBool::new(false),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert!(result.verified.identity().size > 0);
+        assert!(result.stage.path().is_file());
+        assert_eq!(fs::read(&input).unwrap(), PNG);
+        drop(result);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn verified_png_stage_can_be_published_without_touching_source() {
+        let (encoder, decoder, inspector) = (bin("cjxl.exe"), bin("djxl.exe"), bin("jxlinfo.exe"));
+        if !encoder.is_file() || !decoder.is_file() || !inspector.is_file() {
+            return;
+        }
+        let root = temp();
+        let input = root.join("source.png");
+        fs::write(&input, PNG).unwrap();
+        let cancel = AtomicBool::new(false);
+        let converted = convert_png(
+            &input,
+            &root,
+            &root.join("journal"),
+            Tools {
+                encoder: &encoder,
+                decoder: &decoder,
+                inspector: &inspector,
+            },
+            &cancel,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let expected = converted.verified.identity().clone();
+        drop(converted.verified);
+        let output = root.join("result.jxl");
+        crate::output_publish::publish_no_clobber(&converted.stage, &expected, &output, &cancel)
+            .unwrap();
+        assert!(output.is_file());
+        assert_eq!(fs::read(&input).unwrap(), PNG);
+        drop(converted.stage);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn rejects_untagged_or_malformed_png_without_touching_source() {
+        let root = temp();
+        let input = root.join("source.png");
+        fs::write(&input, b"not a png").unwrap();
+        let missing = root.join("missing.exe");
+        assert!(convert_png(
+            &input,
+            &root,
+            &root.join("journal"),
+            Tools {
+                encoder: &missing,
+                decoder: &missing,
+                inspector: &missing
+            },
+            &AtomicBool::new(false),
+            Duration::from_secs(1)
+        )
+        .is_err());
+        assert_eq!(fs::read(&input).unwrap(), b"not a png");
+        assert!(!root.join("journal").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn failed_encoder_retains_original_and_owned_stage() {
+        let root = temp();
+        let input = root.join("source.png");
+        fs::write(&input, PNG).unwrap();
+        let missing = root.join("missing.exe");
+        let result = convert_png(
+            &input,
+            &root,
+            &root.join("journal"),
+            Tools {
+                encoder: &missing,
+                decoder: &missing,
+                inspector: &missing,
+            },
+            &AtomicBool::new(false),
+            Duration::from_secs(1),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&input).unwrap(), PNG);
+        assert_eq!(fs::read_dir(root.join("journal")).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_independent_decode_keeps_source_and_stage() {
+        let encoder = bin("cjxl.exe");
+        if !encoder.is_file() {
+            eprintln!("Native encoder unavailable; conversion fixture skipped");
+            return;
+        }
+        let root = temp();
+        let input = root.join("source.png");
+        fs::write(&input, PNG).unwrap();
+        let missing = root.join("missing.exe");
+        let result = convert_png(
+            &input,
+            &root,
+            &root.join("journal"),
+            Tools {
+                encoder: &encoder,
+                decoder: &missing,
+                inspector: &missing,
+            },
+            &AtomicBool::new(false),
+            Duration::from_secs(30),
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&input).unwrap(), PNG);
+        assert_eq!(fs::read_dir(root.join("journal")).unwrap().count(), 1);
+        assert!(fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(
+                |entry| entry.path().extension().is_some_and(|ext| ext == "jxl")
+                    && entry.metadata().unwrap().len() > 0
+            ));
+        fs::remove_dir_all(root).unwrap();
+    }
+}

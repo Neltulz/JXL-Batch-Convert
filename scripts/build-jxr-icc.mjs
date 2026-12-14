@@ -1,0 +1,14 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const vswhere = join(process.env['ProgramFiles(x86)'], 'Microsoft Visual Studio/Installer/vswhere.exe');
+const vs = execFileSync(vswhere, ['-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'], {encoding:'utf8', windowsHide:true}).trim();
+if (!vs) throw new Error('Visual Studio C++ build tools are required.');
+const work = join(root, 'target', 'jxr-icc-builds', randomUUID());
+mkdirSync(work, {recursive:true});
+const exe = join(root, 'bin', 'jxr-icc.exe');
+const command = `"${join(vs, 'VC/Auxiliary/Build/vcvars64.bat')}" && cl.exe /nologo /std:c++17 /O2 /EHsc /MT "${join(root, 'native/jxr-preview.cpp')}" /Fe:"${exe}" /link windowscodecs.lib ole32.lib`;
+execFileSync('cmd.exe', ['/d','/s','/c', `"${command}"`], {cwd:work, stdio:'inherit', windowsHide:true, windowsVerbatimArguments:true});

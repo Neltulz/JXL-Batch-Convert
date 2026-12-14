@@ -1,0 +1,288 @@
+//! Bounded diagnostics formatting. Never accesses the clipboard.
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    io::{self, Read},
+    path::Path,
+};
+const MAX_INPUT: usize = 512 * 1024;
+const MAX_OUTPUT: usize = 1024 * 1024;
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Short,
+    Verbose,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entry {
+    level: String,
+    message: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Request {
+    kind: Kind,
+    #[serde(default)]
+    issues_only: bool,
+    entries: Vec<Entry>,
+    error: Option<String>,
+}
+fn valid(s: &str, max: usize) -> bool {
+    !s.contains('\0') && s.encode_utf16().count() <= max
+}
+fn redacted(input: &str) -> String {
+    input
+        .lines()
+        .map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if [
+                "password",
+                "authorization",
+                "api_key",
+                "api-key",
+                "secret",
+                "token",
+                "cookie",
+            ]
+            .iter()
+            .any(|word| lower.contains(word))
+            {
+                return "[redacted sensitive line]".to_owned();
+            }
+            let b = line.as_bytes();
+            for i in 0..b.len() {
+                if (i + 2 < b.len()
+                    && b[i].is_ascii_alphabetic()
+                    && b[i + 1] == b':'
+                    && matches!(b[i + 2], b'\\' | b'/'))
+                    || (i + 1 < b.len() && b[i] == b'\\' && b[i + 1] == b'\\')
+                {
+                    return format!("{}[path redacted]", &line[..i]);
+                }
+            }
+            line.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+pub struct CheckpointInfo {
+    pub status: &'static str,
+    pub counts: BTreeMap<String, usize>,
+}
+/// Treat invalid/unreadable checkpoint contents as a status, never as trusted evidence.
+pub fn inspect_checkpoint(directory: &Path) -> CheckpointInfo {
+    let fallback = || CheckpointInfo {
+        status: "unreadable",
+        counts: BTreeMap::new(),
+    };
+    let path = directory.join("batch-queue.json");
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return CheckpointInfo {
+                status: "none",
+                counts: BTreeMap::new(),
+            }
+        }
+        Err(_) => return fallback(),
+        Ok(m) if !m.is_file() || m.file_type().is_symlink() || m.len() > 16 * 1024 * 1024 => {
+            return fallback()
+        }
+        Ok(_) => (),
+    }
+    let Ok(dir) = crate::output_commit::journal_io::LockedDirectory::open(directory) else {
+        return fallback();
+    };
+    let Ok(file) = dir.read_locked(&path) else {
+        return fallback();
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(16 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > 16 * 1024 * 1024
+    {
+        return fallback();
+    }
+    let Ok(checkpoint) = serde_json::from_slice::<crate::checkpoint::Checkpoint>(&bytes) else {
+        return fallback();
+    };
+    if checkpoint.validate().is_err() {
+        return fallback();
+    }
+    let mut counts = BTreeMap::new();
+    for state in checkpoint.states.values() {
+        let key = match state {
+            crate::checkpoint::QueueState::Pending => "pending",
+            crate::checkpoint::QueueState::Active => "active",
+            crate::checkpoint::QueueState::Finished => "finished",
+            crate::checkpoint::QueueState::Succeeded => "succeeded",
+            crate::checkpoint::QueueState::Failed => "failed",
+            crate::checkpoint::QueueState::Skipped => "skipped",
+        };
+        *counts.entry(key.to_owned()).or_insert(0) += 1;
+    }
+    CheckpointInfo {
+        status: "valid",
+        counts,
+    }
+}
+pub fn format(
+    request: Request,
+    version: &str,
+    settings: &Value,
+    checkpoint: &CheckpointInfo,
+) -> Result<String, &'static str> {
+    if request.entries.len() > 200
+        || !valid(version, 64)
+        || request.error.as_ref().is_some_and(|v| !valid(v, 4000))
+    {
+        return Err("Invalid diagnostics request.");
+    }
+    let mut size = request.error.as_ref().map_or(0, String::len);
+    for e in &request.entries {
+        if !valid(&e.level, 32) || !valid(&e.message, 4000) {
+            return Err("Invalid diagnostics request.");
+        }
+        size = size
+            .checked_add(e.level.len() + e.message.len())
+            .ok_or("Diagnostics too large.")?;
+        if size > MAX_INPUT {
+            return Err("Diagnostics too large.");
+        }
+    }
+    let mut lines = vec![
+        format!(
+            "JXL Batch Convert {} — {}",
+            version,
+            match request.kind {
+                Kind::Short => "short log",
+                Kind::Verbose => "verbose diagnostics",
+            }
+        ),
+        format!("Checkpoint: {}", checkpoint.status),
+    ];
+    if let Some(error) = request.error {
+        lines.push(format!("Application error: {}", redacted(&error)));
+    }
+    lines.push(String::new());
+    lines.push("Recent conversion log:".into());
+    let limit = match request.kind {
+        Kind::Short => 25,
+        Kind::Verbose => 200,
+    };
+    let filtered: Vec<_> = request
+        .entries
+        .iter()
+        .filter(|e| {
+            !request.issues_only
+                || matches!(
+                    e.level.as_str(),
+                    "error" | "warning" | "warn" | "needs-review"
+                )
+        })
+        .collect();
+    if filtered.is_empty() {
+        lines.push(
+            if request.issues_only {
+                "(no warnings or errors in this session)"
+            } else {
+                "(no entries in this session)"
+            }
+            .into(),
+        );
+    }
+    for entry in filtered.iter().skip(filtered.len().saturating_sub(limit)) {
+        lines.push(format!(
+            "[{}] {}",
+            redacted(&entry.level),
+            redacted(&entry.message)
+        ));
+    }
+    if matches!(request.kind, Kind::Verbose) {
+        let mut safe = serde_json::Map::new();
+        for key in [
+            "distance",
+            "effort",
+            "maxJobs",
+            "encoderThreads",
+            "outputBitDepth",
+            "minFreeDiskMiB",
+            "minFreeMemoryMiB",
+            "estimatedJobMemoryMiB",
+            "encoderTimeoutMinutes",
+        ] {
+            if let Some(v) = settings.get(key) {
+                safe.insert(key.into(), v.clone());
+            }
+        }
+        lines.extend([
+            String::new(),
+            format!(
+                "System: {} {}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+            format!(
+                "Checkpoint states: {}",
+                serde_json::to_string(&checkpoint.counts)
+                    .map_err(|_| "Invalid checkpoint status.")?
+            ),
+            format!(
+                "Settings (selected non-path fields): {}",
+                Value::Object(safe)
+            ),
+            "Main-process errors: not recorded by this build.".into(),
+        ]);
+    }
+    let report = lines.join("\n");
+    if report.len() > MAX_OUTPUT {
+        return Err("Diagnostics too large.");
+    }
+    Ok(report)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn filters_limits_and_redacts_without_clipboard_access() {
+        let req:Request=serde_json::from_value(json!({"kind":"verbose","issuesOnly":true,"entries":[{"level":"info","message":"skip"},{"level":"error","message":"failed C:\\Users\\person\\photo.jpg"},{"level":"warning","message":"token=secret"}]})).unwrap();
+        let report = format(
+            req,
+            "0.2.15",
+            &json!({"distance":1.5,"cjxlPath":"C:\\private\\tool.exe"}),
+            &CheckpointInfo {
+                status: "valid",
+                counts: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        assert!(!report.contains("person"));
+        assert!(!report.contains("token=secret"));
+        assert!(!report.contains("private"));
+        assert!(!report.contains("skip"));
+        assert!(report.contains("[path redacted]"));
+        assert!(report.contains("distance"));
+        let req: Request = serde_json::from_value(
+            json!({"kind":"short","entries":[{"level":"error","message":"x".repeat(4001)}]}),
+        )
+        .unwrap();
+        assert!(format(
+            req,
+            "0.2.15",
+            &json!({}),
+            &CheckpointInfo {
+                status: "none",
+                counts: BTreeMap::new()
+            }
+        )
+        .is_err());
+        assert!(
+            serde_json::from_value::<Request>(json!({"kind":"short","entries":[],"extra":1}))
+                .is_err()
+        );
+    }
+}

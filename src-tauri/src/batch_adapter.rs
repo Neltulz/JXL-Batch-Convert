@@ -1,0 +1,1502 @@
+//! DesktopApi-shaped adapter registered only with the experimental batch feature.
+//! Tauri capability/origin enforcement and filesystem safety review must be
+//! completed before exposing these commands in a production build.
+//! The main-window label and top-level URL do not attest the invoking frame:
+//! Tauri's ordinary command arguments do not expose a reliable main-frame flag.
+use crate::{
+    batch_coordinator::{self, BatchCoordinator, FileStatus, ProgressKind},
+    batch_scheduler::BatchEvent,
+    drop_intake::DropState,
+    settings::Settings,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    path::PathBuf,
+    sync::{mpsc, Arc, Mutex},
+    thread,
+    time::Duration,
+};
+use tauri::{Emitter, State, WebviewWindow};
+
+const MAX_BATCH_EVENTS: usize = 64;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApiBatchRequest {
+    file_ids: Vec<String>,
+    settings: Value,
+    #[serde(default)]
+    color_interpretations: Option<Value>,
+    #[serde(default)]
+    encoding_overrides: Option<Value>,
+    #[serde(default)]
+    exr_selections: Option<Value>,
+    #[serde(default)]
+    reviewed_source_identities: Option<Value>,
+    #[serde(default)]
+    iff_alpha_associations: Option<Value>,
+}
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiSummary {
+    succeeded: usize,
+    failed: usize,
+    needs_review: usize,
+    skipped: usize,
+    cancelled: bool,
+    input_bytes: u64,
+    output_bytes: u64,
+    elapsed_ms: u64,
+}
+#[derive(Clone, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+enum ConversionEvent {
+    Started {
+        total: usize,
+    },
+    Progress {
+        completed: usize,
+        total: usize,
+    },
+    File {
+        file_id: String,
+        name: String,
+        status: &'static str,
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output_path: Option<PathBuf>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        input_bytes: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output_bytes: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        review_issue: Option<String>,
+    },
+    Warning {
+        name: String,
+        message: String,
+    },
+    OriginalMoved {
+        file_id: String,
+        old_path: PathBuf,
+        new_path: PathBuf,
+    },
+    OriginalInvalidated {
+        file_id: String,
+    },
+    PauseState {
+        paused: bool,
+    },
+    Finished {
+        summary: ApiSummary,
+    },
+}
+#[derive(Clone, Debug)]
+struct FileEntry {
+    id: String,
+    name: String,
+    path: PathBuf,
+}
+pub struct TrustedBatchPaths {
+    pub checkpoint: PathBuf,
+    pub journal: PathBuf,
+    pub scratch_root: PathBuf,
+    pub reference_decoder: PathBuf,
+    pub encoder: PathBuf,
+    pub decoder: PathBuf,
+    pub inspector: PathBuf,
+}
+struct Active {
+    id: u64,
+    pause: Arc<Mutex<Option<bool>>>,
+    _encoder_grant: Option<Arc<crate::encoder_grants::EncoderGrant>>,
+    #[cfg(windows)]
+    _registry_lease: Option<crate::recovered_registry::RegistryLease>,
+    #[cfg(windows)]
+    _admission_lease: crate::admission_lease::AdmissionLease,
+}
+pub struct BatchAdapter {
+    catalog: Arc<DropState>,
+    coordinator: Arc<BatchCoordinator>,
+    paths: TrustedBatchPaths,
+    active: Arc<Mutex<Option<Active>>>,
+}
+impl BatchAdapter {
+    pub fn new(catalog: Arc<DropState>, paths: TrustedBatchPaths) -> Self {
+        Self {
+            catalog,
+            coordinator: Arc::new(BatchCoordinator::default()),
+            paths,
+            active: Arc::new(Mutex::new(None)),
+        }
+    }
+    /// Private action coordination shares this exact batch gate and catalog.
+    #[cfg(windows)]
+    pub(crate) fn move_dependencies(&self) -> (Arc<BatchCoordinator>, Arc<DropState>, PathBuf) {
+        (
+            self.coordinator.clone(),
+            self.catalog.clone(),
+            self.paths.journal.clone(),
+        )
+    }
+}
+fn no_overrides(v: &Option<Value>, selected: &std::collections::HashSet<&str>) -> bool {
+    v.as_ref().is_none_or(|v| {
+        v.is_null()
+            || v.as_object().is_some_and(|m| {
+                m.len() <= selected.len()
+                    && m.iter()
+                        .all(|(id, value)| selected.contains(id.as_str()) && value.is_null())
+            })
+    })
+}
+pub(crate) const RECOVERED_POLICY_ERROR: &str = "Recovered files require Rename new, Keep originals, and protected originals set to Keep for review.";
+pub(crate) fn recovered_policy_is_safe(settings: &serde_json::Value) -> bool {
+    settings["existingAction"] == "rename-new"
+        && settings["originalAction"] == "keep"
+        && settings["protectOriginals"] == true
+        && settings["protectedOriginalAction"] == "keep"
+}
+#[cfg(windows)]
+fn load_recovered_policy(
+    root: &std::path::Path,
+    catalog: &DropState,
+    settings: &Settings,
+) -> Result<Option<crate::recovered_registry::RegistryLease>, String> {
+    let value = serde_json::to_value(settings).map_err(|_| "Invalid batch settings.")?;
+    match crate::recovered_registry::acquire_batch_lease(root) {
+        Ok((lease, history, fresh)) => {
+            if !fresh && !recovered_policy_is_safe(&value) {
+                return Err("This profile's earlier recovered-file history is unverified. Choose Rename new, Keep originals, and Keep for review for protected originals before converting.".into());
+            }
+            catalog.merge_recovered_history(history)?;
+            Ok(Some(lease))
+        }
+        Err(_) => {
+            if recovered_policy_is_safe(&value) {
+                Ok(None)
+            } else {
+                Err("Recovered-file history is unverified or unavailable. Choose Rename new, Keep originals, and Keep for review for protected originals before converting.".into())
+            }
+        }
+    }
+}
+fn validate_request(
+    request: ApiBatchRequest,
+    catalog: &DropState,
+) -> Result<
+    (
+        Vec<String>,
+        Settings,
+        Vec<FileEntry>,
+        crate::per_file_settings::Choices,
+    ),
+    String,
+> {
+    let selected: std::collections::HashSet<&str> =
+        request.file_ids.iter().map(String::as_str).collect();
+    if request.file_ids.is_empty()
+        || request.file_ids.len() > 10_000
+        || !no_overrides(&request.exr_selections, &selected)
+    {
+        return Err("Unsupported batch options.".into());
+    }
+    let mut choices = crate::per_file_settings::Choices::parse_maps(
+        &request.file_ids,
+        request.color_interpretations,
+        request.encoding_overrides,
+        request.exr_selections,
+        request.reviewed_source_identities,
+    )
+    .map_err(|_| "Unsupported batch options.")?;
+    if let Some(value) = request.iff_alpha_associations {
+        choices.iff_alpha =
+            serde_json::from_value(value).map_err(|_| "Unsupported batch options.")?;
+        choices
+            .validate(&request.file_ids)
+            .map_err(|_| "Unsupported batch options.")?;
+        for (id, alpha) in &choices.iff_alpha {
+            if alpha.is_some()
+                && choices
+                    .identities
+                    .get(id)
+                    .and_then(|v| v.as_ref())
+                    .is_none()
+            {
+                return Err(
+                    "A reviewed source identity is required for each IFF alpha choice.".into(),
+                );
+            }
+        }
+    }
+    for (id, color) in &choices.colors {
+        if color.is_some()
+            && choices
+                .identities
+                .get(id)
+                .and_then(|v| v.as_ref())
+                .is_none()
+        {
+            return Err("A reviewed source identity is required for each color choice.".into());
+        }
+    }
+    for (id, override_value) in &choices.encoding {
+        if override_value.is_some()
+            && choices
+                .identities
+                .get(id)
+                .and_then(|v| v.as_ref())
+                .is_none()
+        {
+            return Err("A reviewed source identity is required for each encoding choice.".into());
+        }
+    }
+    let settings = Settings::parse(request.settings).map_err(|_| "Invalid batch settings.")?;
+    let policy = serde_json::to_value(&settings).map_err(|_| "Invalid batch settings.")?;
+    if !recovered_policy_is_safe(&policy)
+        && request.file_ids.iter().any(|id| {
+            catalog
+                .resolve_bound(id)
+                .is_ok_and(|(_, recovered)| recovered.is_some())
+        })
+    {
+        return Err(RECOVERED_POLICY_ERROR.into());
+    }
+    validate_batch_settings(&settings)?;
+    let mut unique = std::collections::HashSet::new();
+    let mut entries = Vec::new();
+    for id in &request.file_ids {
+        if uuid::Uuid::parse_str(id).is_err() || !unique.insert(id) {
+            return Err("Invalid file selection.".into());
+        }
+        let path = catalog
+            .resolve_id(id)
+            .map_err(|_| "File selection is no longer authorized.")?;
+        let ext = path
+            .extension()
+            .and_then(|v| v.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if choices.iff_alpha.get(id).and_then(|v| v.as_ref()).is_some() && ext != "iff" {
+            return Err("IFF alpha choices require an IFF source.".into());
+        }
+        if !crate::input_validation::is_supported(&path) {
+            return Err("A selected file format is not supported by the catalog.".into());
+        }
+        let name = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .ok_or("Invalid file name.")?
+            .to_owned();
+        entries.push(FileEntry {
+            id: id.clone(),
+            name,
+            path,
+        });
+    }
+    Ok((request.file_ids, settings, entries, choices))
+}
+fn validate_batch_settings(settings: &Settings) -> Result<(), String> {
+    if crate::batch_service::PngBatchSettings::from_global_mixed(settings).is_ok() {
+        return Ok(());
+    }
+    #[cfg(all(windows, feature = "experimental-original-actions"))]
+    {
+        crate::original_auto_move::AutomaticMovePolicy::from_settings_allow_archive(settings)
+            .map_err(|_| "Choose Keep, Move or Permanently delete originals with protection enabled, and Keep or Archive protected originals. Recycle and protected moves are not available yet.")?;
+        let mut normalized =
+            serde_json::to_value(settings).map_err(|_| "Invalid batch settings.")?;
+        normalized["originalAction"] = "keep".into();
+        normalized["protectedOriginalAction"] = "keep".into();
+        let normalized = Settings::parse(normalized).map_err(|_| "Invalid batch settings.")?;
+        crate::batch_service::PngBatchSettings::from_global_mixed(&normalized)
+            .map_err(|_| "These batch settings are not supported yet.")?;
+        return Ok(());
+    }
+    #[cfg(not(all(windows, feature = "experimental-original-actions")))]
+    {
+        let value = serde_json::to_value(settings).map_err(|_| "Invalid batch settings.")?;
+        if value["originalAction"] != "keep"
+            || (value["protectOriginals"] == true && value["protectedOriginalAction"] != "keep")
+        {
+            return Err("Original-file actions are not yet available. Choose Keep originals and Keep in place for review, then start the batch again.".into());
+        }
+        Err("These batch settings are not supported yet.".into())
+    }
+}
+pub(crate) fn trusted_url(label: &str, url: &tauri::Url) -> bool {
+    if label != "main" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    match (url.scheme(), url.host_str(), url.port()) {
+        ("tauri", Some("localhost"), None) | ("http" | "https", Some("tauri.localhost"), None) => {
+            true
+        }
+        ("http", Some("127.0.0.1"), Some(1420)) if cfg!(debug_assertions) => true,
+        _ => false,
+    }
+}
+fn validate_window(window: &WebviewWindow) -> Result<(), String> {
+    let url = window.url().map_err(|_| "Untrusted window.")?;
+    if !trusted_url(window.label(), &url) {
+        return Err("Untrusted window.".into());
+    }
+    Ok(())
+}
+/// Only fixed, non-sensitive explanations may cross the renderer boundary.
+pub(crate) fn safe_unsupported_message(message: &str) -> Option<&str> {
+    if let Some(extension) = message
+        .strip_prefix("The .")
+        .and_then(|s| s.strip_suffix(" format is not yet supported for conversion. Original kept."))
+    {
+        if !extension.is_empty()
+            && extension.bytes().all(|b| b.is_ascii_alphanumeric())
+            && crate::input_validation::is_supported(&std::path::PathBuf::from(format!(
+                "input.{extension}"
+            )))
+        {
+            return Some(message);
+        }
+    }
+    match message {
+        "JFIF layout or metadata needs review"
+        | "Choose an sRGB interpretation before converting JFIF"
+        | "Lossy JFIF settings are not supported"
+        | "Per-file encoding settings are not supported for this format."
+        | "These per-file JPEG encoding settings are not supported."
+        | "BMP conversion does not yet support these output settings. Original kept."
+        | "BMP layout or metadata is not supported; original kept."
+        | "BMP currently requires assumed sRGB, distance 0–5, effort 1–9, 8-bit or auto depth and one thread"
+        | "BMP/JFIF currently requires assumed sRGB, distance 0, effort 3, auto depth and one thread."
+        | "JPEG transcode requires auto depth, effort 7 and one encoder thread."
+        | "WebP currently requires assumed sRGB, distance 0–5, effort 1–9, 8-bit or auto depth and one thread"
+        | "TIFF currently requires assumed sRGB, distance 0–5, effort 1–9, 8/16-bit or auto depth and one thread"
+        | "TGA currently requires assumed sRGB, distance 0–5, effort 1–9, 8-bit or auto depth and one thread"
+        | "TGA layout, alpha or metadata needs review"
+        | "GIF animation, transparency or metadata needs review"
+        | "GIF currently requires assumed sRGB, distance 0–5, effort 1–9, 8-bit or auto depth and one thread"
+        | "HEIC requires explicit sRGB, distance 0–5, effort 1–9, 8-bit or auto depth and one thread"
+        | "Recovered files require Rename new, Keep originals, and protected originals set to Keep for review."
+        | "This AVIF layout, color, alpha or precision is not supported; the original was kept."
+        | "AVIF requires supported lossless or lossy settings, auto depth, one thread and default output naming."
+        | "AVIF requires supported lossless or lossy settings, auto depth and one thread."
+        | "AVIF custom output naming currently requires an 8-bit source; original kept."
+        | "AVIF source precision does not match its output plan; original kept."
+        | "These per-file encoding settings are not supported for PNG."
+        | "This per-file color choice is not supported by the current encoder."
+        | "Only sRGB IFF conversion is currently supported"
+        | "IFF currently requires lossless modular, auto depth, effort 4 and one thread" => {
+            Some(message)
+        }
+        _ => None,
+    }
+}
+fn map_progress(
+    progress: batch_coordinator::Progress,
+    entries: &[FileEntry],
+) -> Result<Vec<ConversionEvent>, ()> {
+    Ok(match progress.kind {
+        ProgressKind::Accepted => vec![],
+        ProgressKind::Scheduler(BatchEvent::Started { total }) => {
+            vec![ConversionEvent::Started { total }]
+        }
+        ProgressKind::Scheduler(BatchEvent::JobFinished {
+            completed, total, ..
+        }) => vec![ConversionEvent::Progress { completed, total }],
+        ProgressKind::Scheduler(_) => vec![],
+        ProgressKind::FileResult {
+            index,
+            status,
+            output_path,
+            input_bytes,
+            output_bytes,
+            error,
+            review_issue,
+        } => {
+            let file = entries.get(index).ok_or(())?;
+            let (status, message) = match status {
+                FileStatus::Succeeded => ("success", "Converted."),
+                FileStatus::SucceededFallback => (
+                    "success",
+                    "Converted using lossless JPEG transcode fallback.",
+                ),
+                FileStatus::SucceededFallbackRetained => (
+                    "success",
+                    "Converted using lossless JPEG transcode fallback; temporary retained for recovery.",
+                ),
+                FileStatus::Skipped => ("skipped", "Output already exists."),
+                FileStatus::Failed | FileStatus::Panicked => {
+                    ("error", "Conversion failed; review diagnostics.")
+                }
+                FileStatus::Cancelled => ("cancelled", "Conversion cancelled."),
+                FileStatus::NeedsReview => ("needs-review", "Review required before conversion."),
+            };
+            vec![ConversionEvent::File {
+                file_id: file.id.clone(),
+                name: file.name.clone(),
+                status,
+                message: if status == "needs-review" {
+                    error.unwrap_or_else(|| message.into())
+                } else if status == "error" {
+                    let unsupported_format = file.path.extension().and_then(|v| v.to_str()).is_some_and(|ext| {
+                        crate::input_validation::is_supported(&file.path)
+                            && error.as_deref() == Some(format!("The .{ext} format is not yet supported for conversion. Original kept.").as_str())
+                    });
+                    if unsupported_format {
+                        "This format is not yet supported. Original kept.".into()
+                    } else {
+                        error
+                            .as_deref()
+                            .and_then(safe_unsupported_message)
+                            .unwrap_or(message)
+                            .into()
+                    }
+                } else {
+                    message.into()
+                },
+                output_path,
+                input_bytes,
+                output_bytes,
+                review_issue,
+            }]
+        }
+        ProgressKind::OriginalAction {
+            index,
+            status,
+            message,
+            destination,
+        } => {
+            let entry = entries.get(index).ok_or(())?;
+            let mut events = vec![ConversionEvent::Warning {
+                name: entry.name.clone(),
+                message,
+            }];
+            if status == "moved" {
+                if let Some(new_path) = destination {
+                    events.push(ConversionEvent::OriginalMoved {
+                        file_id: entry.id.clone(),
+                        old_path: entry.path.clone(),
+                        new_path,
+                    });
+                } else {
+                    events.push(ConversionEvent::OriginalInvalidated {
+                        file_id: entry.id.clone(),
+                    });
+                }
+            } else if status == "invalidated" || status == "deleted" {
+                events.push(ConversionEvent::OriginalInvalidated {
+                    file_id: entry.id.clone(),
+                });
+            }
+            events
+        }
+        ProgressKind::Finished(summary) => {
+            if summary.unmeasured_successes != 0 {
+                return Err(());
+            }
+            let mut events = Vec::new();
+            if let Some(error) = &summary.error {
+                events.push(ConversionEvent::Warning {
+                    name: "Batch".into(),
+                    message: safe_unsupported_message(error)
+                        .unwrap_or("Batch could not complete; review diagnostics.")
+                        .into(),
+                });
+            }
+            events.push(ConversionEvent::Finished {
+                summary: ApiSummary {
+                    succeeded: summary.succeeded,
+                    failed: summary.failed,
+                    needs_review: summary.needs_review,
+                    skipped: summary.skipped,
+                    cancelled: summary.cancelled,
+                    input_bytes: summary.input_bytes,
+                    output_bytes: summary.output_bytes,
+                    elapsed_ms: summary.elapsed_ms,
+                },
+            });
+            events
+        }
+    })
+}
+fn collect_progress(
+    first: batch_coordinator::Progress,
+    receiver: &mpsc::Receiver<batch_coordinator::Progress>,
+    id: u64,
+    expected: &mut u64,
+    entries: &[FileEntry],
+    capacity: usize,
+) -> Result<(Vec<ConversionEvent>, bool), ()> {
+    let mut events = Vec::new();
+    let mut pending = Some(first);
+    let mut processed = 0;
+    while let Some(item) = pending {
+        if item.batch_id != id || item.sequence != *expected {
+            return Err(());
+        }
+        *expected += 1;
+        processed += 1;
+        let terminal = matches!(item.kind, ProgressKind::Finished(_));
+        events.extend(map_progress(item, entries)?);
+        if terminal {
+            return Ok((events, true));
+        }
+        if processed >= MAX_BATCH_EVENTS || events.len() + 2 > capacity {
+            break;
+        }
+        pending = receiver.try_recv().ok();
+    }
+    Ok((events, false))
+}
+
+#[cfg(all(windows, feature = "experimental-original-actions"))]
+fn archive_tool_path(request: &batch_coordinator::BatchRequest) -> std::io::Result<PathBuf> {
+    Ok(request
+        .decoder
+        .parent()
+        .ok_or_else(|| std::io::Error::other("Archive tool unavailable"))?
+        .join("7za.exe"))
+}
+
+#[cfg(all(windows, feature = "experimental-original-actions"))]
+fn start_experimental(
+    coordinator: &Arc<BatchCoordinator>,
+    request: batch_coordinator::BatchRequest,
+    thumbnails: crate::thumbnail_commands::ThumbnailState,
+) -> std::io::Result<(u64, mpsc::Receiver<batch_coordinator::Progress>)> {
+    let settings = serde_json::to_value(&request.settings).map_err(std::io::Error::other)?;
+    if settings["protectOriginals"] == true && settings["protectedOriginalAction"] == "archive" {
+        let seven_zip = archive_tool_path(&request)?;
+        coordinator.start_automatic_with_archives(request, thumbnails, seven_zip)
+    } else if settings["originalAction"] == "move" || settings["originalAction"] == "delete" {
+        coordinator.start_automatic(request, thumbnails)
+    } else {
+        coordinator.start(request)
+    }
+}
+
+#[tauri::command]
+pub fn start_batch(
+    window: WebviewWindow,
+    state: State<'_, BatchAdapter>,
+    thumbnails: State<'_, crate::thumbnail_commands::ThumbnailState>,
+    grants: State<'_, crate::encoder_grants::EncoderGrants>,
+    request: ApiBatchRequest,
+) -> Result<(), String> {
+    #[cfg(not(all(windows, feature = "experimental-original-actions")))]
+    let _ = &thumbnails;
+    validate_window(&window)?;
+    let (ids, settings, entries, choices) = validate_request(request, &state.catalog)?;
+    #[cfg(windows)]
+    let admission_lease = crate::admission_lease::acquire(
+        state
+            .paths
+            .checkpoint
+            .parent()
+            .ok_or("Recovery history directory is unavailable.")?,
+    )
+    .map_err(|_| {
+        "Another batch, recovery, or original action is active; try again after it finishes."
+    })?;
+    #[cfg(windows)]
+    crate::unresolved_output_gate::check(
+        state
+            .paths
+            .checkpoint
+            .parent()
+            .ok_or("Recovery history directory is unavailable.")?,
+        &state.paths.journal,
+    )
+    .map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    let registry_lease = load_recovered_policy(
+        state
+            .paths
+            .checkpoint
+            .parent()
+            .ok_or("Recovery history directory is unavailable.")?,
+        &state.catalog,
+        &settings,
+    )?;
+    let (encoder, encoder_grant) =
+        crate::encoder_binding::resolve(&settings, &state.paths.encoder, &grants)?;
+    let mut active = state
+        .active
+        .lock()
+        .map_err(|_| "Batch service unavailable.")?;
+    if active.is_some() {
+        return Err("A batch is already active.".into());
+    }
+    let batch_request = batch_coordinator::BatchRequest {
+        catalog: state.catalog.clone(),
+        ids,
+        settings,
+        choices,
+        checkpoint: state.paths.checkpoint.clone(),
+        journal: state.paths.journal.clone(),
+        scratch_root: state.paths.scratch_root.clone(),
+        reference_decoder: state.paths.reference_decoder.clone(),
+        encoder,
+        decoder: state.paths.decoder.clone(),
+        inspector: state.paths.inspector.clone(),
+    };
+    #[cfg(all(windows, feature = "experimental-original-actions"))]
+    let started = start_experimental(
+        &state.coordinator,
+        batch_request,
+        thumbnails.inner().clone(),
+    );
+    #[cfg(not(all(windows, feature = "experimental-original-actions")))]
+    let started = state.coordinator.start(batch_request);
+    let (id, progress) =
+        started.map_err(|_| "Batch could not start safely; review diagnostics.")?;
+    let pause = Arc::new(Mutex::new(None));
+    *active = Some(Active {
+        id,
+        pause: pause.clone(),
+        _encoder_grant: encoder_grant,
+        #[cfg(windows)]
+        _registry_lease: registry_lease,
+        #[cfg(windows)]
+        _admission_lease: admission_lease,
+    });
+    let coordinator = state.coordinator.clone();
+    let active_state = state.active.clone();
+    let spawn = thread::Builder::new()
+        .name("jxl-batch-events".into())
+        .spawn(move || {
+            let mut expected = 0u64;
+            let mut done = false;
+            while !done {
+                let mut batch = Vec::with_capacity(MAX_BATCH_EVENTS);
+                if let Ok(mut pending) = pause.lock() {
+                    if let Some(paused) = pending.take() {
+                        batch.push(ConversionEvent::PauseState { paused });
+                    }
+                }
+                if batch.len() + 2 <= MAX_BATCH_EVENTS {
+                    match progress.recv_timeout(Duration::from_millis(20)) {
+                        Ok(first) => {
+                            match collect_progress(
+                                first,
+                                &progress,
+                                id,
+                                &mut expected,
+                                &entries,
+                                MAX_BATCH_EVENTS - batch.len(),
+                            ) {
+                                Ok((events, terminal)) => {
+                                    batch.extend(events);
+                                    done = terminal;
+                                }
+                                Err(()) => {
+                                    let _ = coordinator.cancel(id);
+                                    done = true;
+                                }
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            done = true;
+                        }
+                    }
+                }
+                if validate_window(&window).is_err() {
+                    let _ = coordinator.cancel(id);
+                    break;
+                }
+                for event in batch {
+                    if window.emit("conversion-event", event).is_err() {
+                        let _ = coordinator.cancel(id);
+                        done = true;
+                        break;
+                    }
+                }
+            }
+            // Drain off the UI thread. This also prevents overlap while a closed or
+            // navigated window is being disconnected.
+            let _ = coordinator.drain(id);
+            if let Ok(mut current) = active_state.lock() {
+                if current.as_ref().is_some_and(|a| a.id == id) {
+                    *current = None;
+                }
+            }
+        });
+    if spawn.is_err() {
+        let _ = state.coordinator.cancel(id);
+        // Retain the encoder pin while the cancelled worker may still be
+        // exiting. With no event worker available the user must restart.
+        return Err("Batch event service unavailable; restart the application.".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_batch(window: WebviewWindow, state: State<'_, BatchAdapter>) -> Result<(), String> {
+    validate_window(&window)?;
+    let active = state
+        .active
+        .lock()
+        .map_err(|_| "Batch service unavailable.")?;
+    if let Some(job) = active.as_ref() {
+        state
+            .coordinator
+            .cancel(job.id)
+            .map_err(|_| "Batch could not be stopped.")?;
+    }
+    Ok(())
+}
+#[tauri::command]
+pub fn pause_batch(
+    window: WebviewWindow,
+    state: State<'_, BatchAdapter>,
+    paused: bool,
+) -> Result<(), String> {
+    validate_window(&window)?;
+    let active = state
+        .active
+        .lock()
+        .map_err(|_| "Batch service unavailable.")?;
+    let job = active.as_ref().ok_or("No active batch.")?;
+    state
+        .coordinator
+        .set_paused(job.id, paused)
+        .map_err(|_| "Batch could not be paused.")?;
+    *job.pause
+        .lock()
+        .map_err(|_| "Batch event service unavailable.")? = Some(paused);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn missing_or_corrupt_recovery_registry_only_allows_safe_policies() {
+        use super::*;
+        let root =
+            std::env::temp_dir().join(format!("jxl-policy-registry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let catalog = DropState::default();
+        let mut raw = serde_json::to_value(Settings::defaults("encoder", 4)).unwrap();
+        raw["existingAction"] = "rename-new".into();
+        raw["originalAction"] = "keep".into();
+        raw["protectOriginals"] = true.into();
+        raw["protectedOriginalAction"] = "keep".into();
+        let safe = Settings::parse(raw.clone()).unwrap();
+        assert!(load_recovered_policy(&root, &catalog, &safe).is_ok());
+        raw["originalAction"] = "move".into();
+        let unsafe_settings = Settings::parse(raw).unwrap();
+        assert!(load_recovered_policy(&root, &catalog, &unsafe_settings)
+            .err()
+            .unwrap()
+            .contains("history is unverified"));
+        crate::recovered_registry::initialize(&root).unwrap();
+        assert!(load_recovered_policy(&root, &catalog, &unsafe_settings).is_err());
+        std::fs::write(root.join("recovered-provenance-v1"), b"interrupted").unwrap();
+        assert!(load_recovered_policy(&root, &catalog, &unsafe_settings).is_err());
+        assert!(load_recovered_policy(&root, &catalog, &safe).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn admission_reloads_durable_recovered_identities_after_restart() {
+        use super::*;
+        let root =
+            std::env::temp_dir().join(format!("jxl-policy-restart-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        crate::recovered_registry::initialize(&root).unwrap();
+        let source = root.join("source.png");
+        let alias = root.join("alias.png");
+        std::fs::write(&source, b"owned source").unwrap();
+        std::fs::hard_link(&source, &alias).unwrap();
+        let identity = crate::source_identity::SourceSnapshot::capture(
+            &source,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap()
+        .identity;
+        crate::recovered_registry::append(&root, &identity).unwrap();
+        let catalog = DropState::default();
+        let mut raw = serde_json::to_value(Settings::defaults("encoder", 4)).unwrap();
+        raw["existingAction"] = "rename-new".into();
+        raw["originalAction"] = "keep".into();
+        raw["protectOriginals"] = true.into();
+        raw["protectedOriginalAction"] = "keep".into();
+        let settings = Settings::parse(raw).unwrap();
+        load_recovered_policy(&root, &catalog, &settings).unwrap();
+        let key = crate::source_identity::catalog_identity_key(&alias).unwrap();
+        assert_eq!(
+            catalog.recovered_history().unwrap().get(&key),
+            Some(&identity)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn only_verified_fresh_profiles_allow_other_policies() {
+        use super::*;
+        let parent =
+            std::env::temp_dir().join(format!("jxl-admission-fresh-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&parent).unwrap();
+        let fresh = parent.join("fresh");
+        assert!(crate::recovered_registry::prepare_new_profile(&fresh).unwrap());
+        let mut raw = serde_json::to_value(Settings::defaults("encoder", 4)).unwrap();
+        raw["originalAction"] = "move".into();
+        let settings = Settings::parse(raw).unwrap();
+        let catalog = DropState::default();
+        assert!(load_recovered_policy(&fresh, &catalog, &settings).is_ok());
+        std::fs::remove_file(fresh.join("recovered-provenance-v1")).unwrap();
+        assert!(load_recovered_policy(&fresh, &catalog, &settings).is_err());
+        let old = parent.join("old");
+        std::fs::create_dir(&old).unwrap();
+        assert!(!crate::recovered_registry::prepare_new_profile(&old).unwrap());
+        assert!(load_recovered_policy(&old, &catalog, &settings).is_err());
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+    #[cfg(all(windows, feature = "experimental-original-actions"))]
+    #[test]
+    fn custom_encoder_does_not_change_archive_tool_directory() {
+        use super::*;
+        let request = batch_coordinator::BatchRequest {
+            catalog: Arc::new(DropState::default()),
+            ids: vec![],
+            settings: Settings::defaults("", 4),
+            choices: Default::default(),
+            checkpoint: PathBuf::new(),
+            journal: PathBuf::new(),
+            scratch_root: PathBuf::new(),
+            reference_decoder: PathBuf::new(),
+            encoder: PathBuf::from(r"C:\custom\cjxl.exe"),
+            decoder: PathBuf::from(r"C:\app\bin\djxl.exe"),
+            inspector: PathBuf::new(),
+        };
+        assert_eq!(
+            archive_tool_path(&request).unwrap(),
+            PathBuf::from(r"C:\app\bin\7za.exe")
+        );
+    }
+    #[test]
+    fn gif_user_messages_are_exactly_whitelisted() {
+        for message in [
+            "GIF animation, transparency or metadata needs review",
+            "GIF currently requires assumed sRGB, distance 0–5, effort 1–9, 8-bit or auto depth and one thread",
+        ] {
+            assert_eq!(super::safe_unsupported_message(message), Some(message));
+            assert_eq!(super::safe_unsupported_message(&format!("{message}: secret path")), None);
+        }
+    }
+
+    #[cfg(all(windows, feature = "experimental-original-actions"))]
+    #[test]
+    fn default_adapter_batch_runs_supported_files_and_reports_unsupported_individually() {
+        use super::*;
+        use std::{collections::HashMap, fs, sync::atomic::AtomicBool};
+        let root =
+            std::env::temp_dir().join(format!("jxl-default-adapter-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("bin");
+        let magick = bin.join("imagemagick/magick.exe");
+        let jpeg = root.join("photo.jpg");
+        let png = root.join("image.png");
+        let unsupported = root.join("unsupported.ppm");
+        for (path, color) in [(&jpeg, "gradient:red-blue"), (&unsupported, "xc:blue")] {
+            crate::process_runner::run_tool(
+                &magick,
+                &[
+                    "-size".into(),
+                    "32x20".into(),
+                    color.into(),
+                    path.as_os_str().into(),
+                ],
+                &AtomicBool::new(false),
+                Duration::from_secs(30),
+            )
+            .unwrap();
+        }
+        fs::write(
+            &png,
+            [
+                137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0,
+                1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 1, 115, 82, 71, 66, 0, 174, 206, 28,
+                233, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0,
+                201, 254, 146, 239, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+            ],
+        )
+        .unwrap();
+        let catalog = Arc::new(DropState::default());
+        let intake = crate::drop_intake::build_result(
+            crate::catalog::discover(&[jpeg.clone(), png.clone(), unsupported.clone()], &[]),
+            &catalog,
+        )
+        .unwrap();
+        let list = serde_json::to_value(intake).unwrap();
+        let ids: Vec<String> = list["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ids.len(), 3);
+        let defaults = Settings::defaults(bin.join("cjxl.exe").to_str().unwrap(), 16);
+        let request = ApiBatchRequest {
+            file_ids: ids,
+            settings: serde_json::to_value(defaults).unwrap(),
+            color_interpretations: None,
+            encoding_overrides: None,
+            exr_selections: None,
+            reviewed_source_identities: None,
+            iff_alpha_associations: None,
+        };
+        let (ids, settings, entries, choices) = validate_request(request, &catalog).unwrap();
+        let coordinator = Arc::new(BatchCoordinator::default());
+        let (batch, receiver) = start_experimental(
+            &coordinator,
+            batch_coordinator::BatchRequest {
+                catalog,
+                ids,
+                settings,
+                choices,
+                checkpoint: root.join("queue.json"),
+                journal: root.join("journal"),
+                scratch_root: root.clone(),
+                reference_decoder: magick,
+                encoder: bin.join("cjxl.exe"),
+                decoder: bin.join("djxl.exe"),
+                inspector: bin.join("jxlinfo.exe"),
+            },
+            crate::thumbnail_commands::ThumbnailState::default(),
+        )
+        .unwrap();
+        coordinator.drain(batch).unwrap();
+        let events: Vec<_> = receiver
+            .into_iter()
+            .flat_map(|p| map_progress(p, &entries).unwrap())
+            .collect();
+        let statuses: HashMap<_, _> = events
+            .iter()
+            .filter_map(|e| {
+                if let ConversionEvent::File { name, status, .. } = e {
+                    Some((name.as_str(), *status))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(statuses.get("photo.jpg"), Some(&"success"));
+        assert_eq!(statuses.get("image.png"), Some(&"success"));
+        assert_eq!(statuses.get("unsupported.ppm"), Some(&"error"));
+        assert!(events.iter().any(|e| matches!(e, ConversionEvent::File { name, message, .. } if name == "unsupported.ppm" && message == "This format is not yet supported. Original kept.")));
+        assert!(matches!(
+            events.last(),
+            Some(ConversionEvent::Finished { .. })
+        ));
+        assert!(unsupported.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(all(windows, feature = "experimental-original-actions"))]
+    #[test]
+    fn experimental_adapter_reports_move_before_finish_and_rejects_unsupported_policy() {
+        exercise_adapter_original_action(false);
+    }
+    #[cfg(all(windows, feature = "experimental-original-actions"))]
+    #[test]
+    fn adapter_deletes_only_reconstructed_jpeg_and_invalidates_catalog() {
+        exercise_adapter_original_action(true);
+    }
+    #[cfg(all(windows, feature = "experimental-original-actions"))]
+    fn exercise_adapter_original_action(delete: bool) {
+        use super::*;
+        use std::{fs, sync::atomic::AtomicBool};
+        let root =
+            std::env::temp_dir().join(format!("jxl-adapter-action-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("bin");
+        let magick = bin.join("imagemagick/magick.exe");
+        let source = root.join("source.jpg");
+        crate::process_runner::run_tool(
+            &magick,
+            &[
+                "-size".into(),
+                "8x8".into(),
+                "xc:red".into(),
+                source.as_os_str().into(),
+            ],
+            &AtomicBool::new(false),
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        let original = fs::read(&source).unwrap();
+        let catalog = Arc::new(DropState::default());
+        let intake = crate::drop_intake::build_result(
+            crate::catalog::discover(&[source.clone()], &[]),
+            &catalog,
+        )
+        .unwrap();
+        let id = serde_json::to_value(intake).unwrap()["files"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut v = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+        for (key, value) in [
+            (
+                "originalAction",
+                serde_json::json!(if delete { "delete" } else { "move" }),
+            ),
+            ("protectedOriginalAction", serde_json::json!("keep")),
+            ("keepOriginalIfNotSmaller", serde_json::json!(false)),
+            ("outputMode", serde_json::json!("original")),
+            ("existingAction", serde_json::json!("skip")),
+            ("appendNames", serde_json::json!(false)),
+            ("copyOutputCreationTime", serde_json::json!(false)),
+            ("copyOutputModifiedTime", serde_json::json!(false)),
+            ("distance", serde_json::json!(0)),
+            ("effort", serde_json::json!(7)),
+            ("mathMode", serde_json::json!("modular")),
+            ("forceVardct", serde_json::json!(false)),
+            ("encoderThreads", serde_json::json!(1)),
+            ("originalSuffix", serde_json::json!("")),
+        ] {
+            v[key] = value;
+        }
+        let settings = Settings::parse(v.clone()).unwrap();
+        assert!(validate_batch_settings(&settings).is_ok());
+        v["originalAction"] = serde_json::json!("keep");
+        v["protectedOriginalAction"] = serde_json::json!("archive");
+        assert!(validate_batch_settings(&Settings::parse(v.clone()).unwrap()).is_ok());
+        v["originalAction"] = serde_json::json!("recycle");
+        assert!(validate_batch_settings(&Settings::parse(v).unwrap()).is_err());
+        let coordinator = Arc::new(BatchCoordinator::default());
+        let catalog_after = catalog.clone();
+        let (batch, receiver) = start_experimental(
+            &coordinator,
+            batch_coordinator::BatchRequest {
+                catalog,
+                ids: vec![id.clone()],
+                settings,
+                choices: Default::default(),
+                checkpoint: root.join("queue.json"),
+                journal: root.join("journal"),
+                scratch_root: root.clone(),
+                reference_decoder: magick,
+                encoder: bin.join("cjxl.exe"),
+                decoder: bin.join("djxl.exe"),
+                inspector: bin.join("jxlinfo.exe"),
+            },
+            crate::thumbnail_commands::ThumbnailState::default(),
+        )
+        .unwrap();
+        coordinator.drain(batch).unwrap();
+        let entry = FileEntry {
+            id,
+            name: "source.jpg".into(),
+            path: source.clone(),
+        };
+        let events: Vec<_> = receiver
+            .into_iter()
+            .flat_map(|progress| map_progress(progress, std::slice::from_ref(&entry)).unwrap())
+            .collect();
+        assert!(matches!(
+            events.last(),
+            Some(ConversionEvent::Finished { .. })
+        ));
+        assert!(!source.exists());
+        if delete {
+            assert!(catalog_after.resolve_id(&entry.id).is_err());
+            assert!(events.iter().any(|e| matches!(e, ConversionEvent::OriginalInvalidated { file_id } if file_id == &entry.id)));
+            assert!(events.iter().any(|e| matches!(e, ConversionEvent::Warning { message, .. } if message.contains("permanently deleted"))));
+            assert!(root.join("source.jxl").is_file());
+            assert!(!root.join("_JXLBC_Originals").exists());
+        } else {
+            assert!(events.iter().any(|e| matches!(e, ConversionEvent::Warning { message, .. } if message == "Original moved.")));
+            assert!(events.iter().any(|e| matches!(e, ConversionEvent::OriginalMoved { old_path, new_path, .. } if old_path == &source && new_path.file_name().is_some_and(|name| name == "source.jpg") && new_path.parent().and_then(|p| p.file_name()).is_some_and(|name| name == "_JXLBC_Originals"))));
+            assert_eq!(
+                fs::read(root.join("_JXLBC_Originals/source.jpg")).unwrap(),
+                original
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+    use super::*;
+    #[cfg(not(all(windows, feature = "experimental-original-actions")))]
+    #[test]
+    fn default_original_actions_are_rejected_when_action_feature_is_disabled() {
+        let defaults = Settings::defaults("", 16);
+        assert_eq!(
+            validate_batch_settings(&defaults).unwrap_err(),
+            "These batch settings are not supported yet."
+        );
+    }
+    #[test]
+    fn action_events_preserve_locations_and_fallback_messages() {
+        let entry = FileEntry {
+            id: "id".into(),
+            name: "a.jpg".into(),
+            path: PathBuf::from("C:/a.jpg"),
+        };
+        let action = |status, destination| batch_coordinator::Progress {
+            batch_id: 1,
+            sequence: 0,
+            kind: ProgressKind::OriginalAction {
+                index: 0,
+                status,
+                message: "action".into(),
+                destination,
+            },
+        };
+        let moved = map_progress(
+            action("moved", Some(PathBuf::from("C:/archive/a.jpg"))),
+            std::slice::from_ref(&entry),
+        )
+        .unwrap();
+        let json = serde_json::to_value(&moved[1]).unwrap();
+        assert_eq!(json["type"], "original-moved");
+        assert_eq!(json["oldPath"], "C:/a.jpg");
+        assert_eq!(json["newPath"], "C:/archive/a.jpg");
+        let missing = map_progress(action("moved", None), std::slice::from_ref(&entry)).unwrap();
+        assert!(matches!(
+            missing[1],
+            ConversionEvent::OriginalInvalidated { .. }
+        ));
+        for (status, expected) in [(FileStatus::SucceededFallback, "Converted using lossless JPEG transcode fallback."), (FileStatus::SucceededFallbackRetained, "Converted using lossless JPEG transcode fallback; temporary retained for recovery.")] {
+            let result = batch_coordinator::Progress { batch_id: 1, sequence: 0, kind: ProgressKind::FileResult { index: 0, status, error: None, output_path: None, input_bytes: None, output_bytes: None, review_issue: None } };
+            let events = map_progress(result, std::slice::from_ref(&entry)).unwrap();
+            let json = serde_json::to_value(&events[0]).unwrap();
+            assert_eq!(json["status"], "success");
+            assert_eq!(json["message"], expected);
+        }
+    }
+    #[test]
+    fn sender_policy_rejects_other_windows_and_untrusted_origins() {
+        let app = tauri::Url::parse("tauri://localhost/index.html").unwrap();
+        let packaged = tauri::Url::parse("https://tauri.localhost/index.html").unwrap();
+        let remote = tauri::Url::parse("https://evil.example/").unwrap();
+        let spoof = tauri::Url::parse("https://tauri.localhost.evil.example/").unwrap();
+        assert!(trusted_url("main", &app));
+        assert!(trusted_url("main", &packaged));
+        assert!(!trusted_url("other", &app));
+        assert!(!trusted_url("main", &remote));
+        assert!(!trusted_url("main", &spoof));
+    }
+    #[test]
+    fn configured_csp_blocks_frames_and_objects_and_capability_has_no_remote_grant() {
+        let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let csp = config["app"]["security"]["csp"].as_str().unwrap();
+        let directives: std::collections::HashSet<_> = csp.split(';').map(str::trim).collect();
+        assert!(directives.contains("frame-src 'none'"));
+        assert!(directives.contains("object-src 'none'"));
+        let capability: Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        assert_eq!(capability["windows"], serde_json::json!(["main"]));
+        assert!(capability.get("remote").is_none());
+    }
+    #[test]
+    fn app_acl_grants_only_registered_commands_to_main_window() {
+        let capability: Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let manifest: Value =
+            serde_json::from_str(include_str!("../gen/schemas/acl-manifests.json")).unwrap();
+        let permissions = capability["permissions"].as_array().unwrap();
+        let app = &manifest["__app-acl__"]["permissions"];
+        for command in [
+            "start_batch",
+            "cancel_batch",
+            "pause_batch",
+            "bootstrap",
+            "file_details",
+            "select_files",
+            "select_output_directory",
+            "authorize_output_directory",
+            "authorize_selected_input_directory",
+            "review_original",
+        ] {
+            let permission = format!("allow-{}", command.replace('_', "-"));
+            assert!(permissions.iter().any(|v| v.as_str() == Some(&permission)));
+            assert_eq!(
+                app[&permission]["commands"]["allow"],
+                serde_json::json!([command])
+            );
+        }
+        for forbidden in [
+            "delete_original",
+            "move_original",
+            "archive_original",
+            "recycle_original",
+        ] {
+            let permission = format!("allow-{}", forbidden.replace('_', "-"));
+            assert!(app.get(&permission).is_none());
+            assert!(!permissions.iter().any(|v| v.as_str() == Some(&permission)));
+        }
+        assert_eq!(capability["windows"], serde_json::json!(["main"]));
+        assert!(capability.get("remote").is_none());
+    }
+    #[test]
+    fn progress_batches_are_bounded_ordered_and_terminal_is_not_lost() {
+        let (send, recv) = mpsc::channel();
+        for n in 0..2500 {
+            send.send(batch_coordinator::Progress {
+                batch_id: 7,
+                sequence: n,
+                kind: ProgressKind::Scheduler(BatchEvent::JobFinished {
+                    index: n as usize,
+                    completed: n as usize + 1,
+                    total: 2500,
+                }),
+            })
+            .unwrap();
+        }
+        send.send(batch_coordinator::Progress {
+            batch_id: 7,
+            sequence: 2500,
+            kind: ProgressKind::Finished(batch_coordinator::BatchSummary::default()),
+        })
+        .unwrap();
+        drop(send);
+        let mut expected = 0;
+        let mut count = 0;
+        let mut terminal = false;
+        while let Ok(first) = recv.try_recv() {
+            let (events, done) =
+                collect_progress(first, &recv, 7, &mut expected, &[], MAX_BATCH_EVENTS).unwrap();
+            assert!(events.len() <= MAX_BATCH_EVENTS);
+            count += events.len();
+            terminal |= done;
+        }
+        assert_eq!(expected, 2501);
+        assert_eq!(count, 2501);
+        assert!(terminal);
+        let (_send, recv) = mpsc::channel();
+        let bad = batch_coordinator::Progress {
+            batch_id: 7,
+            sequence: 5,
+            kind: ProgressKind::Accepted,
+        };
+        assert!(collect_progress(bad, &recv, 7, &mut 0, &[], MAX_BATCH_EVENTS).is_err());
+    }
+    #[test]
+    fn file_results_use_desktop_api_shape_and_sanitize_errors() {
+        let entry = FileEntry {
+            id: "id".into(),
+            name: "photo.png".into(),
+            path: PathBuf::from("photo.png"),
+        };
+        let progress = batch_coordinator::Progress {
+            batch_id: 1,
+            sequence: 0,
+            kind: ProgressKind::FileResult {
+                index: 0,
+                status: FileStatus::Failed,
+                error: Some("sensitive internal details".into()),
+                output_path: None,
+                input_bytes: None,
+                output_bytes: None,
+                review_issue: None,
+            },
+        };
+        let events = map_progress(progress, &[entry]).unwrap();
+        let json = serde_json::to_value(&events[0]).unwrap();
+        assert_eq!(json["type"], "file");
+        assert_eq!(json["fileId"], "id");
+        assert_eq!(json["status"], "error");
+        assert!(!json.to_string().contains("sensitive"));
+    }
+    #[test]
+    fn review_status_reason_and_issue_are_not_downgraded_to_error() {
+        let entry = FileEntry {
+            id: "id".into(),
+            name: "source.iff".into(),
+            path: PathBuf::from("source.iff"),
+        };
+        let progress = batch_coordinator::Progress {
+            batch_id: 1,
+            sequence: 0,
+            kind: ProgressKind::FileResult {
+                index: 0,
+                status: FileStatus::NeedsReview,
+                error: Some("Choose color".into()),
+                output_path: None,
+                input_bytes: None,
+                output_bytes: None,
+                review_issue: Some("iff-unknown-color".into()),
+            },
+        };
+        let event = map_progress(progress, &[entry]).unwrap();
+        let json = serde_json::to_value(&event[0]).unwrap();
+        assert_eq!(json["status"], "needs-review");
+        assert_eq!(json["message"], "Choose color");
+        assert_eq!(json["reviewIssue"], "iff-unknown-color");
+    }
+    #[test]
+    fn unmeasured_successes_are_not_serialized_as_complete_byte_totals() {
+        let progress = batch_coordinator::Progress {
+            batch_id: 1,
+            sequence: 0,
+            kind: ProgressKind::Finished(batch_coordinator::BatchSummary {
+                unmeasured_successes: 1,
+                ..Default::default()
+            }),
+        };
+        assert!(map_progress(progress, &[]).is_err());
+    }
+    #[test]
+    fn null_per_file_placeholders_are_accepted_but_overrides_and_unknown_ids_are_not() {
+        let selected = std::collections::HashSet::from(["a", "b"]);
+        assert!(no_overrides(&None, &selected));
+        assert!(no_overrides(
+            &Some(serde_json::json!({"a": null, "b": null})),
+            &selected
+        ));
+        assert!(!no_overrides(
+            &Some(serde_json::json!({"a": "srgb"})),
+            &selected
+        ));
+        assert!(!no_overrides(
+            &Some(serde_json::json!({"other": null})),
+            &selected
+        ));
+        assert!(!no_overrides(&Some(serde_json::json!([])), &selected));
+    }
+    #[test]
+    fn desktop_request_accepts_mixed_identity_bound_reviews_and_maps_results() {
+        let root = std::env::temp_dir().join(format!("adapter-contract-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let paths: Vec<_> = ["a.png", "b.exr", "c.iff"]
+            .iter()
+            .map(|n| root.join(n))
+            .collect();
+        for path in &paths {
+            std::fs::write(path, b"fixture").unwrap();
+        }
+        let catalog = DropState::default();
+        let intake =
+            crate::drop_intake::build_result(crate::catalog::discover(&paths, &[]), &catalog)
+                .unwrap();
+        let files = serde_json::to_value(intake).unwrap()["files"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let id_for = |extension: &str| {
+            files.iter().find(|f| f["extension"] == extension).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let png = id_for(".png");
+        let exr = id_for(".exr");
+        let iff = id_for(".iff");
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let exr_identity = crate::source_identity::SourceSnapshot::capture(&paths[1], &cancel)
+            .unwrap()
+            .identity;
+        let iff_identity = crate::source_identity::SourceSnapshot::capture(&paths[2], &cancel)
+            .unwrap()
+            .identity;
+        let mut settings = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+        for (key, value) in [
+            ("originalAction", serde_json::json!("keep")),
+            ("protectedOriginalAction", serde_json::json!("keep")),
+            ("keepOriginalIfNotSmaller", serde_json::json!(false)),
+            ("outputMode", serde_json::json!("original")),
+            ("existingAction", serde_json::json!("skip")),
+            ("appendNames", serde_json::json!(false)),
+            ("copyOutputCreationTime", serde_json::json!(false)),
+            ("copyOutputModifiedTime", serde_json::json!(false)),
+            ("distance", serde_json::json!(0)),
+            ("effort", serde_json::json!(4)),
+            ("mathMode", serde_json::json!("modular")),
+            ("forceVardct", serde_json::json!(false)),
+            ("encoderThreads", serde_json::json!(1)),
+        ] {
+            settings[key] = value;
+        }
+        let value = serde_json::json!({"fileIds":[png,exr,iff],"settings":settings,"colorInterpretations":{exr.clone():"linear-srgb",iff.clone():"srgb"},"encodingOverrides":{exr.clone():{"distance":0,"effort":4,"outputBitDepth":"auto"},iff.clone():{"effort":4}},"reviewedSourceIdentities":{exr.clone():exr_identity,iff.clone():iff_identity},"iffAlphaAssociations":{iff.clone():"straight"}});
+        let request: ApiBatchRequest = serde_json::from_value(value.clone()).unwrap();
+        let (ids, _, entries, choices) = validate_request(request, &catalog).unwrap();
+        assert_eq!(ids.len(), 3);
+        assert_eq!(choices.encoding[&exr].as_ref().unwrap().effort, Some(4));
+        assert_eq!(
+            choices.iff_alpha[&iff],
+            Some(crate::per_file_settings::IffAlpha::Straight)
+        );
+        let mut bad = value.clone();
+        bad["iffAlphaAssociations"] = serde_json::json!({exr.clone():"straight"});
+        assert!(validate_request(serde_json::from_value(bad).unwrap(), &catalog).is_err());
+        let mut missing_identity = value;
+        missing_identity["reviewedSourceIdentities"][&iff] = serde_json::Value::Null;
+        assert!(
+            validate_request(serde_json::from_value(missing_identity).unwrap(), &catalog).is_err()
+        );
+        assert_eq!(
+            choices.colors[&iff],
+            Some(crate::per_file_settings::Color::Srgb)
+        );
+        for (index, issue) in [(1, "source-changed"), (2, "iff-unknown-color")] {
+            let events = map_progress(
+                batch_coordinator::Progress {
+                    batch_id: 1,
+                    sequence: index as u64,
+                    kind: ProgressKind::FileResult {
+                        index,
+                        status: FileStatus::NeedsReview,
+                        error: Some("Review this file".into()),
+                        output_path: None,
+                        input_bytes: None,
+                        output_bytes: None,
+                        review_issue: Some(issue.into()),
+                    },
+                },
+                &entries,
+            )
+            .unwrap();
+            let event = serde_json::to_value(&events[0]).unwrap();
+            assert_eq!(event["fileId"], ids[index]);
+            assert_eq!(event["status"], "needs-review");
+            assert_eq!(event["reviewIssue"], issue);
+        }
+        let reason = "IFF currently requires lossless modular, auto depth, effort 4 and one thread";
+        let events = map_progress(
+            batch_coordinator::Progress {
+                batch_id: 1,
+                sequence: 3,
+                kind: ProgressKind::FileResult {
+                    index: 2,
+                    status: FileStatus::Failed,
+                    error: Some(reason.into()),
+                    output_path: None,
+                    input_bytes: None,
+                    output_bytes: None,
+                    review_issue: None,
+                },
+            },
+            &entries,
+        )
+        .unwrap();
+        assert_eq!(serde_json::to_value(&events[0]).unwrap()["message"], reason);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn override_payloads_are_rejected_before_catalog_access() {
+        let request = ApiBatchRequest {
+            file_ids: vec![uuid::Uuid::new_v4().to_string()],
+            settings: serde_json::to_value(Settings::defaults("", 4)).unwrap(),
+            color_interpretations: Some(serde_json::json!({"x":"srgb"})),
+            encoding_overrides: None,
+            exr_selections: None,
+            reviewed_source_identities: None,
+            iff_alpha_associations: None,
+        };
+        assert!(validate_request(request, &DropState::default())
+            .unwrap_err()
+            .contains("Unsupported"));
+    }
+}

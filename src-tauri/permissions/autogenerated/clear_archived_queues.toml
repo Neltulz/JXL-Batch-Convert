@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-clear-archived-queues"
+description = "Enables the clear_archived_queues command without any pre-configured scope."
+commands.allow = ["clear_archived_queues"]
+
+[[permission]]
+identifier = "deny-clear-archived-queues"
+description = "Denies the clear_archived_queues command without any pre-configured scope."
+commands.deny = ["clear_archived_queues"]

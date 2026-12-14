@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-select-encoder"
+description = "Enables the select_encoder command without any pre-configured scope."
+commands.allow = ["select_encoder"]
+
+[[permission]]
+identifier = "deny-select-encoder"
+description = "Denies the select_encoder command without any pre-configured scope."
+commands.deny = ["select_encoder"]

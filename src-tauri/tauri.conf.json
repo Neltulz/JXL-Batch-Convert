@@ -1,0 +1,22 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "JXL Batch Convert",
+  "version": "0.2.15",
+  "identifier": "com.creepios.jxlbatchconvert",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{ "label": "main", "title": "JXL Batch Convert", "width": 1440, "height": 900, "minWidth": 800, "minHeight": 600, "dragDropEnabled": true, "decorations": false }],
+    "security": { "csp": "default-src 'self'; frame-src 'none'; object-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data:; connect-src ipc: http://ipc.localhost" }
+  },
+  "bundle": {
+    "active": false,
+    "resources": { "../bin/": "bin/" },
+    "icon": ["icons/icon.ico"]
+  }
+}
+

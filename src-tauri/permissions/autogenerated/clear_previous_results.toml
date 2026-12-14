@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-clear-previous-results"
+description = "Enables the clear_previous_results command without any pre-configured scope."
+commands.allow = ["clear_previous_results"]
+
+[[permission]]
+identifier = "deny-clear-previous-results"
+description = "Denies the clear_previous_results command without any pre-configured scope."
+commands.deny = ["clear_previous_results"]

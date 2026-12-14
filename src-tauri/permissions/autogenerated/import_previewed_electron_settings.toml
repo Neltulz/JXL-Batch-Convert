@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-import-previewed-electron-settings"
+description = "Enables the import_previewed_electron_settings command without any pre-configured scope."
+commands.allow = ["import_previewed_electron_settings"]
+
+[[permission]]
+identifier = "deny-import-previewed-electron-settings"
+description = "Denies the import_previewed_electron_settings command without any pre-configured scope."
+commands.deny = ["import_previewed_electron_settings"]

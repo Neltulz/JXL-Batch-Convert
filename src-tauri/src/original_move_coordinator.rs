@@ -1,0 +1,883 @@
+//! Private original-move coordination. No IPC; call only on a blocking worker.
+//! All app batches must use the supplied coordinator. IFF/metadata readers that
+//! cannot be cancelled make lease acquisition fail closed. Recovery is review-only.
+use crate::{
+    batch_coordinator::BatchCoordinator,
+    drop_intake::DropState,
+    original_eligibility::Eligibility,
+    original_move::Action,
+    original_move_transaction::{self, MovePoint},
+    output_commit::CommitReceipt,
+    thumbnail_commands::ThumbnailState,
+};
+use std::{
+    cell::Cell,
+    io,
+    path::{Path, PathBuf},
+    sync::{atomic::AtomicBool, mpsc::Sender, Arc},
+};
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum MoveNotice {
+    #[serde(rename = "original-moved")]
+    Moved {
+        file_id: String,
+        old_path: PathBuf,
+        new_path: PathBuf,
+    },
+    #[serde(rename = "original-invalidated")]
+    Invalidated { file_id: String },
+}
+#[derive(Debug)]
+pub struct MoveResult {
+    pub intent_path: PathBuf,
+    pub notification_delivered: bool,
+}
+/// Read-only, untrusted journal inventory. Every item requires human review;
+/// no entry grants approval, resumes a move, or changes a file.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveRecoveryEntry {
+    pub id: String,
+    pub disposition: &'static str,
+    pub source_path: Option<PathBuf>,
+    pub destination_path: Option<PathBuf>,
+    pub output_path: Option<PathBuf>,
+    pub issues: Vec<String>,
+}
+
+/// Constructed only from the batch adapter to share its coordinator and
+/// catalog. This is private plumbing, not an IPC or frontend command.
+pub struct MoveRuntime {
+    coordinator: Arc<BatchCoordinator>,
+    catalog: Arc<DropState>,
+    thumbnails: ThumbnailState,
+    journal: PathBuf,
+}
+impl MoveRuntime {
+    pub(crate) fn from_parts(
+        coordinator: Arc<BatchCoordinator>,
+        catalog: Arc<DropState>,
+        thumbnails: ThumbnailState,
+        journal: PathBuf,
+    ) -> Self {
+        Self {
+            coordinator,
+            catalog,
+            thumbnails,
+            journal,
+        }
+    }
+    pub(crate) fn uses_coordinator(&self, coordinator: &BatchCoordinator) -> bool {
+        std::ptr::eq(self.coordinator.as_ref(), coordinator)
+    }
+    pub(crate) fn from_batch_adapter(
+        adapter: &crate::batch_adapter::BatchAdapter,
+        thumbnails: ThumbnailState,
+    ) -> Self {
+        let (coordinator, catalog, journal) = adapter.move_dependencies();
+        Self {
+            coordinator,
+            catalog,
+            thumbnails,
+            journal,
+        }
+    }
+    pub fn review_inventory(&self) -> io::Result<Vec<MoveRecoveryEntry>> {
+        Ok(crate::move_review::enumerate(&self.journal)?
+            .into_iter()
+            .map(|entry| {
+                let disposition = if !entry.issues.is_empty() || entry.intent.is_none() {
+                    "invalid-needs-review"
+                } else if entry.completion.is_some() {
+                    "completed-needs-review"
+                } else {
+                    "interrupted-needs-review"
+                };
+                let (source_path, destination_path, output_path) = entry
+                    .intent
+                    .map(|record| {
+                        (
+                            Some(record.source),
+                            Some(record.destination),
+                            Some(record.output),
+                        )
+                    })
+                    .unwrap_or((None, None, None));
+                MoveRecoveryEntry {
+                    id: entry.id,
+                    disposition,
+                    source_path,
+                    destination_path,
+                    output_path,
+                    issues: entry.issues,
+                }
+            })
+            .collect())
+    }
+    /// Delete records are untrusted display data and are never auto-resumed.
+    pub fn delete_review_inventory(&self) -> io::Result<Vec<crate::delete_review::DeleteReview>> {
+        crate::delete_review::enumerate(&self.journal)
+    }
+    pub async fn move_original(
+        &self,
+        file_id: &str,
+        receipt: &CommitReceipt,
+        eligibility: Eligibility,
+        destination: &Path,
+        cancel: &AtomicBool,
+        notice: &Sender<MoveNotice>,
+    ) -> io::Result<MoveResult> {
+        move_original(
+            &self.coordinator,
+            &self.catalog,
+            &self.thumbnails,
+            file_id,
+            receipt,
+            eligibility,
+            destination,
+            &self.journal,
+            cancel,
+            notice,
+        )
+        .await
+    }
+    /// Private permanent delete. The approval must be for Delete and is never
+    /// resumed from a journal; no IPC entry point calls this method.
+    pub async fn delete_original(
+        &self,
+        file_id: &str,
+        receipt: &CommitReceipt,
+        eligibility: Eligibility,
+        cancel: &AtomicBool,
+        notice: &Sender<MoveNotice>,
+    ) -> io::Result<DeleteResult> {
+        delete_with_hook(self, file_id, receipt, eligibility, cancel, notice, |_| {
+            Ok(())
+        })
+        .await
+    }
+}
+#[derive(Debug)]
+pub struct DeleteResult {
+    pub intent_path: PathBuf,
+    pub notification_delivered: bool,
+}
+async fn delete_with_hook(
+    runtime: &MoveRuntime,
+    file_id: &str,
+    receipt: &CommitReceipt,
+    eligibility: Eligibility,
+    cancel: &AtomicBool,
+    notice: &Sender<MoveNotice>,
+    mut hook: impl FnMut(crate::original_delete_transaction::DeletePoint) -> io::Result<()>,
+) -> io::Result<DeleteResult> {
+    use crate::original_delete_transaction::{self, DeletePoint};
+    let _batch_gate = runtime.coordinator.lock_for_original_action()?;
+    if eligibility.action() != Action::Delete || !eligibility.matches_receipt(receipt) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Delete approval does not match this conversion",
+        ));
+    }
+    eligibility.revalidate(cancel)?;
+    let aliases = runtime
+        .catalog
+        .discover_catalog_aliases(file_id, receipt.source_identity(), cancel)
+        .map_err(io::Error::other)?;
+    let mut guards = Vec::with_capacity(aliases.len());
+    for id in &aliases {
+        guards.push(
+            runtime
+                .thumbnails
+                .quiesce(id)
+                .await
+                .map_err(io::Error::other)?,
+        );
+    }
+    let lease = runtime
+        .catalog
+        .begin_catalog_mutation(file_id, receipt.source_identity(), cancel)
+        .map_err(io::Error::other)?;
+    if lease.aliases() != aliases {
+        return Err(io::Error::other(
+            "Catalog aliases changed during quiescence",
+        ));
+    }
+    eligibility.revalidate(cancel)?;
+    drop(eligibility);
+    let attempted = Cell::new(false);
+    let result =
+        original_delete_transaction::delete_observed(receipt, &runtime.journal, cancel, |point| {
+            if point == DeletePoint::BeforeDisposition {
+                lease.mark_source_action_attempt();
+                attempted.set(true);
+            }
+            hook(point)
+        });
+    let intent = match result {
+        Ok(intent) => intent,
+        Err(error) => {
+            if attempted.get() {
+                let invalidated = lease.invalidate_uncertain();
+                drop(lease);
+                drop(guards);
+                let notified = notice
+                    .send(MoveNotice::Invalidated {
+                        file_id: file_id.to_owned(),
+                    })
+                    .is_ok();
+                if invalidated.is_err() || !notified {
+                    return Err(io::Error::other(format!(
+                        "Delete requires review; catalog or notification failed: {error}"
+                    )));
+                }
+            }
+            return Err(error);
+        }
+    };
+    if let Err(error) = lease.invalidate_uncertain() {
+        drop(lease);
+        drop(guards);
+        let _ = notice.send(MoveNotice::Invalidated {
+            file_id: file_id.to_owned(),
+        });
+        return Err(io::Error::other(format!(
+            "Delete completed but catalog invalidation requires review: {error}"
+        )));
+    }
+    drop(lease);
+    drop(guards);
+    let delivered = notice
+        .send(MoveNotice::Invalidated {
+            file_id: file_id.to_owned(),
+        })
+        .is_ok();
+    Ok(DeleteResult {
+        intent_path: intent,
+        notification_delivered: delivered,
+    })
+}
+/// The returned future is intentionally not an IPC handler; run it from a
+/// dedicated blocking worker. All guards remain held through catalog update.
+async fn move_original(
+    coordinator: &BatchCoordinator,
+    catalog: &DropState,
+    thumbnails: &ThumbnailState,
+    file_id: &str,
+    receipt: &CommitReceipt,
+    eligibility: Eligibility,
+    destination: &Path,
+    journal: &Path,
+    cancel: &AtomicBool,
+    notice: &Sender<MoveNotice>,
+) -> io::Result<MoveResult> {
+    move_with_hook(
+        coordinator,
+        catalog,
+        thumbnails,
+        file_id,
+        receipt,
+        eligibility,
+        destination,
+        journal,
+        cancel,
+        notice,
+        |_| Ok(()),
+    )
+    .await
+}
+async fn move_with_hook(
+    coordinator: &BatchCoordinator,
+    catalog: &DropState,
+    thumbnails: &ThumbnailState,
+    file_id: &str,
+    receipt: &CommitReceipt,
+    eligibility: Eligibility,
+    destination: &Path,
+    journal: &Path,
+    cancel: &AtomicBool,
+    notice: &Sender<MoveNotice>,
+    mut hook: impl FnMut(MovePoint) -> io::Result<()>,
+) -> io::Result<MoveResult> {
+    let _batch_gate = coordinator.lock_for_original_action()?;
+    if eligibility.action() != Action::Move
+        || !eligibility.matches_receipt(receipt)
+        || eligibility.approved_destination() != Some(destination)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Move approval does not match this conversion",
+        ));
+    }
+    eligibility.revalidate(cancel)?;
+    let aliases = catalog
+        .discover_catalog_aliases(file_id, receipt.source_identity(), cancel)
+        .map_err(io::Error::other)?;
+    let mut guards = Vec::with_capacity(aliases.len());
+    for id in &aliases {
+        guards.push(thumbnails.quiesce(id).await.map_err(io::Error::other)?);
+    }
+    let lease = catalog
+        .begin_catalog_mutation(file_id, receipt.source_identity(), cancel)
+        .map_err(io::Error::other)?;
+    if lease.aliases() != aliases {
+        return Err(io::Error::other(
+            "Catalog aliases changed during quiescence",
+        ));
+    }
+    eligibility.revalidate(cancel)?;
+    drop(eligibility);
+    let attempted = Cell::new(false);
+    let result = original_move_transaction::move_from_receipt_observed(
+        receipt,
+        destination,
+        journal,
+        cancel,
+        |point| {
+            if point == MovePoint::BeforeRename {
+                lease.mark_source_action_attempt();
+                attempted.set(true);
+            }
+            hook(point)
+        },
+    );
+    let intent = match result {
+        Ok(intent) => intent,
+        Err(error) => {
+            if attempted.get() {
+                let invalidated = lease.invalidate_uncertain();
+                drop(lease);
+                drop(guards);
+                let notified = notice
+                    .send(MoveNotice::Invalidated {
+                        file_id: file_id.to_owned(),
+                    })
+                    .is_ok();
+                if invalidated.is_err() || !notified {
+                    return Err(io::Error::other(format!(
+                        "Move requires review; catalog or notification failed: {error}"
+                    )));
+                }
+            }
+            return Err(error);
+        }
+    };
+    if let Err(error) = lease.update_after_move(destination, cancel) {
+        let _ = lease.invalidate_uncertain();
+        drop(lease);
+        drop(guards);
+        let _ = notice.send(MoveNotice::Invalidated {
+            file_id: file_id.to_owned(),
+        });
+        return Err(io::Error::other(format!(
+            "Move completed but catalog update requires review: {error}"
+        )));
+    }
+    drop(lease);
+    drop(guards);
+    let delivered = notice
+        .send(MoveNotice::Moved {
+            file_id: file_id.to_owned(),
+            old_path: receipt.source_path().to_owned(),
+            new_path: destination.to_owned(),
+        })
+        .is_ok();
+    Ok(MoveResult {
+        intent_path: intent,
+        notification_delivered: delivered,
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        catalog,
+        original_eligibility::{self, Policy, ReviewApproval},
+        output_transaction::StagedOutput,
+        pixel_conversion::ConvertedStage,
+        source_identity::SourceSnapshot,
+    };
+    use std::{fs, sync::mpsc};
+    fn fixture() -> (PathBuf, DropState, String, CommitReceipt) {
+        let root = std::env::temp_dir().join(format!("move-coordinate-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("source.png");
+        fs::write(&source, b"original source pixels").unwrap();
+        let cancel = AtomicBool::new(false);
+        let stage = StagedOutput::create(&root, &root.join("journal")).unwrap();
+        stage
+            .write_bounded(b"verified output", 1024, &cancel)
+            .unwrap();
+        let verified = stage.capture_after_encoding(&cancel).unwrap();
+        let snapshot = SourceSnapshot::capture(&source, &cancel).unwrap();
+        let receipt = crate::output_commit::commit_png(
+            ConvertedStage::fixture(stage, verified, source.clone(), snapshot),
+            &source,
+            &root.join("output.jxl"),
+            &cancel,
+        )
+        .unwrap();
+        let catalog = DropState::default();
+        let result =
+            crate::drop_intake::build_result(catalog::discover(&[source], &[]), &catalog).unwrap();
+        let json = serde_json::to_value(result).unwrap();
+        let id = json["files"][0]["id"].as_str().unwrap().to_owned();
+        (root, catalog, id, receipt)
+    }
+    fn eligible(receipt: &CommitReceipt, destination: &Path) -> Eligibility {
+        let cancel = AtomicBool::new(false);
+        let approval = ReviewApproval::acknowledge_move(receipt, destination, true).unwrap();
+        original_eligibility::assess(
+            Some(receipt),
+            Policy {
+                action: Action::Move,
+                keep_if_not_smaller: false,
+            },
+            Some(approval),
+            &cancel,
+        )
+        .unwrap()
+        .unwrap()
+    }
+    fn delete_eligible(receipt: &CommitReceipt) -> Eligibility {
+        let approval = ReviewApproval::acknowledge(receipt, Action::Delete, true).unwrap();
+        original_eligibility::assess(
+            Some(receipt),
+            Policy {
+                action: Action::Delete,
+                keep_if_not_smaller: false,
+            },
+            Some(approval),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .unwrap()
+    }
+    fn runtime_for(root: &Path, catalog: &DropState) -> MoveRuntime {
+        let paths = crate::batch_adapter::TrustedBatchPaths {
+            checkpoint: root.join("checkpoint.json"),
+            journal: root.join("journal"),
+            scratch_root: root.to_owned(),
+            reference_decoder: root.join("magick.exe"),
+            encoder: root.join("cjxl.exe"),
+            decoder: root.join("djxl.exe"),
+            inspector: root.join("jxlinfo.exe"),
+        };
+        let adapter =
+            crate::batch_adapter::BatchAdapter::new(Arc::new(catalog.catalog_view()), paths);
+        MoveRuntime::from_batch_adapter(&adapter, ThumbnailState::default())
+    }
+    #[test]
+    fn permanent_delete_preserves_output_and_records_review() {
+        tauri::async_runtime::block_on(async {
+            let (root, catalog, id, receipt) = fixture();
+            let runtime = runtime_for(&root, &catalog);
+            let (send, receive) = mpsc::channel();
+            let reader = catalog.begin_catalog_read(&id).unwrap();
+            assert!(runtime
+                .delete_original(
+                    &id,
+                    &receipt,
+                    delete_eligible(&receipt),
+                    &AtomicBool::new(false),
+                    &send
+                )
+                .await
+                .is_err());
+            assert!(receipt.source_path().is_file());
+            drop(reader);
+            let result = runtime
+                .delete_original(
+                    &id,
+                    &receipt,
+                    delete_eligible(&receipt),
+                    &AtomicBool::new(false),
+                    &send,
+                )
+                .await
+                .unwrap();
+            assert!(result.notification_delivered);
+            assert!(!receipt.source_path().exists());
+            assert_eq!(fs::read(&receipt.destination).unwrap(), b"verified output");
+            assert!(catalog.resolve_id(&id).is_err());
+            assert!(matches!(
+                receive.try_recv().unwrap(),
+                MoveNotice::Invalidated { .. }
+            ));
+            let review = runtime.delete_review_inventory().unwrap();
+            assert_eq!(review.len(), 1);
+            assert_eq!(review[0].disposition, "completed-needs-review");
+            assert!(result.intent_path.is_file());
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+    #[test]
+    fn interrupted_delete_is_never_resumed_and_output_survives() {
+        for point in [
+            crate::original_delete_transaction::DeletePoint::BeforeDisposition,
+            crate::original_delete_transaction::DeletePoint::AfterDisposition,
+        ] {
+            tauri::async_runtime::block_on(async {
+                let (root, catalog, id, receipt) = fixture();
+                let runtime = runtime_for(&root, &catalog);
+                let (send, receive) = mpsc::channel();
+                let result = delete_with_hook(
+                    &runtime,
+                    &id,
+                    &receipt,
+                    delete_eligible(&receipt),
+                    &AtomicBool::new(false),
+                    &send,
+                    |where_| {
+                        if where_ == point {
+                            Err(io::Error::other("simulated interruption"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .await;
+                assert!(result.is_err());
+                assert_eq!(fs::read(&receipt.destination).unwrap(), b"verified output");
+                assert_eq!(
+                    receipt.source_path().exists(),
+                    point == crate::original_delete_transaction::DeletePoint::BeforeDisposition
+                );
+                assert!(catalog.resolve_id(&id).is_err());
+                assert!(matches!(
+                    receive.try_recv().unwrap(),
+                    MoveNotice::Invalidated { .. }
+                ));
+                let review = runtime.delete_review_inventory().unwrap();
+                assert_eq!(review.len(), 1);
+                assert_eq!(review[0].disposition, "interrupted-needs-review");
+                assert_eq!(
+                    receipt.source_path().exists(),
+                    point == crate::original_delete_transaction::DeletePoint::BeforeDisposition
+                );
+                fs::remove_dir_all(root).unwrap();
+            });
+        }
+    }
+    #[test]
+    fn delete_refuses_multiple_links_without_touching_either_name() {
+        tauri::async_runtime::block_on(async {
+            let root =
+                std::env::temp_dir().join(format!("jxl-delete-links-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&root).unwrap();
+            let source = root.join("source.png");
+            let alias = root.join("alias.png");
+            fs::write(&source, b"original source").unwrap();
+            fs::hard_link(&source, &alias).unwrap();
+            let cancel = AtomicBool::new(false);
+            let stage = StagedOutput::create(&root, &root.join("journal")).unwrap();
+            stage.write_bounded(b"output", 1024, &cancel).unwrap();
+            let verified = stage.capture_after_encoding(&cancel).unwrap();
+            let snapshot = SourceSnapshot::capture(&source, &cancel).unwrap();
+            let receipt = crate::output_commit::commit_png(
+                ConvertedStage::fixture(stage, verified, source.clone(), snapshot),
+                &source,
+                &root.join("output.jxl"),
+                &cancel,
+            )
+            .unwrap();
+            let catalog = DropState::default();
+            let intake = crate::drop_intake::build_result(
+                catalog::discover(&[source.clone(), alias.clone()], &[]),
+                &catalog,
+            )
+            .unwrap();
+            let value = serde_json::to_value(intake).unwrap();
+            let id = value["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["name"] == "source.png")
+                .unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let runtime = runtime_for(&root, &catalog);
+            let (send, _receive) = mpsc::channel();
+            assert!(runtime
+                .delete_original(&id, &receipt, delete_eligible(&receipt), &cancel, &send)
+                .await
+                .is_err());
+            assert_eq!(fs::read(&source).unwrap(), b"original source");
+            assert_eq!(fs::read(&alias).unwrap(), b"original source");
+            assert!(receipt.destination.is_file());
+            assert!(runtime.delete_review_inventory().unwrap().is_empty());
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+    #[test]
+    fn verified_move_updates_catalog_and_notifies() {
+        tauri::async_runtime::block_on(async {
+            let (root, catalog, id, receipt) = fixture();
+            let dest = root.join("moved.png");
+            let (send, receive) = mpsc::channel();
+            let result = move_original(
+                &BatchCoordinator::default(),
+                &catalog,
+                &ThumbnailState::default(),
+                &id,
+                &receipt,
+                eligible(&receipt, &dest),
+                &dest,
+                &root.join("journal"),
+                &AtomicBool::new(false),
+                &send,
+            )
+            .await
+            .unwrap();
+            assert!(result.notification_delivered);
+            assert!(result.intent_path.is_file());
+            assert_eq!(fs::read(&dest).unwrap(), b"original source pixels");
+            assert!(!receipt.source_path().exists());
+            assert_eq!(catalog.resolve_id(&id).unwrap(), dest);
+            assert!(
+                matches!(receive.try_recv().unwrap(),MoveNotice::Moved{file_id,..} if file_id==id)
+            );
+            let reviews = crate::move_review::enumerate(&root.join("journal")).unwrap();
+            assert_eq!(reviews.len(), 1);
+            assert!(reviews[0].completion.is_some());
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+    #[test]
+    fn active_reader_and_collision_fail_closed() {
+        tauri::async_runtime::block_on(async {
+            let (root, catalog, id, receipt) = fixture();
+            let dest = root.join("moved.png");
+            let (send, receive) = mpsc::channel();
+            let unapproved = root.join("unapproved.png");
+            assert!(move_original(
+                &BatchCoordinator::default(),
+                &catalog,
+                &ThumbnailState::default(),
+                &id,
+                &receipt,
+                eligible(&receipt, &dest),
+                &unapproved,
+                &root.join("journal"),
+                &AtomicBool::new(false),
+                &send
+            )
+            .await
+            .is_err());
+            assert!(receipt.source_path().is_file());
+            let (_path, reader) = catalog.begin_catalog_read(&id).unwrap();
+            assert!(move_original(
+                &BatchCoordinator::default(),
+                &catalog,
+                &ThumbnailState::default(),
+                &id,
+                &receipt,
+                eligible(&receipt, &dest),
+                &dest,
+                &root.join("journal"),
+                &AtomicBool::new(false),
+                &send
+            )
+            .await
+            .is_err());
+            assert!(receipt.source_path().is_file());
+            drop(reader);
+            fs::write(&dest, b"occupied").unwrap();
+            assert!(move_original(
+                &BatchCoordinator::default(),
+                &catalog,
+                &ThumbnailState::default(),
+                &id,
+                &receipt,
+                eligible(&receipt, &dest),
+                &dest,
+                &root.join("journal"),
+                &AtomicBool::new(false),
+                &send
+            )
+            .await
+            .is_err());
+            assert_eq!(fs::read(&dest).unwrap(), b"occupied");
+            assert!(receipt.source_path().is_file());
+            assert!(catalog.resolve_id(&id).is_err());
+            assert!(matches!(
+                receive.try_recv().unwrap(),
+                MoveNotice::Invalidated { .. }
+            ));
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+    #[test]
+    fn interruption_after_rename_invalidates_and_leaves_review_record() {
+        tauri::async_runtime::block_on(async {
+            let (root, catalog, id, receipt) = fixture();
+            let dest = root.join("moved.png");
+            let (send, receive) = mpsc::channel();
+            let result = move_with_hook(
+                &BatchCoordinator::default(),
+                &catalog,
+                &ThumbnailState::default(),
+                &id,
+                &receipt,
+                eligible(&receipt, &dest),
+                &dest,
+                &root.join("journal"),
+                &AtomicBool::new(false),
+                &send,
+                |point| {
+                    if point == MovePoint::AfterRename {
+                        Err(io::Error::other("simulated crash"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(fs::read(&dest).unwrap(), b"original source pixels");
+            assert!(receipt.destination.is_file());
+            assert!(catalog.resolve_id(&id).is_err());
+            assert!(matches!(
+                receive.try_recv().unwrap(),
+                MoveNotice::Invalidated { .. }
+            ));
+            let reviews = crate::move_review::enumerate(&root.join("journal")).unwrap();
+            assert_eq!(reviews.len(), 1);
+            assert!(reviews[0].intent.is_some());
+            assert!(reviews[0].completion.is_none());
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+    #[test]
+    fn runtime_uses_batch_adapter_gate_and_recovers_only_for_review() {
+        tauri::async_runtime::block_on(async {
+            let (root, catalog, id, receipt) = fixture();
+            let paths = crate::batch_adapter::TrustedBatchPaths {
+                checkpoint: root.join("checkpoint.json"),
+                journal: root.join("journal"),
+                scratch_root: root.clone(),
+                reference_decoder: root.join("magick.exe"),
+                encoder: root.join("cjxl.exe"),
+                decoder: root.join("djxl.exe"),
+                inspector: root.join("jxlinfo.exe"),
+            };
+            let adapter =
+                crate::batch_adapter::BatchAdapter::new(Arc::new(catalog.catalog_view()), paths);
+            let runtime = MoveRuntime::from_batch_adapter(&adapter, ThumbnailState::default());
+            let (shared, _, _) = adapter.move_dependencies();
+            assert!(Arc::ptr_eq(&runtime.coordinator, &shared));
+            let dest = root.join("moved.png");
+            let (send, receive) = mpsc::channel();
+            let result = move_with_hook(
+                &runtime.coordinator,
+                &runtime.catalog,
+                &runtime.thumbnails,
+                &id,
+                &receipt,
+                eligible(&receipt, &dest),
+                &dest,
+                &runtime.journal,
+                &AtomicBool::new(false),
+                &send,
+                |point| {
+                    if point == MovePoint::AfterRename {
+                        Err(io::Error::other("simulated crash"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+            assert!(result.is_err());
+            let event = receive.try_recv().unwrap();
+            assert_eq!(
+                serde_json::to_value(event).unwrap(),
+                serde_json::json!({"type":"original-invalidated","fileId":id})
+            );
+            let reopened = MoveRuntime::from_batch_adapter(&adapter, ThumbnailState::default());
+            let inventory = reopened.review_inventory().unwrap();
+            assert_eq!(inventory.len(), 1);
+            assert_eq!(inventory[0].disposition, "interrupted-needs-review");
+            assert_eq!(fs::read(&dest).unwrap(), b"original source pixels");
+            assert!(receipt.destination.is_file());
+            assert!(catalog.resolve_id(&id).is_err());
+            fs::remove_dir_all(root).unwrap();
+
+            let (root, catalog, id, receipt) = fixture();
+            let paths = crate::batch_adapter::TrustedBatchPaths {
+                checkpoint: root.join("checkpoint.json"),
+                journal: root.join("journal"),
+                scratch_root: root.clone(),
+                reference_decoder: root.join("magick.exe"),
+                encoder: root.join("cjxl.exe"),
+                decoder: root.join("djxl.exe"),
+                inspector: root.join("jxlinfo.exe"),
+            };
+            let adapter =
+                crate::batch_adapter::BatchAdapter::new(Arc::new(catalog.catalog_view()), paths);
+            let runtime = MoveRuntime::from_batch_adapter(&adapter, ThumbnailState::default());
+            let dest = root.join("moved.png");
+            let (send, receive) = mpsc::channel();
+            runtime
+                .move_original(
+                    &id,
+                    &receipt,
+                    eligible(&receipt, &dest),
+                    &dest,
+                    &AtomicBool::new(false),
+                    &send,
+                )
+                .await
+                .unwrap();
+            let event = serde_json::to_value(receive.try_recv().unwrap()).unwrap();
+            assert_eq!(event["type"], "original-moved");
+            assert_eq!(event["fileId"], id);
+            assert_eq!(event["newPath"], dest.to_str().unwrap());
+            let inventory = runtime.review_inventory().unwrap();
+            assert_eq!(inventory.len(), 1);
+            assert_eq!(inventory[0].disposition, "completed-needs-review");
+            assert_eq!(fs::read(&dest).unwrap(), b"original source pixels");
+            assert!(receipt.destination.is_file());
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+    #[test]
+    fn running_thumbnail_is_quiesced_before_move() {
+        tauri::async_runtime::block_on(async {
+            let (root, catalog, id, receipt) = fixture();
+            let dest = root.join("moved.png");
+            let thumbnails = ThumbnailState::default();
+            let held = thumbnails.hold_for_test(&id).await.unwrap();
+            let (send, _) = mpsc::channel();
+            let coordinator = BatchCoordinator::default();
+            let cancel = AtomicBool::new(false);
+            let journal = root.join("journal");
+            let movement = move_original(
+                &coordinator,
+                &catalog,
+                &thumbnails,
+                &id,
+                &receipt,
+                eligible(&receipt, &dest),
+                &dest,
+                &journal,
+                &cancel,
+                &send,
+            );
+            let release = async {
+                tokio::task::yield_now().await;
+                drop(held);
+            };
+            let (result, _) = tokio::join!(movement, release);
+            assert!(!result.unwrap().notification_delivered);
+            assert_eq!(fs::read(&dest).unwrap(), b"original source pixels");
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+}

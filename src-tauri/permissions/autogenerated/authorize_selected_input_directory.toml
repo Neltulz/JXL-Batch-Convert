@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-authorize-selected-input-directory"
+description = "Enables the authorize_selected_input_directory command without any pre-configured scope."
+commands.allow = ["authorize_selected_input_directory"]
+
+[[permission]]
+identifier = "deny-authorize-selected-input-directory"
+description = "Denies the authorize_selected_input_directory command without any pre-configured scope."
+commands.deny = ["authorize_selected_input_directory"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cancel-color-previews"
+description = "Enables the cancel_color_previews command without any pre-configured scope."
+commands.allow = ["cancel_color_previews"]
+
+[[permission]]
+identifier = "deny-cancel-color-previews"
+description = "Denies the cancel_color_previews command without any pre-configured scope."
+commands.deny = ["cancel_color_previews"]

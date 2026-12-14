@@ -1,16 +1,29 @@
 # Installed JavaScript dependencies and package-manager caches
 node_modules/
 .pnpm-store/
+.cargo-home/
+.rustup/
+src-tauri/target/
+src-tauri/gen/
+/target/
 .npm/
+.yarn/cache/
+.yarn/unplugged/
 .pnpm-debug.log*
 .vite/
 .cache/
 .vitest/
+.turbo/
+.parcel-cache/
+__pycache__/
+.pytest_cache/
 coverage/
 *.tsbuildinfo
+*.py[cod]
 
 # Downloaded NW.js runtimes and archives (sibling of the source folder)
 /nwjs/
+/_OLD_Electron_Version/nwjs/
 
 # Generated applications and installers
 build/
@@ -26,9 +39,17 @@ portable_app/
 *.appx
 *.pdb
 *.obj
+*.o
 *.ilk
 *.exp
 *.lib
+*.a
+*.rlib
+*.rmeta
+*.so
+*.dylib
+*.wasm.map
+*.wixpdb
 *.7z
 *.zip
 *.rar
@@ -46,6 +67,8 @@ portable_app/
 
 # Downloaded native tools, bundled notices and local backups; use tools:install
 /app/bin/
+/_OLD_Electron_Version/app/bin/
+/bin/
 
 # User settings and image conversion output
 jxl_config.json
@@ -58,6 +81,9 @@ _JXLBC_Originals/
 *.jxl
 !/app/assets/**/*.jxl
 !/app/tests/fixtures/**/*.jxl
+!/tests/fixtures/**/*.jxl
+!/_OLD_Electron_Version/app/assets/**/*.jxl
+!/_OLD_Electron_Version/app/tests/fixtures/**/*.jxl
 /settings.json
 /window-state.json
 /app/settings.json
@@ -65,10 +91,16 @@ _JXLBC_Originals/
 
 # Logs and temporary files
 *.log
+*.log.*
 *.tmp
 *.temp
+*.part
+*.partial
+*.crdownload
 *.bak
 *.dmp
+*.profraw
+*.heapprofile
 .hmr-probe-*.svelte
 
 # Local environment settings
@@ -97,3 +129,11 @@ Desktop.ini
 app/.native-vcpkg/
 app/.exr-build/
 app/vcpkg_installed/
+/.native-vcpkg/
+/.exr-build/
+/.vcpkg-downloads/
+/.vcpkg-cache/
+/vcpkg_installed/
+_OLD_Electron_Version/app/.native-vcpkg/
+_OLD_Electron_Version/app/.exr-build/
+_OLD_Electron_Version/app/vcpkg_installed/

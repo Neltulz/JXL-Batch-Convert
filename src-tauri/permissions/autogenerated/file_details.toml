@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-file-details"
+description = "Enables the file_details command without any pre-configured scope."
+commands.allow = ["file_details"]
+
+[[permission]]
+identifier = "deny-file-details"
+description = "Denies the file_details command without any pre-configured scope."
+commands.deny = ["file_details"]
