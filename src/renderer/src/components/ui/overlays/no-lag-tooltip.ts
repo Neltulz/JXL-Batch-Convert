@@ -78,7 +78,7 @@ export function hideTooltip(trigger?: HTMLElement, immediate = false): void {
     owner = undefined;
     if (surface?.matches(':popover-open')) {
       surface.dataset.visible = 'false';
-      const duration = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 0 : 120;
+      const duration = (document.documentElement.dataset.reduceMotion === 'true' || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) ? 0 : 120;
       if (duration === 0) {
         stopFadeTracking();
         cursor = undefined;

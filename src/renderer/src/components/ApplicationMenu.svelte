@@ -3,9 +3,16 @@
   import type { MenuDefinition } from './menu/types';
   import type { Theme } from '../../../shared/types';
   import MenuBar from './menu/MenuBar.svelte';
+  import MenuIcon from './menu/MenuIcon.svelte';
   import AboutDialog from './AboutDialog.svelte';
+  import AppSettingsDialog from './AppSettingsDialog.svelte';
+  import { readOpenDialog, saveOpenDialog, type RestorableDialog } from '../lib/preferences/open-dialog';
   let { model }: { model: AppController } = $props();
-  let about = $state(false);
+  let openDialog = $state<RestorableDialog | null>(readOpenDialog());
+  function setDialog(value: RestorableDialog | null): void {
+    openDialog = value;
+    saveOpenDialog(value);
+  }
   const menus: MenuDefinition[] = $derived([
     {
       id: 'file',
@@ -14,6 +21,7 @@
         {
           kind: 'item',
           id: 'add',
+          icon: icon_add,
           label: 'Add images…',
           disabled: model.running || !model.ready,
           action: () => {
@@ -23,6 +31,7 @@
         {
           kind: 'item',
           id: 'folder',
+          icon: icon_folder,
           label: 'Add folder...',
           disabled: model.running || !model.ready || model.scanning,
           action: () => {
@@ -32,51 +41,73 @@
         { kind: 'separator', id: 'file-input-separator' },
         {
           kind: 'item',
-          id: 'encoder',
-          label: 'Select cjxl.exe…',
-          disabled: model.running,
-          action: () => {
-            void model.selectEncoder();
-          }
+          id: 'preferences',
+          icon: icon_preferences,
+          label: 'Settings…',
+          action: () => { setDialog('settings'); }
         },
         {
           kind: 'item',
-          id: 'import',
-          label: 'Import settings…',
-          disabled: model.running,
-          action: () => {
-            void model.importSettings();
-          }
-        },
-        {
-          kind: 'item',
-          id: 'settings',
-          label: 'Open settings file',
-          action: () => {
-            void model.perform(() => window.desktop.openSettings());
-          }
-        },
-        {
-          kind: 'item',
-          id: 'userdata',
-          label: 'Open user data folder',
-          action: () => {
-            void model.perform(() => window.desktop.openUserData());
-          }
+          id: 'advanced',
+          label: 'Advanced',
+          icon: icon_advanced,
+          children: [
+            {
+              kind: 'item',
+              id: 'encoder',
+              icon: icon_encoder,
+              label: 'Select cjxl.exe…',
+              disabled: model.running,
+              action: () => {
+                void model.selectEncoder();
+              }
+            },
+            {
+              kind: 'item',
+              id: 'import',
+              icon: icon_import,
+              label: 'Import settings…',
+              disabled: model.running,
+              action: () => {
+                void model.importSettings();
+              }
+            },
+            {
+              kind: 'item',
+              id: 'settings',
+              icon: icon_settings,
+              label: 'Open settings file',
+              action: () => {
+                void model.perform(() => window.desktop.openSettings());
+              }
+            },
+            {
+              kind: 'item',
+              id: 'userdata',
+              icon: icon_userdata,
+              label: 'Open user data folder',
+              action: () => {
+                void model.perform(() => window.desktop.openUserData());
+              }
+            },
+            { kind: 'separator', id: 'advanced-reset-separator' },
+            {
+              kind: 'item',
+              id: 'reset',
+              icon: icon_reset,
+              label: 'Reset settings',
+              disabled: model.running,
+              action: () => {
+                void model.resetSettings();
+              }
+            },
+          ]
         },
         { kind: 'separator', id: 'file-exit-separator' },
         {
           kind: 'item',
-          id: 'reset',
-          label: 'Reset settings',
-          disabled: model.running,
-          action: () => {
-            void model.resetSettings();
-          }
-        },
-        {
-          kind: 'item',
           id: 'exit',
+          icon: icon_exit,
           label: 'Exit',
           action: () => {
             void model.perform(() => window.desktop.close());
@@ -91,18 +122,21 @@
         {
           kind: 'item',
           id: 'zoom-in',
+          icon: icon_zoom_in,
           label: 'Zoom in (Ctrl + +)',
           action: () => model.stepZoom(1)
         },
         {
           kind: 'item',
           id: 'zoom-out',
+          icon: icon_zoom_out,
           label: 'Zoom out (Ctrl + -)',
           action: () => model.stepZoom(-1)
         },
         {
           kind: 'item',
           id: 'zoom-reset',
+          icon: icon_zoom_reset,
           label: `Actual size (${model.settings.zoomPercent}%) (Ctrl + 0)`,
           action: () => model.setZoom(100)
         },
@@ -110,6 +144,7 @@
         {
           kind: 'item',
           id: 'theme',
+          icon: icon_theme,
           label: 'Theme',
           children: (['dark', 'light', 'system'] as Theme[]).map((theme) => ({
             kind: 'item' as const,
@@ -128,9 +163,10 @@
         {
           kind: 'item',
           id: 'about',
+          icon: icon_about,
           label: 'About JXL Batch Convert…',
           action: () => {
-            about = true;
+            setDialog('about');
           }
         }
       ]
@@ -138,10 +174,28 @@
   ]);
 </script>
 
+{#snippet icon_add()}<MenuIcon name="image" />{/snippet}
+{#snippet icon_folder()}<MenuIcon name="folder" />{/snippet}
+{#snippet icon_preferences()}<MenuIcon name="settings" />{/snippet}
+{#snippet icon_encoder()}<MenuIcon name="encoder" />{/snippet}
+{#snippet icon_import()}<MenuIcon name="import" />{/snippet}
+{#snippet icon_settings()}<MenuIcon name="file" />{/snippet}
+{#snippet icon_userdata()}<MenuIcon name="data" />{/snippet}
+{#snippet icon_reset()}<MenuIcon name="reset" />{/snippet}
+{#snippet icon_exit()}<MenuIcon name="exit" />{/snippet}
+{#snippet icon_zoom_in()}<MenuIcon name="zoom-in" />{/snippet}
+{#snippet icon_zoom_out()}<MenuIcon name="zoom-out" />{/snippet}
+{#snippet icon_zoom_reset()}<MenuIcon name="zoom-reset" />{/snippet}
+{#snippet icon_theme()}<MenuIcon name="theme" />{/snippet}
+{#snippet icon_about()}<MenuIcon name="info" />{/snippet}
+{#snippet icon_advanced()}<MenuIcon name="tools" />{/snippet}
+
 <MenuBar {menus} compact />
-{#if about}<AboutDialog
+{#if openDialog === 'about'}<AboutDialog
     info={model.info}
     onclose={() => {
-      about = false;
+      setDialog(null);
     }}
   />{/if}
+
+{#if openDialog === 'settings'}<AppSettingsDialog {model} onclose={() => { setDialog(null); }} />{/if}

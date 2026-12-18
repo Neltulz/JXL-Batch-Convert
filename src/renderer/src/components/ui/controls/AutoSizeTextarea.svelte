@@ -37,8 +37,8 @@
   textarea {
     box-sizing: border-box;
     width: 100%;
-    min-height: 36px;
-    padding: 8px 11px;
+    min-height: var(--control-height);
+    padding: var(--control-padding-y) var(--control-padding-x);
     border: 1px solid var(--border);
     border-radius: 7px;
     background: var(--bg);

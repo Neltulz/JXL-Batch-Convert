@@ -9,6 +9,7 @@ afterEach(() => {
   hideTooltip(undefined, true);
   vi.useRealTimers();
   vi.restoreAllMocks();
+  delete document.documentElement.dataset.reduceMotion;
 });
 
 it('delays first hover, cancels abandoned hovers, and switches immediately between visible tips', () => {
@@ -92,4 +93,24 @@ it('delays first hover, cancels abandoned hovers, and switches immediately betwe
   vi.advanceTimersByTime(120);
   first.remove();
   second.remove();
+});
+
+
+it('closes without a fade when reduced motion is selected in the app', () => {
+  vi.useFakeTimers();
+  document.documentElement.dataset.reduceMotion = 'true';
+  let open = false;
+  const matches = HTMLElement.prototype.matches;
+  vi.spyOn(HTMLElement.prototype, 'matches').mockImplementation(function (this: HTMLElement, selector) {
+    return selector === ':popover-open' ? open : matches.call(this, selector);
+  });
+  Object.defineProperty(HTMLElement.prototype, 'showPopover', { configurable: true, value: () => { open = true; } });
+  Object.defineProperty(HTMLElement.prototype, 'hidePopover', { configurable: true, value: () => { open = false; } });
+  const trigger = document.createElement('span'); document.body.append(trigger);
+  showTooltip(trigger, 'Help');
+  vi.advanceTimersByTime(120);
+  expect(open).toBe(true);
+  hideTooltip(trigger, true);
+  expect(open).toBe(false);
+  trigger.remove();
 });

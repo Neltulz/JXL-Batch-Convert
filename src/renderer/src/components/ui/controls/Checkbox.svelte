@@ -37,7 +37,7 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    padding: 6px 0;
+    padding: var(--field-gap) 0;
     font: inherit;
     color: var(--text);
     cursor: pointer;

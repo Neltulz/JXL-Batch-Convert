@@ -74,5 +74,5 @@ it('offers reset arrows only for values that differ from their defaults', () => 
     expect(update).toHaveBeenLastCalledWith(patch);
   }
   const defaults = render(ResourceLimits, { settings: defaultSettings(), update: vi.fn() });
-  expect(defaults.querySelectorAll('.reset-icon')).toHaveLength(0);
+  expect(defaults.querySelectorAll('.reset-icon:not([aria-hidden="true"])')).toHaveLength(0);
 });

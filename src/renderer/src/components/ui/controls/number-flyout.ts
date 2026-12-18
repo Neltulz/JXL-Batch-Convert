@@ -68,7 +68,7 @@ export function numberFlyout(node: HTMLElement, initial: NumberFlyoutOptions) {
     timer = setTimeout(() => {
       if (anchorHovered || flyoutHovered || anchor.contains(document.activeElement)) return;
       node.dataset.closing = 'true';
-      const duration = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 0 : 150;
+      const duration = (document.documentElement.dataset.reduceMotion === 'true' || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) ? 0 : 150;
       if (duration === 0) hide();
       else timer = setTimeout(hide, duration);
     }, 500);

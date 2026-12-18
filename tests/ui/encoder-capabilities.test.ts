@@ -102,8 +102,9 @@ it('passes advanced PNG settings and explicit precision through the normal batch
   };
   model.settings = settings;
   const startBatch = vi.fn().mockResolvedValue(undefined);
-  Object.defineProperty(window, 'desktop', { configurable: true, value: { startBatch } });
+  Object.defineProperty(window, 'desktop', { configurable: true, value: { outputPublicationBlocked: async () => false, startBatch } });
   await model.start();
+  await model.continueBatch();
   expect(startBatch).toHaveBeenCalledWith(expect.objectContaining({ fileIds: ['png'], settings }));
 });
 

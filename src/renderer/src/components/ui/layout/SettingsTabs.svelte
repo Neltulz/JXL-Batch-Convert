@@ -105,7 +105,7 @@
     border-radius: 6px 6px 0 0;
     background: transparent;
     color: var(--muted);
-    padding: 9px 12px;
+    padding: calc(var(--control-padding-y) + 1px) var(--row-space);
     font: inherit;
     border-bottom: 2px solid transparent;
     cursor: pointer;

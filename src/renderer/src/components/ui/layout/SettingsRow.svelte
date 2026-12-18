@@ -8,7 +8,7 @@
 <style>
   .settings-row {
     min-width: 0;
-    padding: 12px 14px;
+    padding: var(--row-space) calc(var(--row-space) + 2px);
     border-radius: 0;
     background: var(--panel);
   }

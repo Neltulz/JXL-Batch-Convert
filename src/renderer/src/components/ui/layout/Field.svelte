@@ -49,7 +49,7 @@
   }
   label {
     color: var(--text);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   .field-label {
     display: flex;
@@ -65,7 +65,7 @@
   }
   .hint,
   .error {
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
     line-height: 1.5;
     margin: 0;
   }

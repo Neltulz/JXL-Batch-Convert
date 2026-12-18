@@ -38,6 +38,8 @@ fn main() {
         "preview_details",
         "color_previews",
         "cancel_color_previews",
+        "output_publication_blocked",
+        "restore_renderer_session",
         "start_batch",
         "cancel_batch",
         "pause_batch",

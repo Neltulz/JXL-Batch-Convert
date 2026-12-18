@@ -24,11 +24,11 @@
     text-align: center;
   }
   strong {
-    font-size: 16px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   p {
     margin: 0;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
     color: var(--muted);
     line-height: 1.5;
   }

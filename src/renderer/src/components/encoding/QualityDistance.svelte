@@ -268,11 +268,10 @@
           >
             Quality
           </button>
-          {#if distance !== defaultDistance}<ResetIcon
+          <ResetIcon visible={distance !== defaultDistance}
               label="Quality"
               {disabled}
-              onreset={() => applyDistance(defaultDistance)}
-            />{/if}
+              onreset={() => applyDistance(defaultDistance)} />
           <div class="value-input">
             <NumberInput
               id={`${id}-quality`}
@@ -383,11 +382,10 @@
           >
             Distance
           </button>
-          {#if distance !== defaultDistance}<ResetIcon
+          <ResetIcon visible={distance !== defaultDistance}
               label="Distance"
               {disabled}
-              onreset={() => applyDistance(defaultDistance)}
-            />{/if}
+              onreset={() => applyDistance(defaultDistance)} />
         </div>
       </div>
     </div>
@@ -439,7 +437,7 @@
     transform: translateY(-50%);
     z-index: 2;
     color: var(--accent-secondary);
-    font: 600 9px/1 sans-serif;
+    font: 600 11px/1 sans-serif;
     text-shadow: 0 1px 3px #000b;
     pointer-events: none;
   }
@@ -498,7 +496,7 @@
     top: 0;
     transform: translateX(-50%);
     color: var(--muted);
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, 1));
     white-space: nowrap;
     pointer-events: none;
   }
@@ -513,7 +511,7 @@
     color: var(--text);
     background: color-mix(in srgb, var(--panel) 75%, transparent);
     font: inherit;
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, 1));
   }
   .preset-label {
     display: block;
@@ -597,7 +595,7 @@
     align-items: center;
     gap: 4px;
     min-width: 0;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
     color: var(--muted);
   }
   .distance-field .value-line {
@@ -638,6 +636,6 @@
     justify-content: space-between;
     gap: 8px;
     color: var(--muted);
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, 1));
   }
 </style>

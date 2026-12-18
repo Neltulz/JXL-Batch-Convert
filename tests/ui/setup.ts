@@ -8,4 +8,7 @@ vi.mock('@tauri-apps/api/webview', async () => {
 afterEach(() => {
   for (const group of ['main', 'encoding', 'output'])
     localStorage.removeItem(`jxl-batch-convert.active-tab.${group}`);
+  sessionStorage.removeItem('jxl-batch-convert.open-dialog');
+  sessionStorage.removeItem('jxl-batch-convert.log-view');
+  sessionStorage.removeItem('jxl-batch-convert.session-queue');
 });

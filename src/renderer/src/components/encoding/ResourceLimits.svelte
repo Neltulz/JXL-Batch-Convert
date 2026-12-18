@@ -105,6 +105,6 @@
 <style>
   .groups {
     display: grid;
-    gap: 18px;
+    gap: var(--section-space);
   }
 </style>

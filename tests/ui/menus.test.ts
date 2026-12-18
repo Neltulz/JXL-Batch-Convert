@@ -7,6 +7,7 @@ import {
   type MenuEntry
 } from '../../src/renderer/src/components/ui/menus';
 import { cleanup, keyboard, render, text } from './helpers';
+import { placeMenu } from '../../src/renderer/src/components/menu/placement';
 afterEach(async () => {
   await cleanup();
   vi.useRealTimers();
@@ -79,6 +80,56 @@ it('delays submenu hover by 500ms and restores the submenu parent on Escape', ()
   keyboard(document.activeElement as HTMLElement, 'Escape');
   expect(root.querySelectorAll('[role="menu"]')).toHaveLength(1);
   expect(document.activeElement).toBe(parent);
+});
+it('keeps a submenu open while crossing a sibling, then switches on deliberate hover', () => {
+  vi.useFakeTimers();
+  const root = render(DropdownMenu, {
+    label: 'Actions',
+    items: [
+      { kind: 'item', id: 'one', label: 'One', children: [{ kind: 'item', id: 'a', label: 'A' }] },
+      { kind: 'item', id: 'two', label: 'Two', children: [{ kind: 'item', id: 'b', label: 'B' }] }
+    ]
+  });
+  flushSync(() => root.querySelector('button')!.click());
+  const [one, two] = root.querySelectorAll<HTMLButtonElement>('[role="menuitem"]');
+  keyboard(one, 'ArrowRight');
+  const move = new PointerEvent('pointermove', { bubbles: true });
+  Object.defineProperty(move, 'movementX', { value: 1 });
+  flushSync(() => two.dispatchEvent(move));
+  flushSync(() => vi.advanceTimersByTime(100));
+  flushSync(() => two.dispatchEvent(new PointerEvent('pointerleave')));
+  flushSync(() => vi.advanceTimersByTime(500));
+  expect(one.getAttribute('aria-expanded')).toBe('true');
+  expect(document.activeElement?.textContent?.trim()).toBe('A');
+  flushSync(() => two.dispatchEvent(move));
+  flushSync(() => vi.advanceTimersByTime(180));
+  expect(one.getAttribute('aria-expanded')).toBe('false');
+  expect(document.activeElement?.textContent?.trim()).toBe('B');
+  flushSync(() => two.focus());
+  keyboard(two, 'ArrowRight');
+  expect(document.activeElement?.textContent?.trim()).toBe('B');
+  keyboard(document.activeElement as HTMLElement, 'ArrowLeft');
+  expect(document.activeElement).toBe(two);
+  expect(two.getAttribute('aria-expanded')).toBe('false');
+});
+it('aligns nested rows and opens toward the available viewport space', () => {
+  const menu = document.createElement('ul');
+  const row = menu.appendChild(document.createElement('li'));
+  Object.defineProperty(row, 'offsetTop', { value: 5 });
+  menu.getBoundingClientRect = () => new DOMRect(0, 0, 200, 150);
+  const anchor = { getBoundingClientRect: () => new DOMRect(window.innerWidth - 120, 100, 100, 32) };
+  const placement = placeMenu(menu, { anchor, nested: true });
+  try {
+    expect(menu.dataset.menuSide).toBe('left');
+    expect(menu.style.top).toBe('95px');
+    expect(menu.style.left).toBe(`${window.innerWidth - 318}px`);
+    anchor.getBoundingClientRect = () => new DOMRect(10, 100, 100, 32);
+    placement.update({ anchor, nested: true });
+    expect(menu.dataset.menuSide).toBe('right');
+    expect(menu.style.left).toBe('108px');
+  } finally {
+    placement.destroy();
+  }
 });
 it('activates menu-bar shortcuts, skips disabled actions, and removes shortcut subscriptions on unmount', async () => {
   const action = vi.fn();

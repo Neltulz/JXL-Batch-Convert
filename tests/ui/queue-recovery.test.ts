@@ -75,6 +75,7 @@ it('merges recovered files without losing current files or completed results', a
         settings: defaultSettings()
       })),
       saveSettings: vi.fn(async () => {}),
+      outputPublicationBlocked: async () => false,
       startBatch: vi.fn(async () => {})
     }
   });
@@ -90,6 +91,7 @@ it('merges recovered files without losing current files or completed results', a
   expect(model.results.current.status).toBe('success');
   expect(model.error).toContain('could not be safely recovered');
   await model.start();
+  await model.continueBatch();
   expect(window.desktop.startBatch).toHaveBeenCalledWith({
     fileIds: ['recovered'],
     settings: defaultSettings()
@@ -101,7 +103,7 @@ it('merges recovered files without losing current files or completed results', a
 it('keeps failed-only retries independent from pending, cancelled, and completed files', async () => {
   const model = new AppController();
   const startBatch = vi.fn(async () => {});
-  Object.defineProperty(window, 'desktop', { configurable: true, value: { startBatch } });
+  Object.defineProperty(window, 'desktop', { configurable: true, value: { outputPublicationBlocked: async () => false, startBatch } });
   model.files = ['success', 'skipped', 'error', 'cancelled', 'pending'].map((id) => ({
     id,
     path: `C:\\${id}.png`,
@@ -133,11 +135,13 @@ it('keeps failed-only retries independent from pending, cancelled, and completed
     error: { name: 'error.png', status: 'error', message: 'Encoder failed.' }
   };
   await model.start(true);
+  await model.continueBatch();
   expect(startBatch).toHaveBeenLastCalledWith({ fileIds: ['error'], settings: defaultSettings() });
   expect(model.results.success.original?.status).toBe('moved');
   expect(model.statuses.success).toBe('success');
   model.running = false;
   await model.start();
+  await model.continueBatch();
   expect(startBatch).toHaveBeenLastCalledWith({
     fileIds: ['error', 'cancelled', 'pending'],
     settings: defaultSettings()
@@ -148,7 +152,7 @@ it('keeps failed-only retries independent from pending, cancelled, and completed
 it('allows an explicit new conversion when every queued file is already completed', async () => {
   const model = new AppController();
   const startBatch = vi.fn(async () => {});
-  Object.defineProperty(window, 'desktop', { configurable: true, value: { startBatch } });
+  Object.defineProperty(window, 'desktop', { configurable: true, value: { outputPublicationBlocked: async () => false, startBatch } });
   model.files = [
     {
       id: 'done',
@@ -161,6 +165,7 @@ it('allows an explicit new conversion when every queued file is already complete
   ];
   model.statuses = { done: 'success' };
   await model.start();
+  await model.continueBatch();
   expect(startBatch).toHaveBeenCalledWith({ fileIds: ['done'], settings: defaultSettings() });
   expect(model.running).toBe(true);
 });

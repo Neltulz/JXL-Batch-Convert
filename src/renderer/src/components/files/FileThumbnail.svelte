@@ -133,7 +133,7 @@
   .format {
     max-width: 100%;
     padding: 0 3px;
-    font-size: 9px;
+    font-size: calc(11px * var(--text-scale, 1));
     font-weight: 650;
     letter-spacing: 0.04em;
     overflow: hidden;

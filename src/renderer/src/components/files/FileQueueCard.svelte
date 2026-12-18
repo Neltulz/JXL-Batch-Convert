@@ -24,6 +24,7 @@
     total,
     onmeasure,
     cachedPreview,
+    ondetails,
     onpreview
   }: {
     file: InputFile;
@@ -38,6 +39,7 @@
     total?: number;
     onmeasure?: (node: HTMLLIElement) => () => void;
     cachedPreview?: ThumbnailPreview;
+    ondetails?: (details: FileDetails) => void;
     onpreview?: (preview: ThumbnailPreview) => void;
   } = $props();
   const sortable = createSortable({
@@ -96,10 +98,16 @@
     loading = true;
     try {
       const result = await window.desktop.getFileDetails(id);
-      if (alive && file.id === id) details = { ...details, ...result };
+      if (alive && file.id === id) {
+        details = { ...details, ...result };
+        ondetails?.({ metadata: result.metadata, metadataError: result.metadataError, reviewIssue: result.reviewIssue });
+      }
     } catch {
-      if (alive && file.id === id)
-        details = { ...details, metadata: {}, metadataError: 'Image details unavailable' };
+      if (alive && file.id === id) {
+        const unavailable = { metadata: {}, metadataError: 'Image details unavailable' };
+        details = { ...details, ...unavailable };
+        ondetails?.(unavailable);
+      }
     } finally {
       if (alive) {
         loading = false;
@@ -288,7 +296,7 @@
     gap: 5px;
     min-width: 0;
     flex: 1;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   .filename,
   .folder {
@@ -299,7 +307,7 @@
   }
   .filename {
     font-weight: 600;
-    line-height: 17px;
+    line-height: max(17px, 1.4em);
   }
   .metadata {
     display: flex;
@@ -307,12 +315,12 @@
     gap: 8px;
     min-width: 0;
     color: var(--muted);
-    line-height: 17px;
+    line-height: max(17px, 1.4em);
   }
   .folder {
     color: var(--muted);
-    font-size: 11px;
-    line-height: 16px;
+    font-size: calc(11px * var(--text-scale, 1));
+    line-height: max(16px, 1.4em);
   }
   .remove {
     flex-shrink: 0;

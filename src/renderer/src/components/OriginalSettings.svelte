@@ -79,12 +79,11 @@
             label="Keep original when output isn't smaller"
             checked={model.settings.keepOriginalIfNotSmaller}
             oncheckedchange={(keepOriginalIfNotSmaller) => update({ keepOriginalIfNotSmaller })}
-          />{#if model.settings.keepOriginalIfNotSmaller !== defaults.keepOriginalIfNotSmaller}<ResetIcon
+          /><ResetIcon visible={model.settings.keepOriginalIfNotSmaller !== defaults.keepOriginalIfNotSmaller}
               label="Keep original when output isn't smaller"
               disabled={model.running || !model.ready}
               onreset={() =>
-                update({ keepOriginalIfNotSmaller: defaults.keepOriginalIfNotSmaller })}
-            />{/if}
+                update({ keepOriginalIfNotSmaller: defaults.keepOriginalIfNotSmaller })} />
         </div>
       </SettingsRow>
       {#if model.settings.originalAction === 'move' || (model.settings.protectOriginals && model.settings.protectedOriginalAction === 'archive')}
@@ -128,11 +127,10 @@
             label="Protect originals with content JXL won't preserve"
             checked={model.settings.protectOriginals}
             oncheckedchange={(protectOriginals) => update({ protectOriginals })}
-          />{#if model.settings.protectOriginals !== defaults.protectOriginals}<ResetIcon
+          /><ResetIcon visible={model.settings.protectOriginals !== defaults.protectOriginals}
               label="Protect originals with content JXL won't preserve"
               disabled={model.running || !model.ready}
-              onreset={() => update({ protectOriginals: defaults.protectOriginals })}
-            />{/if}
+              onreset={() => update({ protectOriginals: defaults.protectOriginals })} />
         </div>
       </SettingsRow>
       {#if model.settings.protectOriginals}
@@ -319,11 +317,10 @@
                 text: 'An 8-bit display-ready preview is included at up to 1600 pixels on its longest side, without enlarging smaller images. HDR previews are tone-mapped. If generation fails, the original is kept.'
               }}
             />
-            {#if model.settings.archiveThumbnail !== defaults.archiveThumbnail}<ResetIcon
+            <ResetIcon visible={model.settings.archiveThumbnail !== defaults.archiveThumbnail}
                 label="Include a medium JXL preview in the archive"
                 disabled={model.running || !model.ready}
-                onreset={() => update({ archiveThumbnail: defaults.archiveThumbnail })}
-              />{/if}
+                onreset={() => update({ archiveThumbnail: defaults.archiveThumbnail })} />
           </div>
         </SettingsRow>
       </SettingsGroup>

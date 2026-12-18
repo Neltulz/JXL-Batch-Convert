@@ -12,7 +12,7 @@
   import { noLagTooltip } from './ui/overlays/no-lag-tooltip';
   let { model }: { model: AppController } = $props();
   let dragging = $state(false);
-  const canDrop = $derived(model.ready && !model.running);
+  const canDrop = $derived(model.ready && !model.running && !model.sessionRestoring);
   let scrollContainer = $state<HTMLDivElement>();
   let queue: HTMLElement;
   onMount(() => {
@@ -121,13 +121,13 @@
     flex: 1 1 100%;
     flex-wrap: wrap;
     min-width: 0;
-    gap: 6px;
+    gap: var(--field-gap);
   }
   .panel-heading {
     flex-shrink: 0;
     flex-wrap: wrap;
-    padding: 14px 12px;
-    gap: 10px;
+    padding: var(--row-space);
+    gap: var(--row-space);
   }
   .queue-scroll {
     overflow: auto;
@@ -135,7 +135,7 @@
     min-height: 0;
   }
   .drop-zone {
-    margin: 12px;
+    margin: var(--row-space);
     padding: 44px 12px;
     border: 2px dashed var(--border);
     border-radius: 12px;
@@ -149,10 +149,10 @@
   }
   .drop-zone.compact {
     margin-top: 0;
-    padding: 12px;
+    padding: var(--row-space);
     text-align: center;
     color: var(--muted);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   small {
     text-align: center;

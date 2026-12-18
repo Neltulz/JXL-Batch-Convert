@@ -1,6 +1,6 @@
 :root {
   font-family: 'Segoe UI', sans-serif;
-  font-size: 13px;
+  font-size: calc(12px * var(--text-scale, 1));
   color-scheme: dark;
   --bg: #0d1117;
   --panel: #161b22;
@@ -15,6 +15,31 @@
   --control-hover: #ffffff24;
   --success: #56d680;
   --danger: #ff8982;
+}
+/* Comfortable is also the fallback before preferences load. */
+:root {
+  --control-height: 32px;
+  --control-padding-y: 6px;
+  --control-padding-x: 9px;
+  --section-space: 14px;
+  --row-space: 9px;
+  --field-gap: 5px;
+}
+:root[data-density='compact'] {
+  --control-height: 28px;
+  --control-padding-y: 4px;
+  --control-padding-x: 7px;
+  --section-space: 10px;
+  --row-space: 6px;
+  --field-gap: 4px;
+}
+:root[data-density='spacious'] {
+  --control-height: 36px;
+  --control-padding-y: 8px;
+  --control-padding-x: 11px;
+  --section-space: 18px;
+  --row-space: 12px;
+  --field-gap: 6px;
 }
 :root[data-theme='light'] {
   color-scheme: light;
@@ -90,7 +115,7 @@ input,
 select {
   border: 1px solid var(--border);
   border-radius: 6px;
-  padding: 8px 11px;
+  padding: var(--control-padding-y) var(--control-padding-x);
   background: var(--bg);
 }
 button:hover:enabled {
@@ -149,11 +174,11 @@ main {
 .settings-scroll {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: var(--section-space);
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 18px;
+  padding: var(--section-space);
 }
 .panel {
   background: var(--panel);
@@ -162,15 +187,15 @@ main {
   flex-shrink: 0;
 }
 .panel-heading {
-  min-height: 60px;
-  padding: 14px 18px;
+  min-height: calc(var(--control-height) + 2 * var(--row-space));
+  padding: var(--row-space) var(--section-space);
   display: flex;
-  gap: 12px;
+  gap: var(--row-space);
   align-items: center;
   justify-content: space-between;
 }
 h2 {
-  font-size: 14px;
+  font-size: calc(12px * var(--text-scale, 1));
   margin: 0;
   font-weight: 650;
 }
@@ -181,24 +206,27 @@ h2 span {
 }
 fieldset {
   margin: 0;
-  padding: 0 18px 18px;
+  padding: 0 var(--section-space) var(--section-space);
   border: 0;
   min-width: 0;
 }
 label {
-  font-size: 12px;
+  font-size: calc(12px * var(--text-scale, 1));
+}
+small {
+  font-size: calc(11px * var(--text-scale, 1));
 }
 .hint {
   color: var(--muted);
-  font-size: 12px;
+  font-size: calc(12px * var(--text-scale, 1));
   line-height: 1.6;
-  margin: 12px 0;
+  margin: var(--row-space) 0;
 }
 .application > footer {
   display: flex;
   align-items: center;
-  gap: 14px;
-  padding: 8px 16px;
+  gap: var(--section-space);
+  padding: var(--control-padding-y) var(--section-space);
   border-top: 1px solid var(--border);
   background: var(--panel);
 }
@@ -223,9 +251,20 @@ label {
 }
 @media (max-width: 1100px) {
   .settings-scroll {
-    padding: 12px;
+    padding: min(12px, var(--section-space));
   }
   .panel-heading {
-    padding: 12px;
+    padding-inline: min(12px, var(--section-space));
+  }
+}
+
+/* Honor the system preference or the explicit accessibility setting. */
+:root[data-reduce-motion='true'] *, :root[data-reduce-motion='true'] *::before,
+:root[data-reduce-motion='true'] *::after, :root[data-reduce-motion='true'] *::backdrop {
+  animation: none !important; transition-duration: 0s !important; scroll-behavior: auto !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after, *::backdrop {
+    animation: none !important; transition-duration: 0s !important; scroll-behavior: auto !important;
   }
 }

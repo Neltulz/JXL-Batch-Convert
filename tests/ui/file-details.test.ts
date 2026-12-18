@@ -56,13 +56,14 @@ function hover(node: HTMLElement): void {
   flushSync(() => node.dispatchEvent(event));
   flushSync(() => vi.advanceTimersByTime(100));
 }
-function card(disabled = false) {
+function card(disabled = false, ondetails = vi.fn()) {
   const onselect = vi.fn();
   const root = renderWithDragDrop(FileQueueCard, {
     file,
     selected: false,
     disabled,
     onselect,
+    ondetails,
     onremove: vi.fn()
   });
   return { root, onselect, button: root.querySelector<HTMLButtonElement>('.file-select')! };
@@ -343,4 +344,15 @@ it('revalidates successful details on a later hover so the backend can detect ch
   expect(getFileDetails).toHaveBeenCalledTimes(2);
   vi.advanceTimersByTime(120);
   expect(document.getElementById('shared-no-lag-tooltip')?.textContent).toContain('800 × 600 px');
+});
+
+it.each([true, false])('reports unavailable metadata to preflight (rejected=%s)', async rejected => {
+  const metadataError = rejected ? 'Image details unavailable' : 'Invalid header';
+  const getFileDetails = rejected ? vi.fn().mockRejectedValue(new Error('failed'))
+    : vi.fn().mockResolvedValue({ metadata: {}, metadataError });
+  Object.defineProperty(window, 'desktop', { configurable: true, value: { getFileDetails } });
+  const ondetails = vi.fn();
+  hover(card(false, ondetails).button);
+  await vi.advanceTimersByTimeAsync(120);
+  expect(ondetails).toHaveBeenCalledWith(expect.objectContaining({ metadataError }));
 });

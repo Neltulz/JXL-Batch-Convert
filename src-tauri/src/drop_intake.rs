@@ -622,7 +622,7 @@ pub fn cancel_intake(window: WebviewWindow, state: State<'_, DropState>) -> Resu
     state.cancel_scan()
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InputFile {
     id: String,
@@ -632,6 +632,34 @@ pub struct InputFile {
     extension: String,
     size: u64,
     relative_directory: String,
+}
+impl InputFile {
+    pub(crate) fn id(&self) -> &str { &self.id }
+}
+
+/// Project existing catalog entries for a renderer reload. This never registers
+/// a path or grants access; callers must run it off the async/UI thread.
+pub(crate) fn snapshot_catalog_files(state: &DropState, ids: &[String]) -> Result<Vec<InputFile>, String> {
+    let mut files = Vec::with_capacity(ids.len());
+    for id in ids {
+        let (path, relative) = match state.resolve_queue_entry(id) {
+            Ok(entry) => entry,
+            Err(error) if error == "File is not in the authorized catalog." => continue,
+            Err(error) => return Err(error),
+        };
+        files.push(InputFile {
+            id: id.clone(),
+            path: display_path(&path),
+            name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            directory: path.parent().map(display_path).unwrap_or_default(),
+            extension: path.extension().map(|v| format!(".{}", v.to_string_lossy())).unwrap_or_default(),
+            // Size is display-only. Conversion separately reopens and validates
+            // its source, including when metadata is unavailable at reload.
+            size: std::fs::metadata(&path).map(|v| v.len()).unwrap_or(0),
+            relative_directory: display_path(&relative),
+        });
+    }
+    Ok(files)
 }
 #[derive(Serialize)]
 pub struct IntakeError {
@@ -838,6 +866,23 @@ mod tests {
         assert!(state.consume(&[r"C:\other\secret.jpg".into()]).is_err());
         assert!(state.consume(std::slice::from_ref(&text)).is_ok());
         assert!(state.consume(&[text]).is_err());
+    }
+    #[test]
+    fn renderer_snapshot_resolves_only_existing_catalog_entries_without_granting() {
+        let root = std::env::temp_dir().join(format!("jxl-session-snapshot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("one.png");
+        std::fs::write(&source, b"data").unwrap();
+        let state = DropState::default();
+        let admitted = build_result(catalog::discover(&[source], &[]), &state).unwrap();
+        let id = admitted.files[0].id.clone();
+        let unknown = uuid::Uuid::new_v4().to_string();
+        let restored = snapshot_catalog_files(&state, &[unknown.clone(), id.clone()]).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].id, id);
+        assert_eq!(restored[0].size, 4);
+        assert!(state.resolve_id(&unknown).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn scan_cancellation_is_scoped_and_concurrent_scans_are_rejected() {

@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import type { DesktopApi, ConversionEvent } from "../../../shared/types";
+import type { DesktopApi, ConversionEvent, SequencedConversionEvent } from "../../../shared/types";
 
 // Tauri rejects commands that the Rust backend has not registered. Never emulate a
 // successful filesystem operation in this adapter: safety checks belong in Rust.
@@ -77,6 +77,8 @@ export function installTauriBridge(): void {
     getExrChannels: (fileId) => invoke("exr_channels", { fileId }),
     cancelColorPreviews: (fileId) =>
       invoke("cancel_color_previews", { fileId }),
+    outputPublicationBlocked: () => invoke("output_publication_blocked"),
+    restoreRendererSession: (request) => invoke("restore_renderer_session", { request }),
     startBatch: (request) => invoke("start_batch", { request }),
     cancelBatch: () => invoke("cancel_batch"),
     setBatchPaused: (paused) => invoke("pause_batch", { paused }),
@@ -126,6 +128,8 @@ export function installTauriBridge(): void {
     },
     onConversion: (listener) =>
       subscribe<ConversionEvent>("conversion-event", listener),
+    subscribeConversion: async (listener) =>
+      listen<SequencedConversionEvent>("conversion-event", ({ payload }) => listener(payload)),
   };
   window.desktop = api;
 }

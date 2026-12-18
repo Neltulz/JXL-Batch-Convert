@@ -1,12 +1,34 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import App from '../../src/renderer/src/App.svelte';
-import { appModel } from '../../src/renderer/src/lib/app-model';
+import { appModel, initializeAppModel, sessionCursor } from '../../src/renderer/src/lib/app-model';
 import { cleanup, render } from './helpers';
 
 afterEach(async () => {
   await cleanup();
   Reflect.deleteProperty(window, 'desktop');
   vi.unstubAllGlobals();
+});
+
+it('shares an in-flight bootstrap and allows retry if initialization fails', async () => {
+  appModel.ready = false;
+  let reject!: (error: Error) => void;
+  const first = new Promise<void>((_resolve, fail) => { reject = fail; });
+  const initialize = vi.spyOn(appModel, 'initialize')
+    .mockReturnValueOnce(first)
+    .mockResolvedValueOnce(undefined);
+  try {
+    const one = initializeAppModel();
+    const two = initializeAppModel();
+    expect(two).toBe(one);
+    expect(initialize).toHaveBeenCalledTimes(1);
+    reject(new Error('bootstrap failed'));
+    await expect(one).rejects.toThrow('bootstrap failed');
+    await initializeAppModel();
+    expect(initialize).toHaveBeenCalledTimes(2);
+  } finally {
+    initialize.mockRestore();
+    appModel.ready = false;
+  }
 });
 
 it('keeps queue and log when the root component is remounted', async () => {
@@ -22,11 +44,14 @@ it('keeps queue and log when the root component is remounted', async () => {
     configurable: true,
     value: {
       onConversion: vi.fn(() => unsubscribe),
+      subscribeConversion: vi.fn(async () => unsubscribe),
+      restoreRendererSession: vi.fn(async () => ({ batchId: null, batchFileIds: [], sequence: 0, running: false, paused: false, cancelling: false, interrupted: false, files: [], events: [] })),
       onWindowState: vi.fn(() => unsubscribe),
       bootstrap: vi.fn().mockResolvedValue({ window: { maximized: false } })
     }
   });
   appModel.ready = true;
+  sessionCursor.restored = true;
   appModel.files = [
     {
       id: 'one',
@@ -49,5 +74,6 @@ it('keeps queue and log when the root component is remounted', async () => {
     appModel.files = [];
     appModel.logs = [];
     appModel.ready = false;
+    sessionCursor.restored = false;
   }
 });

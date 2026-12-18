@@ -11,6 +11,11 @@ fn review() -> io::Error {
     io::Error::other("An output publication may be incomplete or its records cannot be verified. Automatic resolution is unavailable; inspect the retained conversion journals and checkpoints before retrying.")
 }
 
+pub(crate) fn publication_blocked(root: &Path, journal: &Path) -> io::Result<bool> {
+    let _lease = crate::admission_lease::acquire_for_status(root)?;
+    Ok(check(root, journal).is_err())
+}
+
 pub(crate) fn check(root: &Path, journal: &Path) -> io::Result<()> {
     let root_guard = LockedDirectory::open(root).map_err(|_| review())?;
     let journal_guard = LockedDirectory::open(journal).map_err(|_| review())?;
@@ -93,6 +98,34 @@ pub(crate) fn check(root: &Path, journal: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn status_and_checkpoint_archival_are_mutually_exclusive() {
+        use crate::admission_lease::{acquire, acquire_for_status};
+        let root = std::env::temp_dir().join(format!("jxl-status-{}", uuid::Uuid::new_v4()));
+        let journal = root.join("journal");
+        fs::create_dir_all(&journal).unwrap();
+        assert!(publication_blocked(&root, &journal).is_err());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let admission = acquire(&root).unwrap();
+        let checkpoint = root.join("batch-queue.json");
+        fs::write(&checkpoint, b"partial").unwrap();
+        assert!(publication_blocked(&root, &journal).is_err());
+        drop(admission);
+        assert!(publication_blocked(&root, &journal).unwrap());
+
+        let status = acquire_for_status(&root).unwrap();
+        let guard = LockedDirectory::open(&root).unwrap();
+        let reader = guard.read_locked(&checkpoint).unwrap();
+        assert!(acquire(&root).is_err());
+        drop(reader);
+        drop(guard);
+        drop(status);
+        let admission = acquire(&root).unwrap();
+        fs::rename(&checkpoint, root.join("batch-queue.json.archived-test.json")).unwrap();
+        drop(admission);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn unknown_intent_and_corrupt_checkpoint_block_even_after_restart() {
         let root = std::env::temp_dir().join(format!("jxl-output-gate-{}", uuid::Uuid::new_v4()));

@@ -36,11 +36,12 @@ it('does not apply a preview rendered with a different IFF alpha association', a
 it('keeps an IFF alpha choice bound to its reviewed identity in batch requests', async () => {
   const identity = { device: '1', inode: '2', size: 12, modified: '3', changed: '4', sha256: 'a'.repeat(64) };
   const startBatch = vi.fn().mockResolvedValue(undefined);
-  Object.defineProperty(window, 'desktop', { configurable: true, value: { startBatch } });
+  Object.defineProperty(window, 'desktop', { configurable: true, value: { outputPublicationBlocked: async () => false, startBatch } });
   const model = new AppController();
   model.files = [{ id: '1', name: 'a.iff', path: 'E:\\a.iff', directory: 'E:\\', extension: '.iff', size: 12 }];
   model.applySourceReview('1', 'srgb', {}, identity, undefined, 'straight');
   await model.start();
+  await model.continueBatch();
   expect(startBatch).toHaveBeenCalledWith(expect.objectContaining({ iffAlphaAssociations: { '1': 'straight' }, reviewedSourceIdentities: { '1': identity } }));
   model.clearSourceReview('1');
   expect(model.files[0].iffAlpha).toBeUndefined();
@@ -66,6 +67,7 @@ it('applies only a successfully previewed choice and retains the reviewed identi
     configurable: true,
     value: {
       getColorPreviews,
+      outputPublicationBlocked: async () => false,
       startBatch: vi.fn().mockResolvedValue(undefined),
       cancelColorPreviews: vi.fn().mockResolvedValue(undefined),
       getPreviewDetails: vi.fn().mockResolvedValue({ preview: null })
@@ -110,6 +112,7 @@ it('applies only a successfully previewed choice and retains the reviewed identi
     expect.objectContaining({ settings: expect.objectContaining({ effort: 3 }) })
   );
   await model.start();
+  await model.continueBatch();
   const request = vi.mocked(window.desktop.startBatch).mock.calls[0][0];
   expect(() => structuredClone(request)).not.toThrow();
   expect(request.encodingOverrides).toEqual({ '1': { effort: 3 } });
@@ -226,6 +229,7 @@ it('can clear a reviewed file back to global settings before starting a batch', 
   Object.defineProperty(window, 'desktop', {
     configurable: true,
     value: {
+      outputPublicationBlocked: async () => false,
       startBatch,
       cancelColorPreviews: vi.fn().mockResolvedValue(undefined),
       getPreviewDetails: vi.fn().mockResolvedValue({ preview: null })
@@ -259,6 +263,7 @@ it('can clear a reviewed file back to global settings before starting a batch', 
   )!;
   flushSync(() => clear.click());
   await model.start();
+  await model.continueBatch();
   expect(startBatch).toHaveBeenCalledWith(
     expect.objectContaining({
       colorInterpretations: { '1': null },
@@ -310,6 +315,7 @@ function exrReview(candidate: Partial<ColorChoicePreview> = {}, discovery = exrD
     value: {
       getColorPreviews,
       getExrChannels,
+      outputPublicationBlocked: async () => false,
       startBatch,
       cancelColorPreviews: vi.fn().mockResolvedValue(undefined),
       getPreviewDetails: vi.fn().mockResolvedValue({ preview: null })
@@ -381,11 +387,10 @@ it.each(['require-metadata', 'acescg', 'linear-rec2020', 'linear-p3'] as const)(
     });
     expect(model.sourceReviewId).toBe('');
     await model.start();
-    const request = startBatch.mock.calls[0][0];
-    expect(request.exrSelections).toEqual({ '1': { layer: 'beauty' } });
-    expect(request.reviewedSourceIdentities).toEqual({ '1': exrIdentity });
-    expect(request.colorInterpretations).toEqual({ '1': color });
-    expect(() => structuredClone(request)).not.toThrow();
+    expect(model.preflight?.issues[0].reason).toContain('cannot extract a selected EXR layer');
+    await model.continueBatch();
+    expect(startBatch).not.toHaveBeenCalled();
+    expect(model.files[0].reviewedSourceIdentity).toEqual(exrIdentity);
   }
 );
 

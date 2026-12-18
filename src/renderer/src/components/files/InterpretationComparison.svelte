@@ -77,7 +77,7 @@
     border-radius: 4px;
     color: white;
     background: #000b;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
     pointer-events: none;
   }
   .reference-label {

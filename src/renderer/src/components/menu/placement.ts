@@ -15,15 +15,19 @@ export function placeMenu(
       node.style.minWidth = `${Math.min(anchor.width, window.innerWidth - 16)}px`;
     const rect = node.getBoundingClientRect();
     let left = options.nested ? anchor.right - 2 : anchor.left;
-    if (options.nested && left + rect.width > window.innerWidth - 8)
-      left = anchor.left - rect.width + 2;
+    if (options.nested) {
+      const flipLeft = left + rect.width > window.innerWidth - 8 &&
+        anchor.left > window.innerWidth - anchor.right;
+      if (flipLeft) left = anchor.left - rect.width + 2;
+      node.dataset.menuSide = flipLeft ? 'left' : 'right';
+    }
     node.style.left = `${Math.max(8, Math.min(left, window.innerWidth - rect.width - 8))}px`;
     const below = anchor.bottom + (options.flip ? 4 : 0);
     const top =
       options.flip && below + rect.height > window.innerHeight - 8 && anchor.top >= rect.height + 12
         ? anchor.top - rect.height - 4
         : options.nested
-          ? anchor.top
+          ? anchor.top - node.clientTop - ((node.firstElementChild as HTMLElement | null)?.offsetTop ?? 0)
           : below;
     node.style.top = `${Math.max(8, Math.min(top, window.innerHeight - rect.height - 8))}px`;
   }

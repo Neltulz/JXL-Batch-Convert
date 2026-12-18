@@ -1,6 +1,10 @@
 export type Theme = 'dark' | 'light' | 'system';
+export type Density = 'compact' | 'comfortable' | 'spacious';
 export type Preset = 'default' | 'middle' | 'lossless' | 'near-lossless' | 'custom';
 export interface Settings {
+  density: Density;
+  fontScalePercent: number;
+  reduceMotion: boolean;
   zoomPercent: number;
   logPanelWidth: number;
   fileQueueHeight: number;
@@ -269,7 +273,21 @@ export type ConversionEvent =
   | { type: 'progress'; completed: number; total: number }
   | { type: 'staging'; completed: number; total: number }
   | { type: 'pause-state'; paused: boolean }
+  | { type: 'session-interrupted' }
   | { type: 'finished'; summary: BatchSummary };
+/** Backend-sequenced event for a race-free renderer session restore. */
+export type SequencedConversionEvent = ConversionEvent & { batchId: number; sessionSequence: number };
+export interface RendererSessionSnapshot {
+  batchId: number | null;
+  batchFileIds: string[];
+  sequence: number;
+  running: boolean;
+  paused: boolean;
+  cancelling: boolean;
+  interrupted: boolean;
+  files: InputFile[];
+  events: SequencedConversionEvent[];
+}
 export type Result<T> = { ok: true; value: T } | { ok: false; error: string };
 export interface ArchivedQueue {
   id?: string;
@@ -371,6 +389,8 @@ export interface DesktopApi {
   getColorPreviews(request: ColorPreviewRequest): Promise<ColorChoicePreview[]>;
   getExrChannels(fileId: string): Promise<ExrChannelDiscovery>;
   cancelColorPreviews(fileId: string): Promise<void>;
+  outputPublicationBlocked(): Promise<boolean>;
+  restoreRendererSession(request: { fileIds: string[] }): Promise<RendererSessionSnapshot>;
   startBatch(request: BatchRequest): Promise<void>;
   cancelBatch(): Promise<void>;
   setBatchPaused(paused: boolean): Promise<void>;
@@ -398,5 +418,6 @@ export interface DesktopApi {
   close(): Promise<void>;
   onWindowState(listener: (state: WindowState) => void): () => void;
   onConversion(listener: (event: ConversionEvent) => void): () => void;
+  subscribeConversion(listener: (event: SequencedConversionEvent) => void): Promise<() => void>;
 }
 

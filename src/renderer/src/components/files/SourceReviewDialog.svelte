@@ -555,7 +555,7 @@
   }
   .encoding-option {
     min-width: 0;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   .source-preview {
     max-width: 300px;
@@ -564,13 +564,13 @@
   .source-path {
     color: var(--muted);
     overflow-wrap: anywhere;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
     margin-top: 0;
   }
   .explanation,
   .preview-note {
     color: var(--muted);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   .loading {
     display: flex;
@@ -580,7 +580,7 @@
   }
   .facts {
     margin-block: 12px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   .facts > div {
     display: grid;
@@ -603,7 +603,7 @@
   }
   legend {
     padding-inline: 6px;
-    font-size: 13px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   .choice {
     display: flex;
@@ -619,7 +619,7 @@
   .choice-description {
     display: block;
     color: var(--muted);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   .preview-heading {
     display: flex;
@@ -629,7 +629,7 @@
     gap: 8px;
   }
   h3 {
-    font-size: 13px;
+    font-size: calc(12px * var(--text-scale, 1));
     margin: 0;
   }
   .previews {
@@ -659,16 +659,16 @@
   }
   .preview-image p {
     padding: 12px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
     overflow-wrap: anywhere;
   }
   figcaption {
     margin-top: 6px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
     font-weight: 600;
   }
   .preview-error {
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
     color: var(--danger);
   }
   .scaled-note {

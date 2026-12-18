@@ -49,6 +49,8 @@
     "allow-preview-details",
     "allow-color-previews",
     "allow-cancel-color-previews",
+    "allow-output-publication-blocked",
+    "allow-restore-renderer-session",
     "allow-start-batch",
     "allow-cancel-batch",
     "allow-pause-batch",

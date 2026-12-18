@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { flushSync } from 'svelte';
 import ConverterWorkspace from '../../src/renderer/src/components/workspace/ConverterWorkspace.svelte';
 import { AppController } from '../../src/renderer/src/lib/controller.svelte';
+import { applyPreset } from '../../src/shared/settings';
 import { cleanup, render } from './helpers';
 
 afterEach(async () => {
@@ -9,7 +10,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-it('mounts all quality controls after settings finish loading', () => {
+it.each(['default', 'near-lossless'] as const)('mounts quality controls after loading the %s preset', (preset) => {
   vi.stubGlobal(
     'ResizeObserver',
     class {
@@ -21,12 +22,16 @@ it('mounts all quality controls after settings finish loading', () => {
   const root = render(ConverterWorkspace, { model });
   expect(root.querySelector('#encoding-settings-quality-panel')).toBeNull();
   flushSync(() => {
+    model.settings = applyPreset(model.settings, preset);
     model.ready = true;
   });
   const panel = root.querySelector<HTMLElement>('#encoding-settings-quality-panel')!;
   expect(panel).not.toBeNull();
-  expect(panel.querySelectorAll('.settings-group')).toHaveLength(4);
+  const headings = [...panel.querySelectorAll('h3')].map((heading) => heading.textContent);
+  expect(headings).toEqual(expect.arrayContaining(['Image settings', 'Quality', 'Encoding effort']));
+  expect(headings).toContain('Near-lossless comparison');
+  const comparison = [...panel.querySelectorAll('h3')].find((heading) => heading.textContent === 'Near-lossless comparison')!.closest('section')!;
+  expect(comparison.querySelector<HTMLInputElement>('input[type="checkbox"]')?.disabled).toBe(preset !== 'near-lossless');
   expect(panel.querySelector('[aria-label="Quality shortcuts"]')).not.toBeNull();
   expect(panel.querySelector('[aria-label="Effort slider"]')).not.toBeNull();
-  expect(panel.querySelectorAll('.settings-row')).toHaveLength(5);
 });

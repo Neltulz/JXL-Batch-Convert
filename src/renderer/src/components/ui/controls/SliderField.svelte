@@ -52,10 +52,11 @@
   <div class="heading">
     <label for={id}>{label}</label>
     {#if help}<NoLagTooltipTrigger text={help} label={`About ${label}`} />{/if}
-    {#if showLabelReset && resetValue !== undefined && value !== resetValue}
+    {#if showLabelReset && resetValue !== undefined}
       <ResetIcon
         {label}
         {disabled}
+        visible={value !== resetValue}
         onreset={() => {
           draft = null;
           onvaluechange(resetValue);
@@ -136,14 +137,14 @@
     gap: 6px;
   }
   label {
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   .slider-field:has(:global(input[type='range']:disabled)) .heading > label {
     opacity: 0.5;
   }
   .value-description {
     color: var(--muted);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   .warning-slot {
     display: inline-grid;

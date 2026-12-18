@@ -24,7 +24,7 @@
   <div class="group-heading">
     <h3 id={headingId}>{title}</h3>
     {#if help}<NoLagTooltipTrigger label={`About ${title.toLowerCase()}`} text={help} />{/if}
-    {#if onreset}<ResetIcon label={`${title} group`} disabled={resetDisabled} {onreset} />{/if}
+    <ResetIcon label={`${title} group`} disabled={resetDisabled} {onreset} />
   </div>
   <ResponsiveFieldGroup><div class="settings-rows">{@render children()}</div></ResponsiveFieldGroup>
 </section>
@@ -36,13 +36,13 @@
   .group-heading {
     display: flex;
     align-items: center;
-    gap: 6px;
-    margin-bottom: 10px;
+    gap: var(--field-gap);
+    margin-bottom: var(--row-space);
   }
   h3 {
     margin: 0;
     color: var(--text);
-    font-size: 13px;
+    font-size: calc(12px * var(--text-scale, 1));
     font-weight: 600;
   }
   .settings-rows {

@@ -6,13 +6,14 @@
 use crate::{
     batch_coordinator::{self, BatchCoordinator, FileStatus, ProgressKind},
     batch_scheduler::BatchEvent,
-    drop_intake::DropState,
+    drop_intake::{DropState, InputFile},
     settings::Settings,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     path::PathBuf,
+    collections::{HashMap, VecDeque},
     sync::{mpsc, Arc, Mutex},
     thread,
     time::Duration,
@@ -121,6 +122,123 @@ enum ConversionEvent {
     Finished {
         summary: ApiSummary,
     },
+    SessionInterrupted,
+}
+
+/// The sequence belongs to the backend process and orders snapshots against
+/// events even when webview registration and command responses overlap.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SequencedEvent {
+    batch_id: u64,
+    session_sequence: u64,
+    #[serde(flatten)]
+    event: ConversionEvent,
+}
+
+#[derive(Default)]
+struct RendererSession {
+    batch_id: Option<u64>,
+    sequence: u64,
+    running: bool,
+    paused: bool,
+    cancelling: bool,
+    interrupted: bool,
+    files: Vec<InputFile>,
+    latest: HashMap<String, SequencedEvent>,
+    warnings: VecDeque<SequencedEvent>,
+}
+
+impl RendererSession {
+    fn begin(&mut self, id: u64, files: Vec<InputFile>) {
+        self.batch_id = Some(id);
+        self.running = true;
+        self.paused = false;
+        self.cancelling = false;
+        self.interrupted = false;
+        self.files = files;
+        self.latest.clear();
+        self.warnings.clear();
+    }
+
+    fn record(&mut self, id: u64, mut event: ConversionEvent) -> Option<SequencedEvent> {
+        if self.batch_id != Some(id) { return None; }
+        // Restoring a historical event must never recreate one-shot authority.
+        // The live event below still carries its original flag; the stored copy
+        // is sanitized separately.
+        self.sequence = self.sequence.checked_add(1)?;
+        let live = SequencedEvent { batch_id: id, session_sequence: self.sequence, event: event.clone() };
+        if let ConversionEvent::OriginalActionResult { can_move, .. } = &mut event { *can_move = false; }
+        let saved = SequencedEvent { event, ..live.clone() };
+        let key = match &saved.event {
+            ConversionEvent::Preparing { .. } => Some("preparing".to_owned()),
+            ConversionEvent::Started { .. } => Some("started".to_owned()),
+            ConversionEvent::Staging { .. } => Some("staging".to_owned()),
+            ConversionEvent::Progress { .. } => Some("progress".to_owned()),
+            ConversionEvent::File { file_id, .. } => Some(format!("file:{file_id}")),
+            ConversionEvent::OriginalActionResult { file_id, .. } => Some(format!("action:{file_id}")),
+            ConversionEvent::OriginalMoved { file_id, .. } => Some(format!("moved:{file_id}")),
+            ConversionEvent::OriginalInvalidated { file_id } => Some(format!("invalidated:{file_id}")),
+            ConversionEvent::PauseState { paused } => { self.paused = *paused; Some("pause".to_owned()) },
+            ConversionEvent::Finished { .. } => { self.running = false; self.paused = false; self.cancelling = false; Some("finished".to_owned()) },
+            ConversionEvent::SessionInterrupted => { self.running = false; self.interrupted = true; self.paused = false; self.cancelling = false; Some("interrupted".to_owned()) },
+            ConversionEvent::Warning { .. } => None,
+        };
+        if let Some(key) = key { self.latest.insert(key, saved); }
+        else { self.warnings.push_back(saved); if self.warnings.len() > 100 { self.warnings.pop_front(); } }
+        Some(live)
+    }
+
+    fn events(&self) -> Vec<SequencedEvent> {
+        let mut events: Vec<_> = self.latest.values().chain(self.warnings.iter()).cloned().collect();
+        events.sort_unstable_by_key(|event| event.session_sequence);
+        events
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RendererSessionRequest { file_ids: Vec<String> }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RendererSessionSnapshot {
+    batch_id: Option<u64>,
+    batch_file_ids: Vec<String>,
+    sequence: u64,
+    running: bool,
+    paused: bool,
+    cancelling: bool,
+    interrupted: bool,
+    files: Vec<InputFile>,
+    events: Vec<SequencedEvent>,
+}
+
+fn merge_session_files<T: Clone>(
+    requested: &[String],
+    catalog_files: Vec<T>,
+    batch_files: Vec<T>,
+    running: bool,
+    id: impl Fn(&T) -> &str,
+) -> Vec<T> {
+    let mut by_id: HashMap<String, T> = catalog_files.into_iter()
+        .map(|file| (id(&file).to_owned(), file)).collect();
+    for file in &batch_files {
+        // Inactive snapshots may not resurrect a revoked catalog entry.
+        if running || by_id.contains_key(id(file)) {
+            by_id.insert(id(file).to_owned(), file.clone());
+        }
+    }
+    let mut files = Vec::new();
+    for key in requested {
+        if let Some(file) = by_id.remove(key) { files.push(file); }
+    }
+    if running {
+        for file in batch_files {
+            if let Some(file) = by_id.remove(id(&file)) { files.push(file); }
+        }
+    }
+    files
 }
 #[derive(Clone, Debug)]
 struct FileEntry {
@@ -151,6 +269,7 @@ pub struct BatchAdapter {
     coordinator: Arc<BatchCoordinator>,
     paths: TrustedBatchPaths,
     active: Arc<Mutex<Option<Active>>>,
+    session: Arc<Mutex<RendererSession>>,
 }
 impl BatchAdapter {
     pub fn new(catalog: Arc<DropState>, paths: TrustedBatchPaths) -> Self {
@@ -159,6 +278,7 @@ impl BatchAdapter {
             coordinator: Arc::new(BatchCoordinator::default()),
             paths,
             active: Arc::new(Mutex::new(None)),
+            session: Arc::new(Mutex::new(RendererSession::default())),
         }
     }
     /// Private action coordination shares this exact batch gate and catalog.
@@ -373,6 +493,39 @@ fn validate_window(window: &WebviewWindow) -> Result<(), String> {
         return Err("Untrusted window.".into());
     }
     Ok(())
+}
+
+/// Read the current in-process batch and resolve only already-authorized IDs.
+/// This command never registers paths, restores review authority, or starts work.
+#[tauri::command]
+pub async fn restore_renderer_session(
+    window: WebviewWindow,
+    state: State<'_, BatchAdapter>,
+    request: RendererSessionRequest,
+) -> Result<RendererSessionSnapshot, String> {
+    validate_window(&window)?;
+    let mut unique = std::collections::HashSet::new();
+    if request.file_ids.len() > 10_000 || request.file_ids.iter().any(|id|
+        uuid::Uuid::parse_str(id).is_err() || !unique.insert(id.clone())
+    ) {
+        return Err("Invalid file selection.".into());
+    }
+    let (batch_id, sequence, running, paused, cancelling, interrupted, current_files, events) = {
+        let session = state.session.lock().map_err(|_| "Batch session unavailable.")?;
+        (session.batch_id, session.sequence, session.running, session.paused,
+         session.cancelling, session.interrupted, session.files.clone(), session.events())
+    };
+    // Do not let browser-provided IDs recreate, replace, or change catalog grants.
+    // Metadata is only for display and is read off the async/UI thread.
+    let batch_file_ids = current_files.iter().map(|file| file.id().to_owned()).collect();
+    let catalog = state.catalog.clone();
+    let ids = request.file_ids.clone();
+    let catalog_files = tauri::async_runtime::spawn_blocking(move ||
+        crate::drop_intake::snapshot_catalog_files(&catalog, &ids)
+    ).await.map_err(|_| "File catalog unavailable.")??;
+    let files = merge_session_files(&request.file_ids, catalog_files, current_files, running, InputFile::id);
+    Ok(RendererSessionSnapshot { batch_id, batch_file_ids, sequence, running, paused, cancelling,
+        interrupted, files, events })
 }
 
 #[cfg(windows)]
@@ -710,6 +863,25 @@ fn start_experimental(
     }
 }
 
+/// Advisory read only. Serialize checkpoint reads with archival and repeat at admission.
+#[cfg(windows)]
+#[tauri::command]
+pub async fn output_publication_blocked(
+    window: WebviewWindow,
+    state: State<'_, BatchAdapter>,
+) -> Result<bool, String> {
+    validate_window(&window)?;
+    let root = state.paths.checkpoint.parent()
+        .ok_or("Recovery history directory is unavailable.")?.to_owned();
+    let journal = state.paths.journal.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::unresolved_output_gate::publication_blocked(&root, &journal)
+            .map_err(|_| "Recovery history is busy or unavailable. Try again.".to_owned())
+    })
+    .await
+    .map_err(|_| "Unable to check output publication records.".to_owned())?
+}
+
 #[tauri::command]
 pub async fn start_batch(
     window: WebviewWindow,
@@ -722,6 +894,14 @@ pub async fn start_batch(
     let _ = &thumbnails;
     validate_window(&window)?;
     let (ids, settings, entries, choices) = validate_request(request, &state.catalog)?;
+    let snapshot_catalog = state.catalog.clone();
+    let snapshot_ids = ids.clone();
+    let session_files = tauri::async_runtime::spawn_blocking(move ||
+        crate::drop_intake::snapshot_catalog_files(&snapshot_catalog, &snapshot_ids)
+    ).await.map_err(|_| "File catalog unavailable.")??;
+    if session_files.len() != ids.len() {
+        return Err("File selection is no longer authorized.".into());
+    }
     #[cfg(windows)]
     let admission_lease = crate::admission_lease::acquire(
         state
@@ -766,6 +946,9 @@ pub async fn start_batch(
     if active.is_some() {
         return Err("A batch is already active.".into());
     }
+    // Acquire before starting: a poisoned snapshot lock must not leave an
+    // untracked worker running.
+    let mut session = state.session.lock().map_err(|_| "Batch session unavailable.")?;
     #[cfg(windows)]
     preserve_previous_checkpoint(&state.paths.checkpoint)?;
     let batch_request = batch_coordinator::BatchRequest {
@@ -791,6 +974,8 @@ pub async fn start_batch(
     let started = state.coordinator.start(batch_request);
     let (id, progress) =
         started.map_err(|_| "Batch could not start safely; review diagnostics.")?;
+    session.begin(id, session_files);
+    drop(session);
     let pause = Arc::new(Mutex::new(None));
     *active = Some(Active {
         id,
@@ -803,6 +988,7 @@ pub async fn start_batch(
     });
     let coordinator = state.coordinator.clone();
     let active_state = state.active.clone();
+    let session_state = state.session.clone();
     let spawn = thread::Builder::new()
         .name("jxl-batch-events".into())
         .spawn(move || {
@@ -847,6 +1033,10 @@ pub async fn start_batch(
                     break;
                 }
                 for event in batch {
+                    let event = match session_state.lock().ok().and_then(|mut session| session.record(id, event)) {
+                        Some(event) => event,
+                        None => { let _ = coordinator.cancel(id); done = true; break; }
+                    };
                     if window.emit("conversion-event", event).is_err() {
                         let _ = coordinator.cancel(id);
                         done = true;
@@ -857,6 +1047,12 @@ pub async fn start_batch(
             // Drain off the UI thread. This also prevents overlap while a closed or
             // navigated window is being disconnected.
             let _ = coordinator.drain(id);
+            let interrupted = session_state.lock().ok().and_then(|mut session| {
+                if session.batch_id == Some(id) && session.running {
+                    session.record(id, ConversionEvent::SessionInterrupted)
+                } else { None }
+            });
+            if let Some(event) = interrupted { let _ = window.emit("conversion-event", event); }
             if let Ok(mut current) = active_state.lock() {
                 if current.as_ref().is_some_and(|a| a.id == id) {
                     *current = None;
@@ -865,6 +1061,9 @@ pub async fn start_batch(
         });
     if spawn.is_err() {
         let _ = state.coordinator.cancel(id);
+        if let Ok(mut session) = state.session.lock() {
+            let _ = session.record(id, ConversionEvent::SessionInterrupted);
+        }
         // Retain the encoder pin while the cancelled worker may still be
         // exiting. With no event worker available the user must restart.
         return Err("Batch event service unavailable; restart the application.".into());
@@ -884,6 +1083,9 @@ pub fn cancel_batch(window: WebviewWindow, state: State<'_, BatchAdapter>) -> Re
             .coordinator
             .cancel(job.id)
             .map_err(|_| "Batch could not be stopped.")?;
+        if let Ok(mut session) = state.session.lock() {
+            if session.batch_id == Some(job.id) { session.cancelling = true; }
+        }
     }
     Ok(())
 }
@@ -903,6 +1105,9 @@ pub fn pause_batch(
         .coordinator
         .set_paused(job.id, paused)
         .map_err(|_| "Batch could not be paused.")?;
+    if let Ok(mut session) = state.session.lock() {
+        if session.batch_id == Some(job.id) { session.paused = paused; }
+    }
     *job.pause
         .lock()
         .map_err(|_| "Batch event service unavailable.")? = Some(paused);
@@ -911,6 +1116,79 @@ pub fn pause_batch(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn renderer_snapshot_does_not_resurrect_cleared_or_invalidated_files() {
+        use super::merge_session_files;
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct Entry { id: &'static str, origin: &'static str }
+        fn id(entry: &Entry) -> &str { entry.id }
+        let batch = vec![Entry { id: "kept", origin: "batch" }, Entry { id: "invalid", origin: "batch" }];
+        let catalog = vec![Entry { id: "kept", origin: "catalog" }, Entry { id: "extra", origin: "catalog" }];
+        let requested = vec!["extra".into(), "invalid".into(), "kept".into()];
+
+        // A completed batch uses the user's current queue, and cannot revive a
+        // catalog entry invalidated by a move or deletion.
+        assert_eq!(merge_session_files(&requested, catalog.clone(), batch.clone(), false, id), vec![
+            Entry { id: "extra", origin: "catalog" }, Entry { id: "kept", origin: "batch" },
+        ]);
+        assert!(merge_session_files(&[], catalog.clone(), batch.clone(), false, id).is_empty());
+
+        // A running batch retains its admission-time paths and rows, even if
+        // browser storage is missing or an original is being relocated.
+        assert_eq!(merge_session_files(&[], catalog, batch, true, id), vec![
+            Entry { id: "kept", origin: "batch" }, Entry { id: "invalid", origin: "batch" },
+        ]);
+    }
+    #[test]
+    fn renderer_session_sequences_and_coalesces_without_recreating_move_authority() {
+        use super::*;
+        let mut session = RendererSession::default();
+        session.begin(7, vec![]);
+        assert!(session.record(6, ConversionEvent::Started { total: 1 }).is_none());
+        let first = session.record(7, ConversionEvent::Started { total: 1 }).unwrap();
+        let _old = session.record(7, ConversionEvent::Progress { completed: 0, total: 1 }).unwrap();
+        let progress = session.record(7, ConversionEvent::Progress { completed: 1, total: 1 }).unwrap();
+        let live = session.record(7, ConversionEvent::OriginalActionResult {
+            file_id: "file".into(), source_path: PathBuf::from("source"),
+            status: OriginalActionStatus::Blocked, message: "Review".into(),
+            destination_path: None, staging_path: None, can_move: true,
+        }).unwrap();
+        assert_eq!(serde_json::to_value(&live).unwrap()["canMove"], true);
+        let events = session.events();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].session_sequence, first.session_sequence);
+        assert_eq!(events[1].session_sequence, progress.session_sequence);
+        assert_eq!(serde_json::to_value(&events[2]).unwrap()["canMove"], false);
+        assert_eq!(serde_json::to_value(&events[2]).unwrap()["type"], "original-action-result");
+        assert!(session.running);
+        session.record(7, ConversionEvent::SessionInterrupted).unwrap();
+        assert!(!session.running && session.interrupted);
+        let sequence = session.sequence;
+        session.begin(8, vec![]);
+        let next = session.record(8, ConversionEvent::Started { total: 2 }).unwrap();
+        assert!(next.session_sequence > sequence);
+        assert_eq!(session.events().len(), 1);
+        assert!(!session.interrupted);
+    }
+
+    #[test]
+    fn renderer_session_bounds_warnings_and_keeps_terminal_state() {
+        use super::*;
+        let mut session = RendererSession::default();
+        session.begin(1, vec![]);
+        for i in 0..105 {
+            session.record(1, ConversionEvent::Warning { name: i.to_string(), message: "warning".into() }).unwrap();
+        }
+        session.record(1, ConversionEvent::Finished { summary: ApiSummary {
+            succeeded: 0, failed: 0, needs_review: 0, skipped: 0, cancelled: false,
+            input_bytes: 0, output_bytes: 0, elapsed_ms: 0,
+        }}).unwrap();
+        let events = session.events();
+        assert_eq!(events.len(), 101);
+        assert!(events.windows(2).all(|pair| pair[0].session_sequence < pair[1].session_sequence));
+        assert!(matches!(events.last().unwrap().event, ConversionEvent::Finished { .. }));
+        assert!(!session.running && !session.interrupted);
+    }
     #[cfg(windows)]
     #[test]
     fn starting_new_batch_preserves_previous_checkpoint() {
@@ -1408,6 +1686,7 @@ mod tests {
         let permissions = capability["permissions"].as_array().unwrap();
         let app = &manifest["__app-acl__"]["permissions"];
         for command in [
+            "output_publication_blocked",
             "start_batch",
             "cancel_batch",
             "pause_batch",

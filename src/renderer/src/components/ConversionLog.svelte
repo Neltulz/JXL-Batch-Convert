@@ -3,10 +3,12 @@
   import type { AppController } from '../lib/controller.svelte';
   import { bytes } from '../lib/format';
   import { pageFromEnd } from '../lib/log-pagination';
+  import { readLogView, saveLogView } from '../lib/preferences/log-view';
   import Button from './ui/controls/Button.svelte';
   let { model }: { model: AppController } = $props();
-  let failedOnly = $state(false);
-  let copyIssuesOnly = $state(true);
+  const savedLogView = readLogView();
+  let failedOnly = $state(savedLogView.failedOnly);
+  let copyIssuesOnly = $state(savedLogView.copyIssuesOnly);
   let copyStatus = $state('');
   let logPage = $state(0);
   let resultPage = $state(0);
@@ -84,12 +86,13 @@
       Copy diagnostics
     </Button>
     <label class="copy-filter">
-      <input type="checkbox" bind:checked={copyIssuesOnly} /> Copy warnings and errors only
+      <input type="checkbox" bind:checked={copyIssuesOnly} onchange={() => saveLogView({ failedOnly, copyIssuesOnly })} /> Copy warnings and errors only
     </label>
     <Button
       class="log-filter"
       onclick={() => {
         failedOnly = !failedOnly;
+        saveLogView({ failedOnly, copyIssuesOnly });
         logPage = 0;
         resultPage = 0;
       }}
@@ -202,9 +205,9 @@
   }
   .copy-status {
     margin: 0;
-    padding: 0 16px 8px;
+    padding: 0 var(--section-space) var(--control-padding-y);
     color: var(--muted);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   .issue-action {
     display: flex;
@@ -214,7 +217,7 @@
     gap: 8px;
     padding-block: 10px;
     border-bottom: 1px solid var(--border);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   .page-controls {
     display: flex;
@@ -222,7 +225,7 @@
     justify-content: space-between;
     gap: 6px;
     padding: 8px 0;
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, 1));
     color: var(--muted);
   }
   .panel-heading {
@@ -232,13 +235,13 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   .entries {
     flex: 1;
     overflow: auto;
     min-height: 0;
-    padding: 0 16px 16px;
+    padding: 0 var(--section-space) var(--section-space);
   }
   :global(.log-filter) {
     min-width: 10em;
@@ -247,9 +250,9 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
     font:
-      12px/1.6 Consolas,
+      calc(12px * var(--text-scale, 1))/1.6 Consolas,
       monospace;
-    padding: 10px 0;
+    padding: var(--row-space) 0;
     border-bottom: 1px solid var(--border);
     margin: 0;
   }
@@ -274,8 +277,8 @@
     display: grid;
     gap: 8px;
     border-top: 1px solid var(--border);
-    padding: 16px;
+    padding: var(--section-space);
     background: var(--hover);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
 </style>

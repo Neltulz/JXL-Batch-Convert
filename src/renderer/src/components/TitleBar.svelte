@@ -92,7 +92,7 @@
     align-items: center;
     padding: 0 8px 0 12px;
     white-space: nowrap;
-    font-size: 14px;
+    font-size: calc(12px * var(--text-scale, 1));
     font-weight: 650;
     letter-spacing: 0.04em;
   }
@@ -108,7 +108,7 @@
   }
   .version {
     color: var(--muted);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
     font-weight: 400;
     letter-spacing: 0;
   }

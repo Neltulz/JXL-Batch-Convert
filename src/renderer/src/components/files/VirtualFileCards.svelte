@@ -214,6 +214,7 @@
       {#key row.file.path}
       <FileQueueCard
         file={row.file}
+        ondetails={(details) => model.inspected.set(row.file, details)}
         cachedPreview={cachedPreview(row.file)}
         onpreview={(preview) => rememberPreview(row.file, preview)}
         status={model.statuses[row.file.id] ?? 'Queued'}

@@ -484,6 +484,35 @@ pub fn valid_choice(base: &Path, candidate: &Path, rename_new: bool) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn preflight_tagged_jpeg_and_empty_stem_match_admission() {
+        let root = std::env::temp_dir();
+        let mut value = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+        value["forceVardct"] = false.into();
+        value["outputBitDepth"] = "auto".into();
+        value["effort"] = 7.into();
+        value["appendNames"] = true.into();
+        value["stripFilenameBrackets"] = true.into();
+        let settings = Settings::parse(value.clone()).unwrap();
+        value["forceVardct"] = true.into();
+        value["distance"] = 1.into();
+        value["mathMode"] = "vardct".into();
+        let pixel = Settings::parse(value).unwrap();
+        assert_eq!(
+            base(&root.join("photo.jpg"), &pixel, None).unwrap().file_name().unwrap(),
+            "photo [d1 e7 VarDCT out-8bit] [sRGB-assumed].jxl"
+        );
+        let mut reserved = HashSet::new();
+        let jpg = base(&root.join("photo.jpg"), &settings, None).unwrap();
+        let jpeg = base(&root.join("photo.jpeg"), &settings, None).unwrap();
+        assert_eq!(jpg.file_name().unwrap(), "photo [JPEG transcode e7].jxl");
+        assert_eq!(jpg, jpeg);
+        choose(&jpg, false, &mut reserved).unwrap();
+        assert_eq!(choose(&jpeg, false, &mut reserved).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(base(&root.join("[photo].png"), &settings, None).unwrap_err()
+            .to_string().contains("empty filename"));
+    }
+
+    #[test]
     fn fallback_name_uses_actual_transcode_settings() {
         let root = std::env::temp_dir().join("jxl-fallback-name");
         let source = root.join("photo.jpg");

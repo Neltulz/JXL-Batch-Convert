@@ -2,6 +2,9 @@ import { z } from 'zod';
 
 export const settingsSchema = z
   .object({
+    density: z.enum(['compact', 'comfortable', 'spacious']).default('comfortable'),
+    fontScalePercent: z.number().int().min(100).max(130).default(100),
+    reduceMotion: z.boolean().default(false),
     zoomPercent: z.number().int().min(50).max(200).default(100),
     logPanelWidth: z.number().int().min(260).max(10000).default(400),
     fileQueueHeight: z.number().int().min(140).max(10000).default(220),

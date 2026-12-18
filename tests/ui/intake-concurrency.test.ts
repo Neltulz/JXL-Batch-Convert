@@ -9,13 +9,14 @@ it('waits for intake to finish before accepting another intake or starting a bat
   const selectFiles = vi.fn(() => new Promise<IntakeResult>((resolve) => { finish = resolve; }));
   const selectFolder = vi.fn();
   const startBatch = vi.fn();
-  Object.defineProperty(window, 'desktop', { configurable: true, value: { selectFiles, selectFolder, startBatch } });
+  Object.defineProperty(window, 'desktop', { configurable: true, value: { selectFiles, selectFolder, outputPublicationBlocked: async () => false, startBatch } });
   const model = new AppController();
   model.files = [{ id: 'existing', path: 'C:\\existing.png', name: 'existing.png', directory: 'C:\\', extension: '.png', size: 1 }];
 
   const intake = model.addFiles();
   await model.addFolder();
   await model.start();
+  await model.continueBatch();
   expect(selectFolder).not.toHaveBeenCalled();
   expect(startBatch).not.toHaveBeenCalled();
 
@@ -23,5 +24,6 @@ it('waits for intake to finish before accepting another intake or starting a bat
   await intake;
   expect(model.scanning).toBe(false);
   await model.start();
+  await model.continueBatch();
   expect(startBatch).toHaveBeenCalledOnce();
 });

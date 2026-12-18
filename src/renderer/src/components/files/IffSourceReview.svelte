@@ -123,7 +123,7 @@
     border: 1px solid var(--border);
     border-radius: 8px;
     color: var(--muted);
-    font-size: 13px;
+    font-size: calc(12px * var(--text-scale, 1));
     padding: 16px;
     box-sizing: border-box;
     overflow-wrap: anywhere;
@@ -132,7 +132,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   fieldset {
     display: grid;
@@ -177,7 +177,7 @@
     height: clamp(65px, 12dvh, 130px);
     background: repeating-conic-gradient(#7773 0% 25%, transparent 0% 50%) 0 0 / 12px 12px;
     color: var(--muted);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   img {
     width: 100%;
@@ -188,12 +188,12 @@
   .tile-label {
     padding: 5px;
     text-align: center;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
     font-weight: 600;
   }
   .preview-error {
     color: var(--danger);
     margin: 0;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
 </style>

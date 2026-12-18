@@ -90,5 +90,5 @@ it('omits reset controls for unchanged advanced settings', () => {
     noAlphaInputs: false,
     unsupported: () => false
   });
-  expect(root.querySelectorAll('.reset-icon')).toHaveLength(0);
+  expect(root.querySelectorAll('.reset-icon:not([aria-hidden="true"])')).toHaveLength(0);
 });

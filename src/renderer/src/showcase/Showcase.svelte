@@ -282,7 +282,7 @@
   }
   h1 {
     margin: 0;
-    font-size: 24px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   p {
     line-height: 1.6;
@@ -304,7 +304,7 @@
   }
   .muted {
     color: var(--muted);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
     margin: 0;
   }
   .context {

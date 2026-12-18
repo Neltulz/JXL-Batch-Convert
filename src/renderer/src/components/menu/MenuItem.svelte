@@ -6,6 +6,7 @@
     checked,
     selection = 'radio',
     icon,
+    hasIcons = false,
     shortcut,
     submenu = false,
     expanded = false,
@@ -20,6 +21,7 @@
     checked?: boolean;
     selection?: 'checkbox' | 'radio';
     icon?: Snippet;
+    hasIcons?: boolean;
     shortcut?: string;
     submenu?: boolean;
     expanded?: boolean;
@@ -48,18 +50,24 @@
   onpointermove={(event) => {
     // Layout/placement can fire pointerenter under a stationary cursor. Only
     // intentional pointer movement should open a submenu on hover.
-    if (event.movementX !== 0 || event.movementY !== 0) onhover();
+    if (event.pointerType !== 'touch' && (event.movementX !== 0 || event.movementY !== 0)) onhover();
   }}
   onpointerleave={onleave}
   {onfocus}
 >
-  <span class="indicator" aria-hidden="true">{checked ? '✓' : ''}</span><span class="label">
-    {label}
-  </span>{#if icon}<span class="icon" aria-hidden="true">
-      {@render icon()}
-    </span>{/if}{#if shortcut}<kbd>{shortcut}</kbd>{/if}{#if submenu}<span aria-hidden="true">
-      ›
-    </span>{/if}
+  {#if hasIcons}
+    <span class="icon" aria-hidden="true">{@render icon?.()}</span>
+  {/if}
+  <span class="label">{label}</span>
+  {#if checked !== undefined}
+    <span class="indicator" aria-hidden="true">{checked ? '✓' : ''}</span>
+  {/if}
+  {#if shortcut}<kbd>{shortcut}</kbd>{/if}
+  {#if submenu}
+    <svg class="chevron" aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none">
+      <path d="m6 4 4 4-4 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+  {/if}
 </button>
 
 <style>
@@ -69,13 +77,15 @@
     gap: 10px;
     width: 100%;
     border: 0;
-    border-radius: 0;
+    border-radius: 5px;
     background: transparent;
     text-align: left;
-    padding: 9px 12px;
-    white-space: nowrap;
+    padding: 8px 10px;
+    transition: background-color 100ms ease-out;
   }
-  button:hover:enabled {
+  button:hover:enabled,
+  button:focus-visible,
+  button[aria-expanded='true'] {
     background: var(--control-hover);
   }
   button:focus-visible {
@@ -87,6 +97,7 @@
   }
   .label {
     flex: 1;
+    overflow-wrap: anywhere;
   }
   .icon {
     display: inline-flex;
@@ -94,12 +105,23 @@
     justify-content: center;
     width: 16px;
     height: 16px;
-    order: -1;
+    color: var(--muted);
+    transition: color 120ms ease;
+  }
+  .chevron {
+    color: var(--muted);
+    transition: transform 140ms ease-out, color 120ms ease;
+  }
+  button:is(:hover:enabled, :focus-visible, [aria-expanded='true']) :is(.icon, .chevron) {
+    color: var(--accent-secondary);
+  }
+  button[aria-expanded='true'] .chevron {
+    transform: translateX(2px);
   }
   kbd {
     color: var(--muted);
     font: inherit;
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, 1));
     margin-left: 16px;
   }
 </style>

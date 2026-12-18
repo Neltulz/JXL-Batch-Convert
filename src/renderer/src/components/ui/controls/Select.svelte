@@ -270,7 +270,7 @@
     pointer-events: none;
     white-space: nowrap;
     width: max-content;
-    padding: 0 57px 0 11px;
+    padding: 0 calc(46px + var(--control-padding-x)) 0 var(--control-padding-x);
     box-sizing: border-box;
     font: inherit;
   }
@@ -285,8 +285,8 @@
     box-sizing: border-box;
     width: 100%;
     min-width: 0;
-    min-height: 36px;
-    padding: 8px 11px;
+    min-height: var(--control-height);
+    padding: var(--control-padding-y) var(--control-padding-x);
     border: 1px solid var(--border);
     border-radius: 7px;
     font: inherit;

@@ -45,7 +45,7 @@
     <div class="field-label">
       <label for={id}>{label}</label>
       {#if help}<NoLagTooltipTrigger text={help} label={helpLabel ?? `About ${label}`} />{/if}
-      {#if onreset}<ResetIcon {label} disabled={resetDisabled} {onreset} />{/if}
+      <ResetIcon {label} disabled={resetDisabled} {onreset} />
     </div>
     <div class="control">{@render children({ id })}</div>
   </div>
@@ -59,15 +59,15 @@
     display: grid;
     grid-template-columns: minmax(0, var(--label-width)) minmax(0, var(--control-width));
     align-items: center;
-    gap: 12px;
+    gap: var(--row-space);
   }
   .field-label {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: var(--field-gap);
   }
   label {
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
     text-align: left;
   }
   .field-row:has(
@@ -99,7 +99,7 @@
   @container (max-width: 420px) {
     .field-row {
       grid-template-columns: minmax(0, 1fr);
-      gap: 6px;
+      gap: var(--field-gap);
     }
   }
 </style>

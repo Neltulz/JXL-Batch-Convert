@@ -46,13 +46,18 @@
 >
   <header>
     <h2 id={`${id}-title`}>{title}</h2>
-    {#if dismissible}<IconButton
-        label="Close dialog"
-        size="sm"
-        onclick={() => element?.close('cancel')}
-      >
-        ×
-      </IconButton>{/if}
+    {#if dismissible}
+      <IconButton label="Close dialog" onclick={() => element?.close('cancel')}>
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+          <path
+            d="M3.5 3.5l9 9m0-9-9 9"
+            stroke="currentColor"
+            stroke-width="1.6"
+            stroke-linecap="round"
+          />
+        </svg>
+      </IconButton>
+    {/if}
   </header>
   <div class="body">{@render children()}</div>
   {#if footer}<footer>{@render footer()}</footer>{/if}
@@ -60,15 +65,23 @@
 
 <style>
   dialog {
-    box-sizing: border-box;
-    width: min(520px, calc(100vw - 32px));
-    max-height: calc(100dvh - 32px);
+    --inset: clamp(12px, 4vw, 20px);
+    --clearance: clamp(16px, 5vmin, 32px);
+    width: 520px;
+    max-width: calc(100vw - var(--clearance));
+    max-height: calc(100dvh - var(--clearance));
+    flex-direction: column;
+    overflow: auto;
+    overscroll-behavior: contain;
     margin: auto;
     padding: 0;
-    border: 1px solid var(--border);
-    border-radius: 12px;
+    border: 1px solid color-mix(in srgb, var(--border) 78%, var(--muted));
+    border-radius: 14px;
     color: var(--text);
     background: var(--panel);
+    box-shadow:
+      0 24px 72px rgb(0 0 0 / 28%),
+      0 6px 18px rgb(0 0 0 / 16%);
     opacity: 0;
     transform: translateY(8px) scale(0.985);
     transition:
@@ -78,11 +91,12 @@
       overlay 180ms allow-discrete;
   }
   dialog[open] {
+    display: flex;
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: none;
   }
   dialog.wide {
-    width: min(900px, calc(100vw - 32px));
+    width: 900px;
   }
   dialog::backdrop {
     background: rgb(0 0 0 / 0%);
@@ -92,7 +106,7 @@
       overlay 180ms allow-discrete;
   }
   dialog[open]::backdrop {
-    background: rgb(0 0 0 / 53%);
+    background: rgb(4 10 19 / 54%);
   }
   @starting-style {
     dialog[open] {
@@ -111,26 +125,61 @@
   }
   header {
     display: flex;
-    gap: 16px;
+    flex: none;
+    gap: 12px;
     align-items: center;
     justify-content: space-between;
-    padding: 16px 20px;
+    padding: var(--row-space) var(--inset);
+    border-bottom: 1px solid var(--border);
+    background: linear-gradient(
+      110deg,
+      color-mix(in srgb, var(--accent) 7%, var(--panel)),
+      var(--panel) 80%
+    );
   }
   h2 {
+    min-width: 0;
     margin: 0;
-    font-size: 16px;
+    padding-block: 4px;
+    font-size: 1.25rem;
+    font-weight: 650;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+    text-wrap: balance;
+  }
+  header :global(button) {
+    flex: none;
   }
   .body {
-    padding: 0 20px 20px;
+    min-height: 0;
+    padding: var(--section-space) var(--inset);
     overflow: auto;
+    scroll-padding-block: var(--section-space);
+    overflow-wrap: anywhere;
     line-height: 1.6;
   }
   footer {
     display: flex;
+    flex: none;
     flex-wrap: wrap;
     justify-content: flex-end;
     gap: 8px;
-    padding: 12px 20px;
+    padding: calc(var(--row-space) + 3px) var(--inset);
     border-top: 1px solid var(--border);
+    background: color-mix(in srgb, var(--bg) 55%, var(--panel));
+  }
+  footer :global(button.ui-button) {
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  /* Let the entire dialog scroll when the fixed rows would crowd out the body. */
+  @media (max-height: 360px) {
+    dialog[open] {
+      display: block;
+    }
+    .body {
+      overflow: visible;
+    }
   }
 </style>

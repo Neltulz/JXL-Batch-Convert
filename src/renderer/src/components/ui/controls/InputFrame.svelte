@@ -11,7 +11,7 @@
     align-items: center;
     min-width: 0;
     width: 100%;
-    min-height: 36px;
+    min-height: var(--control-height);
     border: 1px solid var(--border);
     border-radius: 7px;
     background: var(--bg);
@@ -130,8 +130,8 @@
     min-width: 0;
     width: 100%;
     flex: 1;
-    min-height: 34px;
-    padding: 7px 11px;
+    min-height: calc(var(--control-height) - 2px);
+    padding: var(--control-padding-y) var(--control-padding-x);
     border: 0;
     border-radius: 0;
     background: transparent;

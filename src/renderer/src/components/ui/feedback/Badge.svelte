@@ -15,7 +15,7 @@
     border: 1px solid var(--border);
     border-radius: 5px;
     padding: 2px 7px;
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, 1));
     line-height: 1.4;
     color: var(--muted);
     background: var(--hover);

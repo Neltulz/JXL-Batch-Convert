@@ -92,7 +92,7 @@
   }
   h2 {
     margin: 0;
-    font-size: 14px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   .drawer-body {
     flex: 1;

@@ -2783,6 +2783,12 @@ mod tests {
             let expect_near = std::env::var_os("JXL_TEST_EXPECT_NEAR").is_some();
             assert_eq!(saved.results[&id]["comparisonWon"], !expect_near, "{:?}", saved.results);
             assert!(result.file_name().unwrap().to_string_lossy().contains(if expect_near { "d0-1" } else { "pixel lossless d0" }));
+            let message = saved.results[&id]["message"].as_str().unwrap();
+            if expect_near {
+                assert_eq!(message, "Converted.");
+            } else {
+                assert!(message.contains("the same size as or smaller than the near-lossless file"));
+            }
         }
         if source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jxl")) {
             assert!(!result.file_name().unwrap().to_string_lossy().contains("sRGB-assumed"));

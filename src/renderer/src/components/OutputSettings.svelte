@@ -144,11 +144,10 @@
                     label="Append encoding settings to filenames"
                     checked={model.settings.appendNames}
                     oncheckedchange={(appendNames) => update({ appendNames })}
-                  />{#if model.settings.appendNames !== defaults.appendNames}<ResetIcon
+                  /><ResetIcon visible={model.settings.appendNames !== defaults.appendNames}
                       label="Append encoding settings to filenames"
                       disabled={model.running || !model.ready}
-                      onreset={() => update({ appendNames: defaults.appendNames })}
-                    />{/if}
+                      onreset={() => update({ appendNames: defaults.appendNames })} />
                 </div>
               </SettingsRow>
 
@@ -336,12 +335,11 @@
                       checked={model.settings.copyOutputCreationTime}
                       oncheckedchange={(copyOutputCreationTime) =>
                         update({ copyOutputCreationTime })}
-                    />{#if model.settings.copyOutputCreationTime !== defaults.copyOutputCreationTime}<ResetIcon
+                    /><ResetIcon visible={model.settings.copyOutputCreationTime !== defaults.copyOutputCreationTime}
                         label="Copy creation date"
                         disabled={model.running || !model.ready}
                         onreset={() =>
-                          update({ copyOutputCreationTime: defaults.copyOutputCreationTime })}
-                      />{/if}
+                          update({ copyOutputCreationTime: defaults.copyOutputCreationTime })} />
                   </div>
                 </SettingsRow>
                 <SettingsRow>
@@ -351,12 +349,11 @@
                       checked={model.settings.copyOutputModifiedTime}
                       oncheckedchange={(copyOutputModifiedTime) =>
                         update({ copyOutputModifiedTime })}
-                    />{#if model.settings.copyOutputModifiedTime !== defaults.copyOutputModifiedTime}<ResetIcon
+                    /><ResetIcon visible={model.settings.copyOutputModifiedTime !== defaults.copyOutputModifiedTime}
                         label="Copy modification date"
                         disabled={model.running || !model.ready}
                         onreset={() =>
-                          update({ copyOutputModifiedTime: defaults.copyOutputModifiedTime })}
-                      />{/if}
+                          update({ copyOutputModifiedTime: defaults.copyOutputModifiedTime })} />
                   </div>
                 </SettingsRow>
               </SettingsGroup>
@@ -391,9 +388,9 @@
 {/if}
 
 <style>
-  .filename-groups { display: grid; gap: 18px; }
-  .filename-field { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); align-items: center; gap: 12px; }
-  .filename-field > span { font-size: 12px; }
+  .filename-groups { display: grid; gap: var(--section-space); }
+  .filename-field { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); align-items: center; gap: var(--row-space); }
+  .filename-field > span { font-size: calc(12px * var(--text-scale, 1)); }
   .filename-options { display: flex; flex-wrap: wrap; gap: 12px 20px; }
   @container (max-width: 420px) {
     .filename-field { grid-template-columns: minmax(0, 1fr); gap: 6px; }
@@ -409,7 +406,7 @@
   .output-actions {
     display: flex;
     justify-content: flex-end;
-    margin-bottom: 16px;
+    margin-bottom: var(--section-space);
   }
   .output-layout-container {
     container-type: inline-size;
@@ -419,7 +416,7 @@
     display: grid;
     grid-template-columns: minmax(130px, 180px) minmax(0, 1fr);
     align-items: start;
-    gap: 18px;
+    gap: var(--section-space);
   }
   [role='tabpanel'] {
     min-width: 0;
@@ -427,7 +424,7 @@
   @container (max-width: 800px) {
     .output-layout {
       grid-template-columns: minmax(0, 1fr);
-      gap: 12px;
+      gap: var(--row-space);
     }
   }
   fieldset:not(.output-group) {
@@ -442,7 +439,7 @@
   .overwrite-warning {
     position: absolute;
     top: 50%;
-    left: 11px;
+    left: var(--control-padding-x);
     display: inline-flex;
     align-items: center;
     gap: 3px;
@@ -460,12 +457,12 @@
   .no-options {
     margin-bottom: 0;
     color: var(--muted);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   .no-options:not([hidden]) {
     display: flex;
     align-items: center;
-    min-height: 36px;
+    min-height: var(--control-height);
   }
   .directory :global(textarea) {
     max-width: 32rem;

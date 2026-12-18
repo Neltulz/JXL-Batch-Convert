@@ -42,17 +42,17 @@
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 14px 18px;
-    min-height: 60px;
+    gap: var(--row-space);
+    padding: var(--row-space) var(--section-space);
+    min-height: calc(var(--control-height) + 2 * var(--row-space));
   }
   h2 {
     margin: 0;
-    font-size: 14px;
+    font-size: calc(12px * var(--text-scale, 1));
     font-weight: 650;
   }
   .body {
-    padding: 16px 18px;
+    padding: var(--section-space);
   }
   header + .body {
     padding-top: 0;

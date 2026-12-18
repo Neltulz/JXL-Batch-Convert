@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-output-publication-blocked"
+description = "Enables the output_publication_blocked command without any pre-configured scope."
+commands.allow = ["output_publication_blocked"]
+
+[[permission]]
+identifier = "deny-output-publication-blocked"
+description = "Denies the output_publication_blocked command without any pre-configured scope."
+commands.deny = ["output_publication_blocked"]

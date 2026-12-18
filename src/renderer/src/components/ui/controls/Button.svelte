@@ -35,8 +35,8 @@
     gap: 8px;
     align-items: center;
     justify-content: center;
-    min-height: 34px;
-    padding: 7px 11px;
+    min-height: var(--control-height);
+    padding: var(--control-padding-y) var(--control-padding-x);
     font: inherit;
     color: var(--text);
     background: linear-gradient(
@@ -81,7 +81,7 @@
   .size-sm {
     min-height: 28px;
     padding: 4px 8px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   .variant-primary {
     background: linear-gradient(120deg, #00d9e7, #58a6ff);
@@ -115,8 +115,8 @@
     box-shadow: none;
   }
   .icon-only {
-    width: 34px;
-    padding: 6px;
+    width: var(--control-height);
+    padding: var(--field-gap);
   }
   .icon-only.size-sm {
     width: 28px;

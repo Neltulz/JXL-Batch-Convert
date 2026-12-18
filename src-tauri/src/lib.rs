@@ -527,6 +527,9 @@ pub fn run() {
         settings_commands::clear_archived_queues,
         #[cfg(windows)]
         settings_commands::dismiss_original_reviews,
+        #[cfg(windows)]
+        batch_adapter::output_publication_blocked,
+        batch_adapter::restore_renderer_session,
         batch_adapter::start_batch,
         batch_adapter::cancel_batch,
         batch_adapter::pause_batch,
@@ -618,6 +621,9 @@ pub fn run() {
         settings_commands::clear_archived_queues,
         #[cfg(windows)]
         settings_commands::dismiss_original_reviews,
+        #[cfg(windows)]
+        batch_adapter::output_publication_blocked,
+        batch_adapter::restore_renderer_session,
         batch_adapter::start_batch,
         batch_adapter::cancel_batch,
         batch_adapter::pause_batch,

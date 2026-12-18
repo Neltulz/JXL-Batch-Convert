@@ -1,0 +1,334 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { flushSync } from 'svelte';
+import BatchPreflightDialog from '../../src/renderer/src/components/BatchPreflightDialog.svelte';
+import { plannedFilename } from '../../src/renderer/src/lib/preflight-output';
+import { AppController } from '../../src/renderer/src/lib/controller.svelte';
+import type { InputFile, Settings } from '../../src/shared/types';
+import { cleanup, render } from './helpers';
+
+afterEach(async () => {
+  await cleanup();
+  Reflect.deleteProperty(window, 'desktop');
+});
+
+function batch(names: string[], settings: Partial<Settings> = {}) {
+  const model = new AppController();
+  const startBatch = vi.fn(async () => {});
+  Object.defineProperty(window, 'desktop', { configurable: true, value: { outputPublicationBlocked: async () => false, startBatch } });
+  model.files = names.map((name): InputFile => ({
+    id: name, name, extension: name.slice(name.lastIndexOf('.')), path: 'D:/' + name, directory: 'D:/', size: 12
+  }));
+  model.settings = { ...model.settings, ...settings };
+  return { model, startBatch };
+}
+
+it('reviews a mixed queue before submission and cancels without changing prior results or progress', async () => {
+  const { model, startBatch } = batch(['ready.PNG', 'check.exr', 'unsupported.apng', 'done.jpg']);
+  model.statuses = { 'done.jpg': 'success' };
+  model.inspected.set(model.files[1], { metadata: {}, reviewIssue: 'exr-channels' });
+  model.completed = 8;
+  const root = render(BatchPreflightDialog, { model });
+  const button = (label: string) => [...root.querySelectorAll('button')].find(b => b.textContent?.trim() === label)!;
+  await model.start();
+  flushSync();
+  expect(model.preflight).toMatchObject({ ready: 1, review: 1, unsupported: 1 });
+  expect(root.textContent).toContain('D:/check.exr');
+  expect(root.textContent).toContain('Review the EXR channels');
+  expect(root.textContent).toContain('Cannot convert .apng');
+  expect(root.textContent).toContain('Keep all originals');
+  expect(model.running).toBe(false);
+  expect(startBatch).not.toHaveBeenCalled();
+  flushSync(() => button('Cancel').click());
+  expect(model.preflight).toBeNull();
+  expect(model.completed).toBe(8);
+  expect(model.statuses['done.jpg']).toBe('success');
+  expect(startBatch).not.toHaveBeenCalled();
+  await model.start();
+  flushSync();
+  flushSync(() => button('Continue').click());
+  await vi.waitFor(() => expect(startBatch).toHaveBeenCalledOnce());
+  expect(startBatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    fileIds: ['ready.PNG', 'check.exr', 'unsupported.apng']
+  }));
+});
+
+it.each<[string, Partial<Settings>, string]>([
+  ['a.jpg', { preset: 'near-lossless' }, 'comparison'],
+  ['a.gif', { noise: true }, 'photon noise'],
+  ['a.jpe', { noise: true, forceVardct: false }, 'pixel re-encoding'],
+  ['a.wdp', {}, 'JPEG XR'],
+  ['photo [d1 e7 VarDCT].jxl', { outputMode: 'original', existingAction: 'skip' }, 'cannot replace'],
+  ['a.jxl', { outputMode: 'original', appendNames: false, existingAction: 'overwrite' }, 'cannot replace']
+])('blocks the whole batch for %s with an actionable reason', async (name, settings, reason) => {
+  const { model, startBatch } = batch(['other.png', name], settings);
+  await model.start();
+  expect(model.preflight?.issues[0]).toMatchObject({ path: 'D:/' + name, reason: expect.stringContaining(reason) });
+  expect(model.preflight?.blockers.length).toBeGreaterThan(0);
+  await model.continueBatch();
+  expect(startBatch).not.toHaveBeenCalled();
+});
+
+it('applies effective IFF settings and keeps per-file failures separate from admission errors', () => {
+  const { model } = batch(['a.iff', 'b.iff', 'c.psd'], { mathMode: 'modular', forceVardct: false, effort: 10 });
+  model.files[0].encodingOverrides = { distance: 0, effort: 4 };
+  model.files[0].reviewedSourceIdentity = { device: '1', inode: '2', size: 12, modified: '3', changed: '4', sha256: 'a'.repeat(64) };
+  model.start();
+  expect(model.preflight).toMatchObject({ ready: 1, unsupported: 2, blockers: [] });
+  expect(model.preflight?.issues.map(i => i.path)).toEqual(['D:/b.iff', 'D:/c.psd']);
+});
+
+it('does not submit changed settings or a changed selection after confirmation', async () => {
+  const { model, startBatch } = batch(['a.png', 'b.png']);
+  await model.start();
+  const pending = model.continueBatch();
+  model.settings.originalAction = 'delete';
+  await pending;
+  expect(model.error).toContain('changed');
+  expect(model.preflight).toBeNull();
+  model.start();
+  expect(model.preflight?.originals.join(' ')).toContain('Permanently delete');
+  model.files.reverse();
+  await model.continueBatch();
+  expect(startBatch).not.toHaveBeenCalled();
+});
+
+it('explains protection, size checks, and recycle staging without guaranteeing eligibility', () => {
+  const { model } = batch(['a.jpg'], { originalAction: 'recycle', protectedOriginalAction: 'archive' });
+  model.start();
+  const message = model.preflight!.originals.join(' ');
+  for (const phrase of ['staging folder', 'verified', 'retain the originals', 'no smaller']) expect(message).toContain(phrase);
+});
+
+it('blocks unsafe policies for known recovered files without changing them', async () => {
+  const { model, startBatch } = batch(['a.png'], { originalAction: 'move' });
+  window.desktop.recoverQueue = vi.fn().mockResolvedValue({
+    intake: { files: [{ ...model.files[0], id: 'recovered', path: 'D:/recovered.png' }], errors: [] }
+  });
+  await model.recoverQueue();
+  model.start();
+  expect(model.preflight?.issues[0].reason).toContain('Recovered files require Rename new');
+  await model.continueBatch();
+  expect(startBatch).not.toHaveBeenCalled();
+  expect(model.settings.originalAction).toBe('move');
+});
+
+it('paginates issues and counts every input in a full queue', () => {
+  const { model } = batch(Array.from({ length: 10000 }, (_, i) => i + '.dds'));
+  model.start();
+  const root = render(BatchPreflightDialog, { model });
+  expect(model.preflight?.unsupported).toBe(10000);
+  expect(root.querySelectorAll('li')).toHaveLength(20);
+  flushSync(() => [...root.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Next')!.click());
+  expect(root.textContent).toContain('D:/20.dds');
+  expect(root.querySelector('[role="status"][aria-live="polite"]')?.textContent).toContain('Issues 21–40 of 10000');
+});
+
+it('warns only about capabilities reported by the configured encoder', () => {
+  const { model } = batch(['a.png'], { progressive: true, cjxlPath: 'selected.exe' });
+  model.encoderCapabilities = { encoderPath: 'previous.exe', supportedOptions: [] };
+  model.start();
+  expect(model.preflight?.encoderWarning).toBeUndefined();
+  model.cancelPreflight();
+  model.encoderCapabilities.encoderPath = 'selected.exe';
+  model.start();
+  expect(model.preflight?.encoderWarning).toContain('progressive encoding');
+});
+
+it('honors cancellation during a pending settings save and ignores duplicate confirmation', async () => {
+  const { model, startBatch } = batch(['a.png']);
+  let finish!: () => void;
+  window.desktop.saveSettings = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+  model.updateSettings({ ...model.settings, effort: 6 });
+  await model.start();
+  const submission = model.continueBatch();
+  await model.continueBatch();
+  expect(model.confirming).toBe(true);
+  model.cancelPreflight();
+  finish();
+  await submission;
+  expect(startBatch).not.toHaveBeenCalled();
+  expect(model.running).toBe(false);
+});
+
+it.each(['skip', 'overwrite', 'rename-old'] as const)('blocks duplicate planned names under %s', async existingAction => {
+  const { model, startBatch } = batch(['photo [A].png', 'PHOTO [B].png'], {
+    existingAction, stripFilenameBrackets: true, appendNames: false
+  });
+  await model.start();
+  expect(model.preflight?.issues.map(issue => issue.reason)).toEqual([
+    expect.stringContaining('Duplicate planned output'), expect.stringContaining('Duplicate planned output')
+  ]);
+  await model.continueBatch();
+  expect(startBatch).not.toHaveBeenCalled();
+});
+
+it('only blocks known identical destinations and lets Rename new choose unique names', () => {
+  const { model } = batch(['photo [A].png', 'photo [B].png'], {
+    existingAction: 'skip', stripFilenameBrackets: true, appendNames: false,
+    outputMode: 'specific', outputDir: 'D:/output'
+  });
+  const blocked = () => {
+    model.cancelPreflight();
+    model.start();
+    return !!model.preflight?.blockers.length;
+  };
+  expect(blocked()).toBe(false);
+  model.files[0].relativeDirectory = 'first';
+  model.files[1].relativeDirectory = 'second';
+  expect(blocked()).toBe(false);
+  model.files[1].relativeDirectory = 'FIRST';
+  expect(blocked()).toBe(true);
+  model.settings.appendNames = true;
+  expect(blocked()).toBe(false);
+  model.settings.appendNames = false;
+  model.settings.stripFilenameBrackets = false;
+  expect(blocked()).toBe(false);
+  model.settings.stripFilenameBrackets = true;
+  model.settings.existingAction = 'rename-new';
+  expect(blocked()).toBe(false);
+});
+
+it('distinguishes a failed source inspection from a file not yet inspected', () => {
+  const { model } = batch(['failed.png', 'unknown.png']);
+  model.inspected.set(model.files[0], { metadata: {}, metadataError: 'Invalid header' });
+  model.start();
+  const root = render(BatchPreflightDialog, { model });
+  expect(model.preflight).toMatchObject({ review: 1, uninspected: 1, ready: 1, blockers: [] });
+  expect(root.textContent).toContain('Source inspection unavailable. Invalid header');
+  expect(root.textContent).toContain('Source details not yet inspected for 1 of 2');
+});
+
+it('uses fresh publication status even when cached Recovery snapshots still show uncertainty', async () => {
+  const { model, startBatch } = batch(['new.png']);
+  model.statuses = { 'new.png': 'error' };
+  model.archivedQueues = [{ path: 'archive', files: [], recoveryEntries: [{
+    id: 'prior', path: 'old.png', state: 'failed', disposition: 'completedForReview', reviewIssue: 'output-uncertain'
+  }] }];
+  model.recoveryEntries = model.archivedQueues[0].recoveryEntries!;
+  model.previousResults = [{ name: 'old.png', status: 'needs-review', reviewIssue: 'output-uncertain' }];
+  window.desktop.outputPublicationBlocked = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+  await model.start(true);
+  const root = render(BatchPreflightDialog, { model });
+  expect(root.textContent).toContain('blocks all batches');
+  expect(root.textContent).not.toContain('Continue');
+  await model.continueBatch();
+  expect(startBatch).not.toHaveBeenCalled();
+  model.cancelPreflight();
+  await model.start(true);
+  expect(model.preflight?.blockers).toEqual([]);
+  await model.continueBatch();
+  expect(startBatch).toHaveBeenCalledOnce();
+});
+
+it('distinguishes interrupted work and unverified recovery history from uncertain publication', () => {
+  const { model } = batch(['new.png'], { existingAction: 'skip' });
+  model.recoverableQueue = { pending: 0, uncertain: 1, finished: 0 };
+  model.info.recoveryRegistryState = 'legacy-history-unresolved';
+  model.start();
+  expect(model.preflight?.blockers.join(' ')).toContain('Recovery history is unverified');
+  model.cancelPreflight();
+  model.settings.existingAction = 'rename-new';
+  model.start();
+  expect(model.preflight?.blockers).toEqual([]);
+});
+
+it.each([false, true])('checks actual publication status for null-issue artifacts (retry=%s)', async failedOnly => {
+  const { model, startBatch } = batch(['new.png']);
+  model.statuses = { 'new.png': 'error' };
+  model.recoveryEntries = [{
+    id: 'batch-artifact-' + 'a'.repeat(64), path: 'D:/batch-journal/1816b715-594f-4958-88b5-94a792de0398.intent.json',
+    state: 'failed', disposition: 'artifactNeedsReview', reviewIssue: null, artifactKind: 'Unverified journal record'
+  }, {
+    id: 'batch-artifact-' + 'b'.repeat(64), path: 'D:/batch-scratch/temp',
+    state: 'failed', disposition: 'artifactNeedsReview', reviewIssue: null, artifactKind: 'Retained scratch artifact'
+  }];
+  window.desktop.outputPublicationBlocked = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+  await model.start(failedOnly);
+  const root = render(BatchPreflightDialog, { model });
+  expect(root.textContent).toContain('blocks all batches, including retries');
+  expect(root.textContent).not.toContain('Continue');
+  await model.continueBatch();
+  expect(startBatch).not.toHaveBeenCalled();
+  model.cancelPreflight();
+  await model.start(failedOnly);
+  expect(model.preflight?.blockers).toEqual([]);
+  await model.continueBatch();
+  expect(startBatch).toHaveBeenCalledOnce();
+});
+
+it('prevents confirmation during a journal check and ignores stale responses after cancellation', async () => {
+  const { model, startBatch } = batch(['new.png']);
+  let finish!: (blocked: boolean) => void;
+  window.desktop.outputPublicationBlocked = vi.fn()
+    .mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve; }))
+    .mockRejectedValueOnce(new Error('offline'));
+  const pending = model.start();
+  const root = render(BatchPreflightDialog, { model });
+  expect(root.textContent).toContain('Checking output publication');
+  expect(root.textContent).not.toContain('Continue');
+  await model.continueBatch();
+  model.cancelPreflight();
+  await model.start();
+  finish(false);
+  await pending;
+  expect(model.preflight?.blockers.join(' ')).toContain('Could not check output publication');
+  await model.continueBatch();
+  expect(startBatch).not.toHaveBeenCalled();
+});
+
+it.each([false, true])('blocks duplicate tagged JPEG destinations (forceVarDCT=%s)', async forceVardct => {
+  const { model, startBatch } = batch(['photo.jpg', 'photo.jpeg'], { existingAction: 'skip', forceVardct });
+  const expected = forceVardct ? 'photo [d1 e7 VarDCT out-8bit] [sRGB-assumed].jxl' : 'photo [JPEG transcode e7].jxl';
+  expect(model.files.map(file => plannedFilename(file, model.settings))).toEqual([expected, expected]);
+  await model.start();
+  expect(model.preflight?.issues.filter(issue => issue.reason.includes('Duplicate planned output'))).toHaveLength(2);
+  await model.continueBatch();
+  expect(startBatch).not.toHaveBeenCalled();
+  model.cancelPreflight();
+  model.settings.existingAction = 'rename-new';
+  await model.start();
+  expect(model.preflight?.blockers).toEqual([]);
+});
+
+it.each(['skip', 'rename-new'] as const)('rejects an empty stripped name under %s even with tags and prefix', async existingAction => {
+  const { model, startBatch } = batch(['[photo].png'], { existingAction, outputPrefix: 'prefix' });
+  await model.start();
+  expect(model.preflight?.issues[0].reason).toContain('empty filename');
+  await model.continueBatch();
+  expect(startBatch).not.toHaveBeenCalled();
+});
+
+it('compares PNG tags only when source properties cannot affect the filename', async () => {
+  const { model } = batch(['photo [A].png', 'photo [B].png'], { existingAction: 'skip' });
+  await model.start();
+  expect(model.preflight?.blockers).toEqual([]);
+  model.cancelPreflight();
+  model.settings.filenameBitDepth = false;
+  model.settings.filenameColor = false;
+  await model.start();
+  expect(model.preflight?.issues[0].reason).toContain('Duplicate planned output');
+});
+
+it.each(['overwrite', 'rename-old'] as const)('reserves the fixed e7 JPEG fallback under %s', async existingAction => {
+  const { model, startBatch } = batch(['photo.jpg', 'photo [JPEG transcode e7].png'], {
+    existingAction, appendNames: false, stripFilenameBrackets: false, effort: 5,
+    forceVardct: true, jpegFallback: true, distance: 1, outputBitDepth: 'auto'
+  });
+  await model.start();
+  expect(model.preflight?.issues.filter(issue => issue.reason.includes('Duplicate planned output'))).toHaveLength(2);
+  await model.continueBatch();
+  expect(startBatch).not.toHaveBeenCalled();
+});
+
+it.each<Partial<Settings>>([
+  { existingAction: 'skip' }, { jpegFallback: false }, { distance: 0 },
+  { outputBitDepth: 8 }, { forceVardct: false }, { outputMode: 'specific', outputDir: 'D:/out' },
+  { appendNames: true, filenameBitDepth: true }
+])('does not infer a JPEG fallback conflict for %o', async settings => {
+  const { model } = batch(['photo.jpg', 'photo [JPEG transcode e7].png'], {
+    existingAction: 'overwrite', appendNames: false, stripFilenameBrackets: false,
+    forceVardct: true, jpegFallback: true, distance: 1, ...settings
+  });
+  await model.start();
+  expect(model.preflight?.issues.some(issue => issue.reason.includes('Duplicate planned output'))).toBe(false);
+});

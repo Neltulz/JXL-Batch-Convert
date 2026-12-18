@@ -212,11 +212,10 @@
           label="About progressive rendering"
           text={advancedHelp.progressive}
         />
-        {#if settings.progressive !== defaults.progressive}<ResetIcon
+        <ResetIcon visible={settings.progressive !== defaults.progressive}
             label="Progressive rendering"
             disabled={onlyJpegTranscode}
-            onreset={() => update({ progressive: defaults.progressive })}
-          />{/if}
+            onreset={() => update({ progressive: defaults.progressive })} />
       </div>
     </SettingsRow>
     {#if settings.progressive}<SettingsRow>
@@ -318,11 +317,10 @@
           label="About colors under transparency"
           text={advancedHelp.invisible}
         />
-        {#if settings.keepInvisible !== defaults.keepInvisible}<ResetIcon
+        <ResetIcon visible={settings.keepInvisible !== defaults.keepInvisible}
             label="Preserve RGB beneath fully transparent pixels"
             disabled={noAlphaInputs || unsupported('--keep_invisible')}
-            onreset={() => update({ keepInvisible: defaults.keepInvisible })}
-          />{/if}
+            onreset={() => update({ keepInvisible: defaults.keepInvisible })} />
       </div>
     </SettingsRow>
   </SettingsGroup>
@@ -339,13 +337,12 @@
           oncheckedchange={(noise) => update({ noise })}
         />
         <NoLagTooltipTrigger label="About photon noise synthesis" text={advancedHelp.noise} />
-        {#if settings.noise !== defaults.noise}<ResetIcon
+        <ResetIcon visible={settings.noise !== defaults.noise}
             label="Photon noise synthesis"
             disabled={onlyJpegTranscode ||
               settings.mathMode === 'modular' ||
               settings.distance === 0}
-            onreset={() => update({ noise: defaults.noise })}
-          />{/if}
+            onreset={() => update({ noise: defaults.noise })} />
       </div>
     </SettingsRow>
     {#if settings.noise}<SettingsRow>

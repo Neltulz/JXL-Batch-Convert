@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { AppInfo, EncoderCapabilityInfo, InputFile, Settings } from '../../../shared/types';
-  import { applyPreset, defaultSettings } from '../../../shared/settings';
+  import { applyPreset, defaultSettings, matchingPreset } from '../../../shared/settings';
   import { readActiveTab, saveActiveTab } from '../lib/preferences/active-tabs';
   import { resetEncodingPage, type EncodingPage } from '../../../shared/encoding-settings';
   const defaults = defaultSettings();
@@ -95,7 +95,13 @@
     update(Object.fromEntries(unsupportedConfigured.map((key) => [key, defaults[key]])));
   }
   function update(patch: Partial<Settings>): void {
-    onchange({ ...settings, ...patch, preset: 'custom' });
+    const next = { ...settings, ...patch };
+    const presetFields: (keyof Settings)[] = [
+      'distance', 'effort', 'mathMode', 'forceVardct', 'progressive',
+      'noise', 'fasterDecoding', 'alphaDistance', 'keepInvisible', 'groupOrder', 'buffering'
+    ];
+    const encodingChanged = presetFields.some((key) => key in patch && next[key] !== settings[key]);
+    onchange({ ...next, preset: encodingChanged ? matchingPreset(next) : settings.preset });
   }
   function updateNumber(
     key:
@@ -207,7 +213,6 @@
                       >
                         <option value="default">Default · d1.0 / e7</option>
                         <option value="middle">Middle Road · d1.5 / e5</option>
-                        <option value="screenshot">Screenshot · lossless</option>
                         <option value="lossless">Lossless</option>
                         <option value="near-lossless">Near lossless · d0.1</option>
                         <option value="custom">Custom</option>
@@ -259,10 +264,26 @@
                   onchange={(distance) => update({ distance })}
                 />
               </div>
-              <SettingsGroup title="Near-lossless comparison" help={{ heading: 'Compare lossless output', text: 'Encode both versions and keep the smaller one. This requires more time. Currently available for PNG and JXL sources.', footer: 'Recommended: on.', tone: 'positive' }}>
-                <SettingsRow><Checkbox label="Use pixel lossless if it is no larger" checked={settings.compareNearLossless}
-                  disabled={disabled} oncheckedchange={(compareNearLossless) => onchange({ ...settings, compareNearLossless })} /></SettingsRow>
-              </SettingsGroup>
+              <div class="comparison-section" class:inactive={settings.preset !== 'near-lossless'}>
+                <SettingsGroup
+                  title="Near-lossless comparison"
+                  help={{
+                    heading: 'Compare output file sizes',
+                    text: 'With this option on, the Near lossless preset encodes each file twice, once near lossless and once pixel lossless. It keeps the smaller file and chooses pixel lossless if the sizes match. This takes extra time and temporary disk space. This option currently supports PNG and JXL files only.',
+                    footer: 'Recommended: on.',
+                    tone: 'positive'
+                  }}
+                >
+                  <SettingsRow>
+                    <Checkbox
+                      label="Compare both versions and keep the lossless one if it’s the same size or smaller"
+                      checked={settings.compareNearLossless}
+                      disabled={disabled || settings.preset !== 'near-lossless'}
+                      oncheckedchange={(compareNearLossless) => onchange({ ...settings, compareNearLossless })}
+                    />
+                  </SettingsRow>
+                </SettingsGroup>
+              </div>
               <SettingsGroup
                 title="Encoding effort"
                 onreset={settings.effort !== defaults.effort
@@ -361,7 +382,7 @@
     display: grid;
     grid-template-columns: minmax(130px, 180px) minmax(0, 1fr);
     align-items: start;
-    gap: 18px;
+    gap: var(--section-space);
   }
   [role='tabpanel'] {
     min-width: 0;
@@ -369,7 +390,7 @@
   @container (max-width: 800px) {
     .encoding-layout {
       grid-template-columns: minmax(0, 1fr);
-      gap: 12px;
+      gap: var(--row-space);
     }
   }
   .tab-content {
@@ -377,10 +398,13 @@
   }
   .quality-settings {
     display: grid;
-    gap: 18px;
+    gap: var(--section-space);
     min-width: 0;
   }
   .quality-control {
     min-width: 0;
+  }
+  .comparison-section.inactive :global(.group-heading h3) {
+    opacity: 0.5;
   }
 </style>

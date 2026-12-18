@@ -3,7 +3,7 @@ import type { TooltipContent } from '../components/ui/overlays/no-lag-tooltip';
 
 // Keep in sync with the Tauri mixed-batch dispatcher. Discovery accepts more
 // extensions so that users can see why a file cannot yet be converted.
-const stillExtensions = new Set([
+export const stillExtensions: ReadonlySet<string> = new Set([
   '.ico', '.dib', '.psd', '.psb', '.jp2', '.j2k', '.j2c', '.jpc', '.pnm', '.pam', '.ppm', '.pbm', '.pgm'
 ]);
 const convertibleExtensions = new Set([

@@ -1695,7 +1695,16 @@ mod tests {
         ));
         assert_eq!(fs::read(&source).unwrap(), b"original");
         assert_eq!(fs::read(&destination).unwrap(), b"verified image fixture");
-        assert!(crate::unresolved_output_gate::check(&root, &root.join("journal")).is_ok());
+        let journal = root.join("journal");
+        assert!(crate::unresolved_output_gate::check(&root, &journal).is_ok());
+        // Both complete and incomplete publications have unverified inventory rows.
+        fs::remove_file(record_path(&journal, &review.intent.id, "committed")).unwrap();
+        let rows = crate::batch_artifact_inventory::inventory(&journal, true).unwrap();
+        assert!(rows.iter().any(|row| row["path"] == serde_json::json!(receipt.intent_path)
+            && row["disposition"] == "artifactNeedsReview"
+            && row["artifactKind"] == "Unverified journal record"
+            && row["reviewIssue"] == serde_json::Value::Null));
+        assert!(crate::unresolved_output_gate::check(&root, &journal).is_err());
         fs::remove_dir_all(root).unwrap();
     }
     #[cfg(windows)]

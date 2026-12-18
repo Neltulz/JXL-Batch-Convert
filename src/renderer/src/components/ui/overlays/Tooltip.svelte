@@ -84,7 +84,7 @@
     border-radius: 6px;
     background: var(--panel);
     color: var(--text);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
     line-height: 1.5;
     box-shadow: 0 6px 20px #0005;
     pointer-events: none;

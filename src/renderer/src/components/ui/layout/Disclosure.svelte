@@ -70,7 +70,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 12px 10px;
+    padding: var(--row-space) 10px;
     border-radius: 6px;
     cursor: pointer;
     font-weight: 600;
@@ -95,7 +95,7 @@
   }
   .detail {
     color: var(--muted);
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
     font-weight: 400;
   }
   .body {
@@ -106,13 +106,13 @@
   }
   .content {
     min-width: 0;
-    padding: 12px 10px;
+    padding: var(--row-space) 10px;
   }
   .content::after {
     content: '';
     display: block;
     height: 1px;
-    margin-block: 8px 14px;
+    margin-block: var(--control-padding-y) var(--section-space);
     background: var(--border);
   }
   .no-separator > .body > .content::after,
@@ -120,7 +120,7 @@
     display: none;
   }
   .compact .heading {
-    padding: 8px 12px;
+    padding: var(--control-padding-y) 12px;
   }
   .compact .content {
     padding-inline: 12px;

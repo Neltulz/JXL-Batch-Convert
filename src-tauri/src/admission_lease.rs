@@ -17,11 +17,21 @@ pub(crate) struct AdmissionLease {
 }
 
 pub(crate) fn acquire(root: &Path) -> io::Result<AdmissionLease> {
+    open_lock(root, true)
+}
+
+/// Startup initializes the lock. A status query must never create it or
+/// inspect checkpoints without it, even when startup is still in progress.
+pub(crate) fn acquire_for_status(root: &Path) -> io::Result<AdmissionLease> {
+    open_lock(root, false)
+}
+
+fn open_lock(root: &Path, initialize: bool) -> io::Result<AdmissionLease> {
     let directory = LockedDirectory::open(root)?;
     let file = OpenOptions::new()
         .read(true)
-        .write(true)
-        .create(true)
+        .write(initialize)
+        .create(initialize)
         .share_mode(0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(root.join("batch-admission-v1.lock"))?;

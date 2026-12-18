@@ -47,8 +47,8 @@
     align-items: center;
     gap: 9px;
     width: 100%;
-    min-height: 36px;
-    padding: 9px 14px 9px 10px;
+    min-height: var(--control-height);
+    padding: var(--control-padding-y) var(--section-space) var(--control-padding-y) 10px;
     border: 0;
     border-left: 2px solid transparent;
     border-radius: 0;
@@ -93,12 +93,12 @@
   }
   .warning {
     color: #e6ad3c;
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, 1));
   }
   .group-label {
     padding: 10px 14px 5px;
     color: var(--muted);
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, 1));
     font-weight: 650;
     letter-spacing: 0.04em;
   }

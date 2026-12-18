@@ -52,7 +52,7 @@
     border: 0;
     background: transparent;
     color: var(--accent-secondary);
-    font-size: 9px;
+    font-size: 11px;
     text-shadow: 0 1px 3px #000b;
   }
   .warning {
@@ -78,7 +78,7 @@
     background: var(--panel);
     color: var(--text);
     font:
-      12px/1.5 system-ui,
+      calc(12px * var(--text-scale, 1))/1.5 system-ui,
       sans-serif;
     box-shadow: 0 6px 20px #0005;
     pointer-events: none;
@@ -133,7 +133,7 @@
   :global(.no-lag-tooltip-heading) {
     display: block;
     color: var(--text);
-    font-size: 13px;
+    font-size: calc(12px * var(--text-scale, 1));
     margin-bottom: 4px;
     overflow-wrap: anywhere;
   }
@@ -166,7 +166,7 @@
     padding-top: 7px;
     border-top: 1px solid var(--border);
     color: var(--muted);
-    font-size: 11px;
+    font-size: calc(11px * var(--text-scale, 1));
     font-weight: 600;
   }
   :global(.no-lag-tooltip-footer.positive) {

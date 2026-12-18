@@ -35,8 +35,8 @@ it('omits reset buttons when the displayed values are already at their defaults'
     update: vi.fn(),
     open: true
   });
-  expect(root.querySelector('[aria-label="Reset Jobs at once to default"]')).toBeNull();
-  expect(root.querySelector('[aria-label="Reset Encoder threads per job to default"]')).toBeNull();
+  expect(root.querySelector('[aria-label="Reset Jobs at once to default"]')?.getAttribute('aria-hidden')).toBe('true');
+  expect(root.querySelector('[aria-label="Reset Encoder threads per job to default"]')?.getAttribute('aria-hidden')).toBe('true');
 });
 
 it('omits the automatic reset and disables manual resets during automatic balancing', () => {
@@ -46,7 +46,7 @@ it('omits the automatic reset and disables manual resets during automatic balanc
     update: vi.fn(),
     open: true
   });
-  expect(root.querySelector('[aria-label="Reset Automatic CPU balancing to default"]')).toBeNull();
+  expect(root.querySelector('[aria-label="Reset Automatic CPU balancing to default"]')?.getAttribute('aria-hidden')).toBe('true');
   const manual = root.querySelector<HTMLButtonElement>(
     '[aria-label="Reset Encoder threads per job to default"]'
   );

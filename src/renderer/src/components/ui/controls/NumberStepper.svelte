@@ -47,7 +47,7 @@
   button {
     display: grid;
     place-items: center;
-    min-height: 17px;
+    min-height: calc((var(--control-height) - 2px) / 2);
     padding: 0;
     border: 0;
     border-radius: 0;

@@ -96,7 +96,7 @@
   }
   h3 {
     margin: 0;
-    font-size: 14px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
   article {
     margin-top: 12px;
@@ -105,6 +105,6 @@
   article p,
   article ul {
     margin: 6px 0;
-    font-size: 12px;
+    font-size: calc(12px * var(--text-scale, 1));
   }
 </style>

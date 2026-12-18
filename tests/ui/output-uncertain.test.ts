@@ -1,13 +1,12 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { AppController } from '../../src/renderer/src/lib/controller.svelte';
-import { defaultSettings } from '../../src/shared/settings';
 import type { InputFile } from '../../src/shared/types';
 
 afterEach(() => Reflect.deleteProperty(window, 'desktop'));
 
-it.each([false, true])('excludes uncertain publication from retry (failedOnly=%s)', async (failedOnly) => {
+it.each([false, true])('blocks the entire mixed batch for uncertain publication (failedOnly=%s)', async (failedOnly) => {
   const startBatch = vi.fn(async () => {});
-  Object.defineProperty(window, 'desktop', { configurable: true, value: { startBatch } });
+  Object.defineProperty(window, 'desktop', { configurable: true, value: { outputPublicationBlocked: async () => true, startBatch } });
   const uncertain: InputFile = { id: 'uncertain', path: 'C:\\scene.exr', name: 'scene.exr', directory: 'C:\\', extension: '.exr', size: 1 };
   const retryable: InputFile = { ...uncertain, id: 'retryable', path: 'C:\\other.png', name: 'other.png', extension: '.png' };
   const model = new AppController();
@@ -17,13 +16,21 @@ it.each([false, true])('excludes uncertain publication from retry (failedOnly=%s
   model.openSourceReview('uncertain');
   expect(model.sourceReviewId).toBe('');
   await model.start(failedOnly);
-  expect(startBatch).toHaveBeenCalledOnce();
-  expect(startBatch).toHaveBeenCalledWith({ fileIds: ['retryable'], settings: defaultSettings() });
+  expect(model.preflight).toMatchObject({ excluded: 1, review: 2, ready: 0 });
+  expect(model.preflight?.issues[0].reason).toContain('Recovery');
+  await model.continueBatch();
+  expect(model.preflight?.blockers.join(' ')).toContain('blocks all batches');
+  expect(startBatch).not.toHaveBeenCalled();
+  model.cancelPreflight();
+  window.desktop.outputPublicationBlocked = async () => false;
+  await model.start(failedOnly);
+  await model.continueBatch();
+  expect(startBatch).toHaveBeenCalledWith(expect.objectContaining({ fileIds: ['retryable'] }));
 });
 
 it('does not start when every candidate has an uncertain output', async () => {
   const startBatch = vi.fn();
-  Object.defineProperty(window, 'desktop', { configurable: true, value: { startBatch } });
+  Object.defineProperty(window, 'desktop', { configurable: true, value: { outputPublicationBlocked: async () => false, startBatch } });
   const model = new AppController();
   model.files = [{ id: 'uncertain', path: 'C:\\image.iff', name: 'image.iff', directory: 'C:\\', extension: '.iff', size: 1 }];
   model.statuses = { uncertain: 'needs-review' };
@@ -31,6 +38,7 @@ it('does not start when every candidate has an uncertain output', async () => {
   model.openSourceReview('uncertain');
   expect(model.sourceReviewId).toBe('');
   await model.start();
+  await model.continueBatch();
   expect(startBatch).not.toHaveBeenCalled();
-  expect(model.error).toContain('Inspect uncertain outputs');
+  expect(model.preflight?.blockers.join(' ')).toContain('Inspect uncertain outputs');
 });

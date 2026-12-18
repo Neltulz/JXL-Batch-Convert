@@ -1,3 +1,4 @@
+import { summarizeBatch, type BatchPreflight } from './batch-preflight';
 import { readClearSuccessful, saveClearSuccessful } from './preferences/clear-successful';
 import { defaultSettings } from '../../../shared/settings';
 import { cacheLogPanelWidth, readLogPanelWidth } from './preferences/log-panel';
@@ -8,6 +9,7 @@ import type {
   BatchSummary,
   ColorInterpretation,
   IffAlphaAssociation,
+  FileDetails,
   FileEncodingSettings,
   ExrChannelSelection,
   SourceIdentity,
@@ -38,6 +40,10 @@ export class AppController {
   files = $state<InputFile[]>([]);
   statuses = $state<Record<string, string>>({});
   results = $state<Record<string, ConversionResult>>({});
+  // Restored rows without an authoritative terminal outcome are never retried
+  // until the user removes and explicitly selects the source again.
+  restoredReviewIds = $state<string[]>([]);
+  sessionPendingIds = $state<string[]>([]);
   selectedId = $state('');
   sourceReviewId = $state('');
   logs = $state<LogEntry[]>([]);
@@ -64,6 +70,7 @@ export class AppController {
   recycleReviews = $state<RecycleReview[]>([]);
   error = $state('');
   scanning = $state(false);
+  sessionRestoring = $state(false);
   clearSuccessful = $state(readClearSuccessful());
   setClearSuccessful(value: boolean): void {
     this.clearSuccessful = value;
@@ -188,7 +195,7 @@ export class AppController {
     if (next !== undefined) this.setZoom(next);
   }
   private async intake(action: () => Promise<IntakeResult>): Promise<void> {
-    if (this.scanning || this.running) return;
+    if (this.sessionRestoring || this.scanning || this.running || this.preflight) return;
     this.scanning = true;
     try {
       await this.perform(async () => {
@@ -244,6 +251,7 @@ export class AppController {
       const excluded = [...new Set([...this.recoverySkippedIds, ...this.files.map((file) => file.id)])].slice(0, 10_000);
       const saved = await window.desktop.recoverQueue(includeInterrupted, excluded);
       if (!saved) return;
+      for (const file of saved.intake.files) this.recoveredIds.add(file.id);
       const existingIds = new Set(this.files.map((file) => file.id));
       this.files = [...this.files, ...saved.intake.files.filter((file) => !existingIds.has(file.id))];
       for (const item of saved.needsReview ?? []) {
@@ -293,6 +301,7 @@ export class AppController {
     await this.perform(async () => {
       if (!window.desktop.recoverArchivedQueue) throw new Error('Archive recovery is unavailable.');
       const saved = await window.desktop.recoverArchivedQueue(selected.review.token, includeInterrupted, this.files.map((file) => file.id));
+      for (const file of saved.intake.files) this.recoveredIds.add(file.id);
       const existing = new Set(this.files.map((file) => file.id));
       this.files = [...this.files, ...saved.intake.files.filter((file) => !existing.has(file.id))];
       for (const item of saved.needsReview ?? []) {
@@ -353,12 +362,19 @@ export class AppController {
     const statuses = { ...this.statuses };
     delete statuses[id];
     this.statuses = statuses;
+    if (this.restoredReviewIds.includes(id)) {
+      this.restoredReviewIds = this.restoredReviewIds.filter((entry) => entry !== id);
+      const results = { ...this.results };
+      delete results[id];
+      this.results = results;
+    }
   }
   clearFiles(): void {
     this.files = [];
     this.selectedId = '';
     this.sourceReviewId = '';
     this.statuses = {};
+    this.restoredReviewIds = [];
   }
   async selectEncoder(): Promise<void> {
     await this.perform(async () => {
@@ -413,36 +429,70 @@ export class AppController {
       }
     });
   }
-  async start(failedOnly = false): Promise<void> {
-    if (this.scanning || this.running || this.originalReviewBusy) return;
-    const s = this.settings;
-    if (!['skip', 'rename-new', 'overwrite', 'rename-old'].includes(s.existingAction)) {
-      this.error = 'The saved output collision setting is unsupported. Choose a collision action before starting.';
-      return;
-    }
+  private readonly recoveredIds = new Set<string>();
+  readonly inspected = new WeakMap<InputFile, FileDetails>();
+  preflight = $state.raw<(BatchPreflight & { failedOnly: boolean; signature: string }) | null>(null);
+  confirming = $state(false);
+  private planBatch(failedOnly: boolean) {
     const candidates = failedOnly
-      ? this.files.filter((file) =>
-          ['error', 'needs-review', 'reviewed'].includes(this.statuses[file.id])
-        )
+      ? this.files.filter((file) => !this.restoredReviewIds.includes(file.id) && ['error', 'needs-review', 'reviewed'].includes(this.statuses[file.id]))
       : this.startableFiles;
+    if (!candidates.length) return;
     const files = candidates.filter((file) => this.results[file.id]?.reviewIssue !== 'output-uncertain');
-    if (this.running) return;
-    if (!files.length) {
-      if (candidates.length) this.error = 'Inspect uncertain outputs and their retained journal before retrying.';
+    const settings = $state.snapshot(this.settings);
+    const summary = summarizeBatch(candidates, settings, {
+      statuses: this.statuses,
+      results: this.results,
+      recovered: this.recoveredIds,
+      inspected: this.inspected,
+      registryState: this.info.recoveryRegistryState,
+      encoderExists: this.info.encoderExists,
+      capabilities: this.encoderCapabilities
+    });
+    const signature = JSON.stringify([settings, candidates, summary]);
+    return { files, settings, preview: { ...summary, failedOnly, signature } };
+  }
+  async start(failedOnly = false): Promise<void> {
+    if (this.sessionRestoring || this.scanning || this.running || this.originalReviewBusy || this.preflight) return;
+    const preview = this.planBatch(failedOnly)?.preview;
+    if (!preview) return;
+    const pending = { ...preview, checkingPublication: true };
+    this.preflight = pending;
+    let blocked: boolean | undefined;
+    try {
+      blocked = await window.desktop.outputPublicationBlocked();
+    } catch {
+      // A failed IPC call gives no evidence about journal safety.
+    }
+    if (this.preflight !== pending) return;
+    if (blocked !== false) {
+      preview.blockers.push(blocked === true
+        ? 'An output publication may be incomplete or its records cannot be verified. This blocks all batches, including retries. Inspect retained publication journals and checkpoints in Recovery before retrying.'
+        : 'Could not check output publication journals and checkpoints. Cancel and try again before starting or retrying a batch.');
+    }
+    this.preflight = preview;
+  }
+  cancelPreflight(): void {
+    this.preflight = null;
+  }
+  async continueBatch(): Promise<void> {
+    const previous = this.preflight;
+    if (!previous || previous.checkingPublication || previous.blockers.length || this.confirming) return;
+    this.confirming = true;
+    try {
+      await this.saveQueue;
+    } finally {
+      this.confirming = false;
+    }
+    if (this.preflight !== previous || this.scanning || this.running || this.originalReviewBusy) return;
+    const plan = this.planBatch(previous.failedOnly);
+    if (!plan || plan.preview.signature !== previous.signature) {
+      this.preflight = null;
+      this.error = 'The files or settings changed. Start again to review the updated batch.';
       return;
     }
-    if (s.preset === 'near-lossless' && s.compareNearLossless && files.some((file) => !/\.(?:png|jxl)$/i.test(file.path))) {
-      this.error = 'Comparing near lossless and lossless currently supports PNG and JXL inputs. Turn off the comparison for other formats.';
-      return;
-    }
-    if (s.noise && (s.mathMode !== 'vardct' || s.distance <= 0 || s.noiseIso <= 0)) {
-      this.error = 'Photon noise needs VarDCT, a distance above 0, and an ISO above 0.';
-      return;
-    }
-    if (s.noise && files.some((file) => !/\.(?:png|jpe?g|jpe|jfif)$/i.test(file.path))) {
-      this.error = 'Photon noise is currently supported for PNG and JPEG input only. Disable it or remove other formats.';
-      return;
-    }
+    this.preflight = null;
+    const { files, settings: s } = plan;
     this.error = '';
     this.sessionOriginalReviews = {};
     this.summary = null;
@@ -451,29 +501,30 @@ export class AppController {
     this.staging = true;
     this.total = files.length;
     this.running = true;
+    this.sessionPendingIds = files.map((file) => file.id);
     this.cancelling = false;
-    this.addLog('info', `Preparing batch: saving settings and checking ${files.length} files.`);
+    this.addLog('info', `Preparing batch: checking ${files.length} files.`);
     if (s.preset === 'near-lossless' && s.compareNearLossless) this.addLog('info', 'Each file will be encoded twice; the smaller near-lossless or pixel-lossless result will be kept.');
     if (files.some((file) => /\.png$/i.test(file.path))) {
       this.addLog('warning', 'PNG text and resolution metadata may not be preserved in the JXL. Protected-original settings apply.');
     }
     try {
-      await this.saveQueue;
       await window.desktop.startBatch({
         fileIds: files.map((file) => file.id),
-        settings: $state.snapshot(this.settings),
+        settings: s,
         ...this.reviewOptions(files)
       });
     } catch (error) {
       this.running = false;
+      this.sessionPendingIds = [];
       this.error = error instanceof Error ? error.message : typeof error === 'string' && error.trim() ? error : 'Could not start conversion.';
       this.addLog('error', `Batch could not start: ${this.error}`);
     }
   }
   get startableFiles(): InputFile[] {
-    const remaining = this.remainingFiles;
+    const remaining = this.remainingFiles.filter((file) => !this.restoredReviewIds.includes(file.id));
     return remaining.length ? remaining : this.files.filter(
-      (file) => this.results[file.id]?.reviewIssue !== 'output-uncertain'
+      (file) => !this.restoredReviewIds.includes(file.id) && this.results[file.id]?.reviewIssue !== 'output-uncertain'
     );
   }
   get remainingFiles(): InputFile[] {
@@ -793,6 +844,7 @@ export class AppController {
         return;
       }
       const name = event.newPath.split(/[\\/]/).at(-1) ?? event.newPath;
+      this.inspected.delete(file);
       file.path = event.newPath;
       file.name = name;
       file.directory = event.newPath.slice(0, -(name.length + 1));
@@ -814,6 +866,10 @@ export class AppController {
     }
     if (event.type === 'warning') this.addLog('warning', `${event.name}: ${event.message}`);
     if (event.type === 'file') {
+      if (event.status !== 'running') {
+        this.restoredReviewIds = this.restoredReviewIds.filter((id) => id !== event.fileId);
+        this.sessionPendingIds = this.sessionPendingIds.filter((id) => id !== event.fileId);
+      }
       this.statuses[event.fileId] = event.status;
       if (event.fileId && event.status !== 'running')
         this.results[event.fileId] = {
@@ -877,12 +933,23 @@ export class AppController {
       this.staging = event.completed < event.total;
     }
     if (event.type === 'pause-state') this.paused = event.paused;
+    if (event.type === 'session-interrupted') {
+      this.running = false;
+      this.staging = false;
+      this.cancelling = false;
+      this.paused = false;
+      this.holdUnverifiedSessionFiles();
+      this.error = 'The previous conversion stopped unexpectedly. Review recovery information before retrying unresolved files.';
+    }
     if (event.type === 'finished') {
+      this.holdUnverifiedSessionFiles();
       this.running = false;
       this.staging = false;
       this.cancelling = false;
       this.paused = false;
       this.summary = event.summary;
+      if (this.restoredReviewIds.length && !this.error)
+        this.error = 'Some reloaded files have no verified outcome. Review recovery information, then remove and re-add them if appropriate.';
       if (this.clearSuccessful) {
         this.files = this.files.filter((file) => this.statuses[file.id] !== 'success');
         if (!this.files.some((file) => file.id === this.selectedId)) this.selectedId = '';
@@ -903,6 +970,17 @@ export class AppController {
         `${event.summary.cancelled ? 'Stopped' : 'Finished'}: ${event.summary.succeeded} converted, ${event.summary.failed} failed, ${event.summary.skipped} skipped${event.summary.needsReview ? `, ${event.summary.needsReview} need review` : ''}.`
       );
     }
+  }
+  private holdUnverifiedSessionFiles(): void {
+    if (!this.sessionPendingIds.length) return;
+    const pending = new Set(this.sessionPendingIds);
+    this.restoredReviewIds = [...new Set([...this.restoredReviewIds, ...pending])];
+    for (const file of this.files) {
+      if (!pending.has(file.id)) continue;
+      this.statuses[file.id] = 'needs-review';
+      this.results[file.id] = { name: file.name, status: 'needs-review', message: 'No verified conversion outcome was received. Review recovery information, then remove and re-add this file if appropriate.' };
+    }
+    this.sessionPendingIds = [];
   }
 }
 

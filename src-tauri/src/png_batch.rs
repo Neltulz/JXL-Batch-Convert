@@ -580,9 +580,14 @@ pub(crate) async fn execute_job(
     match result {
         Ok((receipt, assumed_srgb, winning_lossless)) => {
             let destination = receipt.destination.clone();
+            let message = if winning_lossless {
+                "Pixel lossless was selected because its file was the same size as or smaller than the near-lossless file."
+            } else {
+                "Converted."
+            };
             Outcome::Success {
                 value: Some(receipt),
-                record: json!({"name":name,"status":"success", "outputPath":destination, "sourceColor": if assumed_srgb { "sRGB-assumed" } else { "sRGB" }, "comparisonWon": winning_lossless, "message": if winning_lossless { "Pixel lossless was smaller than near lossless and was selected." } else { "Converted." }}),
+                record: json!({"name":name,"status":"success", "outputPath":destination, "sourceColor": if assumed_srgb { "sRGB-assumed" } else { "sRGB" }, "comparisonWon": winning_lossless, "message": message}),
             }
         }
         Err(_) if child_cancel.load(Ordering::Relaxed) || control.is_cancelled() => {

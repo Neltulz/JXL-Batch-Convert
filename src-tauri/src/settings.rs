@@ -32,7 +32,7 @@ impl Settings {
             "protectedOriginalDestination":"configured","protectedCustomSubfolder":"_JXLBC_Originals",
             "archivePreset":"ultra","archiveThreads":2,"archiveThumbnail":true,"keepOriginalIfNotSmaller":true,
             "outputMode":"subfolder","outputDir":"","subfolder":"_JXLBC_Output","folderDefaultsVersion":1,
-            "existingAction":"rename-new","theme":"dark"
+            "existingAction":"rename-new","theme":"dark","density":"comfortable","fontScalePercent":100,"reduceMotion":false
         }"#).expect("valid built-in defaults");
         value["cjxlPath"] = encoder.into();
         value["maxJobs"] = ((logical_threads.max(1) / 2).clamp(1, 8)).into();
@@ -44,6 +44,11 @@ impl Settings {
     pub fn parse(mut value: Value) -> Result<Self, String> {
         // Older saved settings lack these presentation-only preferences.
         if let Some(object) = value.as_object_mut() {
+            object
+                .entry("density")
+                .or_insert(Value::String("comfortable".into()));
+            object.entry("fontScalePercent").or_insert(Value::from(100));
+            object.entry("reduceMotion").or_insert(Value::Bool(false));
             for key in ["filenameHdr", "filenameMode", "filenameBitDepth", "filenameColor", "filenameProgressive", "filenameNoise", "stripFilenameBrackets", "compareNearLossless"] {
                 object.entry(key).or_insert(Value::Bool(true));
             }
@@ -70,6 +75,7 @@ impl Settings {
         }
         for (key, min, max) in [
             ("zoomPercent", 50, 200),
+            ("fontScalePercent", 100, 130),
             ("logPanelWidth", 260, 10000),
             ("fileQueueHeight", 140, 10000),
             ("fileQueueWidth", 280, 10000),
@@ -134,6 +140,7 @@ impl Settings {
                 &["skip", "overwrite", "rename-old", "rename-new"],
             ),
             ("theme", &["dark", "light", "system"]),
+            ("density", &["compact", "comfortable", "spacious"]),
         ] {
             if !object[key].as_str().is_some_and(|s| choices.contains(&s)) {
                 return Err(format!("Invalid {key}"));
@@ -478,6 +485,40 @@ mod tests {
         let result = serde_json::to_value(Settings::parse(value).unwrap()).unwrap();
         assert_eq!(result["distance"], 1.5);
         assert_eq!(result["filenameColor"], true);
+    }
+    #[test]
+    fn density_defaults_for_old_settings_and_validates_choices() {
+        let mut value = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+        value["distance"] = json!(1.5);
+        value.as_object_mut().unwrap().remove("density");
+        let parsed = serde_json::to_value(Settings::parse(value.clone()).unwrap()).unwrap();
+        assert_eq!(parsed["density"], "comfortable");
+        assert_eq!(parsed["distance"], 1.5);
+        for density in ["compact", "comfortable", "spacious"] {
+            value["density"] = json!(density);
+            assert_eq!(
+                serde_json::to_value(Settings::parse(value.clone()).unwrap()).unwrap()["density"],
+                density
+            );
+        }
+        value["density"] = json!("invalid");
+        assert!(Settings::parse(value).is_err());
+    }
+    #[test]
+    fn appearance_preferences_migrate_and_validate() {
+        let mut value = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+        value.as_object_mut().unwrap().remove("fontScalePercent");
+        value.as_object_mut().unwrap().remove("reduceMotion");
+        let parsed = serde_json::to_value(Settings::parse(value.clone()).unwrap()).unwrap();
+        assert_eq!(parsed["fontScalePercent"], 100);
+        assert_eq!(parsed["reduceMotion"], false);
+        value["fontScalePercent"] = json!(120);
+        value["reduceMotion"] = json!(true);
+        assert!(Settings::parse(value.clone()).is_ok());
+        value["fontScalePercent"] = json!(99);
+        assert!(Settings::parse(value.clone()).is_err());
+        value["fontScalePercent"] = json!(131);
+        assert!(Settings::parse(value).is_err());
     }
     #[test]
     fn retired_screenshot_preset_keeps_saved_encoding_settings() {
