@@ -57,6 +57,7 @@ pub async fn execute(
     budget: &ResourceBudget,
     reserves: ResourceReserves,
     failure: &Mutex<Option<String>>,
+    comparison: Option<&mut crate::near_comparison::Comparison<'_>>,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
 ) -> Outcome<MixedReceipt, io::Error> {
     let name = job
@@ -80,6 +81,8 @@ pub async fn execute(
         }
         Ok(false) => (),
     }
+    let mut destination = job.destination.clone();
+    let comparing = comparison.is_some();
     let result = async {
         if control.is_cancelled() || cancel.load(Ordering::Acquire) {
             return Err(io::Error::new(
@@ -91,13 +94,14 @@ pub async fn execute(
             .destination
             .parent()
             .ok_or_else(|| io::Error::other("Output directory missing"))?;
-        let converted = pixel_conversion::still::convert(
+        let encode = |encoding: &pixel_conversion::PngEncoding| pixel_conversion::still::convert(
             &job,
             tools,
             encoding,
             cancel,
             timeout,
             |mut needed| {
+                needed.output_bytes = crate::near_comparison::output_budget(needed.output_bytes, comparing);
                 needed.memory_bytes = needed
                     .memory_bytes
                     .max(reserves.job_memory_mib() * 1024 * 1024);
@@ -118,7 +122,10 @@ pub async fn execute(
                     )
                 })
             },
-        )?;
+        );
+        let converted = crate::near_comparison::select(comparison, &mut destination, cancel,
+            encode(encoding)?, || encode(&crate::near_comparison::lossless(encoding)?))?;
+
         if control.is_cancelled() || cancel.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -129,7 +136,7 @@ pub async fn execute(
         let receipt = crate::output_commit::commit_png_with_policy(
             converted,
             &job.source,
-            &job.destination,
+            &destination,
             cancel,
             None,
             timestamps,
@@ -162,7 +169,7 @@ pub async fn execute(
     match result {
         Ok(receipt) => Outcome::Success {
             value: MixedReceipt::Still(Some(receipt)),
-            record: json!({"name":name,"status":"success","outputPath":job.destination,"encoding":if encoding.encoder().distance == 0.0 {"pixel-lossless"} else {"lossy-pixels"},"distance":encoding.encoder().distance,"effort":encoding.encoder().effort,"sourceColor":"sRGB (assumed)","message":"Converted rendered pixels only. Original retained."}),
+            record: json!({"name":name,"status":"success","outputPath":destination,"encoding":if encoding.encoder().distance == 0.0 {"pixel-lossless"} else {"lossy-pixels"},"distance":encoding.encoder().distance,"effort":encoding.encoder().effort,"sourceColor":"sRGB (assumed)","message":"Converted rendered pixels only. Original retained."}),
         },
         Err(error)
             if error.kind() == io::ErrorKind::Interrupted

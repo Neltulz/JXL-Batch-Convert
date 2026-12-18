@@ -360,19 +360,30 @@ pub(crate) fn base_with_review_and_avif_depth(
     Ok(output)
 }
 /// Plan the independently encoded pixel-lossless candidate.
-pub(crate) fn pixel_lossless_base(source: &Path, global: &Settings, per_file: Option<&EncodingOverride>, relative: &Path) -> io::Result<PathBuf> {
+pub(crate) fn pixel_lossless_base(source: &Path, global: &Settings, per_file: Option<&EncodingOverride>, relative: &Path,
+    color: Option<&Color>, avif_depth: Option<u8>) -> io::Result<PathBuf> {
     let mut value = serde_json::to_value(global).map_err(io::Error::other)?;
     value["distance"] = 0.into(); value["mathMode"] = "modular".into(); value["noise"] = false.into();
     value["outputBitDepth"] = "auto".into();
     value["alphaDistance"] = 0.into();
     value["keepInvisible"] = true.into();
+    let extension = source.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    // These specialized pipelines verify a fixed effort-4 lossless encoding.
+    let fixed_effort = matches!(extension.as_str(), "exr" | "avif");
+    if fixed_effort { value["effort"] = 4.into(); }
+    if !matches!(extension.as_str(), "png" | "jxl" | "jpg" | "jpeg" | "jpe" | "jfif")
+        && value["outputMode"] == "original" && value["existingAction"] != "rename-new"
+        && value["appendNames"] == false && value["outputPrefix"] == "" && value["outputSuffix"] == "" {
+        return Ok(source.with_extension("jxl"));
+    }
     let actual = Settings::parse(value).map_err(io::Error::other)?;
     let mut override_value = per_file.cloned();
     if let Some(override_value) = override_value.as_mut() {
         override_value.distance = Some(0.0);
+        if fixed_effort { override_value.effort = None; }
         override_value.output_bit_depth = None;
     }
-    base_with_relative(source, &actual, override_value.as_ref(), relative)
+    base_with_review_and_avif_depth(source, &actual, override_value.as_ref(), color, None, relative, avif_depth)
 }
 
 /// Build the filename for the actual cjxl lossless-JPEG transcode settings.

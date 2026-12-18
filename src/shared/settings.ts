@@ -103,6 +103,7 @@ export function applyPreset(settings: Settings, preset: Settings['preset']): Set
   return {
     ...next,
     forceVardct: true,
+    jpegFallback: preset === 'lossless' ? true : next.jpegFallback,
     noise: next.mathMode === 'modular' || preset === 'near-lossless' ? false : next.noise
   };
 }

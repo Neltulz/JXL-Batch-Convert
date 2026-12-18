@@ -51,6 +51,7 @@ pub async fn execute(
     budget: &ResourceBudget,
     reserves: ResourceReserves,
     failure: &Mutex<Option<String>>,
+    comparison: Option<&mut crate::near_comparison::Comparison<'_>>,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
 ) -> Outcome<MixedReceipt, io::Error> {
     let name = job
@@ -74,6 +75,8 @@ pub async fn execute(
         }
         Ok(false) => (),
     }
+    let mut destination = job.destination.clone();
+    let comparing = comparison.is_some();
     let result = async {
         if control.is_cancelled() || cancel.load(Ordering::Acquire) {
             return Err(io::Error::new(
@@ -88,7 +91,7 @@ pub async fn execute(
         let needed = JobResources {
             memory_bytes: 1024u64.max(reserves.job_memory_mib()) * 1024 * 1024,
             temporary_bytes: 160 * 1024 * 1024,
-            output_bytes: 40 * 1024 * 1024,
+            output_bytes: crate::near_comparison::output_budget(40 * 1024 * 1024, comparing),
         };
         let _reservation = budget.reserve(needed, cancel, |required, active| {
             crate::resource_monitor::probe_resources(
@@ -106,7 +109,7 @@ pub async fn execute(
                 reserves,
             )
         })?;
-        let converted = pixel_conversion::convert_tga(
+        let encode = |encoding: &pixel_conversion::PngEncoding| pixel_conversion::convert_tga(
             &job.source,
             output,
             &job.journal_dir,
@@ -122,13 +125,16 @@ pub async fn execute(
             &job.expected_identity,
             Some(40 * 1024 * 1024),
             encoding,
-        )?;
+        );
+        let converted = crate::near_comparison::select(comparison, &mut destination, cancel,
+            encode(encoding)?, || encode(&crate::near_comparison::lossless(encoding)?))?;
+
         drop(_reservation);
         let converted = converted.for_publication(cancel).await?;
         crate::output_commit::commit_tga(
             converted,
             &job.source,
-            &job.destination,
+            &destination,
             cancel,
             timestamps,
         )
@@ -153,7 +159,7 @@ pub async fn execute(
     match result {
         Ok(receipt) => Outcome::Success {
             value: MixedReceipt::Tga(Some(receipt)),
-            record: json!({"name":name,"status":"success","outputPath":job.destination,"encoding":if encoding.encoder().distance == 0.0 {"pixel-lossless"} else {"lossy-pixels"},"distance":encoding.encoder().distance,"effort":encoding.encoder().effort,"sourceColor":"sRGB (assumed)","message":"Original retained for review"}),
+            record: json!({"name":name,"status":"success","outputPath":destination,"encoding":if encoding.encoder().distance == 0.0 {"pixel-lossless"} else {"lossy-pixels"},"distance":encoding.encoder().distance,"effort":encoding.encoder().effort,"sourceColor":"sRGB (assumed)","message":"Original retained for review"}),
         },
         Err(error)
             if error.kind() == io::ErrorKind::Interrupted

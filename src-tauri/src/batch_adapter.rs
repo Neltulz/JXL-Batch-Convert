@@ -595,6 +595,7 @@ pub(crate) fn safe_unsupported_message(message: &str) -> Option<&str> {
         | "Staging requires an absolute local drive path"
         | "Temporary files could not be cleaned; review the Recovery tab."
         | "Re-encoded and lossless JPEG XL outputs were both larger than the original; original kept."
+        | "The lossless JPEG transcode was larger than the original; original kept."
         | "Some JPEG metadata may not be preserved; original kept."
         | "Review the existing checkpoint first"
         | "Choose an sRGB interpretation before converting JFIF"

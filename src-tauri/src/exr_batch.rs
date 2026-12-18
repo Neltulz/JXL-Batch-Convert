@@ -183,8 +183,9 @@ pub async fn execute_lossy(
     reserves: ResourceReserves,
     failure: &Mutex<Option<String>>,
     encoding: exr_rgb_executor::LossyExrEncoding,
+    comparison: Option<&mut crate::near_comparison::Comparison<'_>>,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
-) -> Outcome<Option<crate::output_commit::LossyExrReceipt>, io::Error> {
+) -> Outcome<crate::mixed_batch::MixedReceipt, io::Error> {
     let name = job
         .source
         .file_name()
@@ -194,7 +195,7 @@ pub async fn execute_lossy(
     match crate::output_collision::should_skip(&job.destination) {
         Ok(true) => {
             return Outcome::Skipped {
-                value: None,
+                value: crate::mixed_batch::MixedReceipt::LossyExr(None),
                 record: json!({"name":name,"status":"skipped","outputPath":job.destination,"message":"Output already exists"}),
             }
         }
@@ -257,6 +258,7 @@ pub async fn execute_lossy(
             encoding,
             timestamps,
             Some((source, _pin)),
+            comparison,
         ).await
     }.await;
     if result
@@ -277,8 +279,15 @@ pub async fn execute_lossy(
         )));
     }
     match result {
-        Ok(receipt) => Outcome::Success {
-            value: Some(receipt),
+        Ok(crate::near_comparison::Winner::Lossless(receipt)) => {
+            let destination = receipt.destination.clone();
+            Outcome::Success {
+                value: crate::mixed_batch::MixedReceipt::Exr(Some(receipt)),
+                record: json!({"name":name,"status":"success","outputPath":destination,"encoding":"pixel-lossless","distance":0,"effort":4,"outputBitDepth":"auto","sourceColor":"linear-sRGB"}),
+            }
+        }
+        Ok(crate::near_comparison::Winner::Near(receipt)) => Outcome::Success {
+            value: crate::mixed_batch::MixedReceipt::LossyExr(Some(receipt)),
             record: json!({"name":name,"status":"success","outputPath":job.destination,"encoding":"lossy-exr","distance":encoding.distance(),"effort":encoding.effort(),"outputBitDepth":32,"sourceColor":"linear-sRGB"}),
         },
         Err(error)

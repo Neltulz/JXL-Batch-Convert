@@ -188,6 +188,24 @@ struct Inspection {
     srgb_gray: bool,
 }
 
+/// Only image-only containers may pass through an integer PNG. An extra
+/// channel also has a "type:" field, but it is not a container box.
+pub(crate) fn jxl_can_use_reference_png(report: &str) -> bool {
+    if report.len() >= 64_000 || unique_field(report, "Have preview") != Some("0") {
+        return false;
+    }
+    let mut lines = report.lines().map(str::trim).filter(|s| !s.is_empty());
+    while let Some(line) = lines.next() {
+        if line == "Box:" {
+            match lines.next().and_then(|v| v.strip_prefix("type: ")) {
+                Some("\"JXL \"" | "\"ftyp\"" | "\"jxlc\"" | "\"jxlp\"" | "\"jxll\"") => (),
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 /// Accept a bounded, still sRGB JXL only when the inspector describes its layout.
 pub(crate) fn inspect_jxl_source(text: &str) -> Result<SourceInfo, &'static str> {
     let report = Inspection::parse(text);

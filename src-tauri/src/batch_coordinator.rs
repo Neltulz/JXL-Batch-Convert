@@ -412,6 +412,11 @@ impl BatchCoordinator {
                         use crate::original_protection_evidence::AutomaticReceipt;
                         let active = auto.as_ref().filter(|_| !summary.cancelled
                             && report.resource_error.is_none() && !cancel.load(Ordering::Acquire));
+                        // A comparison changes the result label only. Keep the format's original-action policy.
+                        let receipt = match receipt {
+                            MixedReceipt::PixelLosslessComparison(inner) => *inner,
+                            other => other,
+                        };
                         let receipt = match receipt {
                             MixedReceipt::Jpeg(value) => Ok(AutomaticReceipt::from(value)),
                             MixedReceipt::Png(Some(value)) | MixedReceipt::PngLosslessComparison(Some(value))
@@ -473,7 +478,7 @@ impl BatchCoordinator {
                                 }
                             }
                             Err(receipt) => match receipt {
-                                MixedReceipt::Jpeg(_) => unreachable!(),
+                                MixedReceipt::Jpeg(_) | MixedReceipt::PixelLosslessComparison(_) => unreachable!(),
                                 MixedReceipt::Skipped => continue,
                                 MixedReceipt::Png(value)
                                 | MixedReceipt::PngLosslessComparison(value)
@@ -815,9 +820,23 @@ fn record_result(
     let mut reason = None;
     let status = match result {
         JobResult::Success(Completed::Success(receipt)) => {
-            let lossless_won = matches!(receipt, MixedReceipt::PngLosslessComparison(_));
+            let lossless_won = matches!(receipt, MixedReceipt::PngLosslessComparison(_) | MixedReceipt::PixelLosslessComparison(_));
             let receipt = match receipt {
-                MixedReceipt::Skipped => None,
+                MixedReceipt::PixelLosslessComparison(inner) => inner.as_ref(),
+                other => other,
+            };
+            #[cfg(windows)]
+            let record_pixels = |summary: &mut BatchSummary, index, destination, input, output| {
+                let mut event = record_lossy(summary, index, destination, input, output);
+                if lossless_won {
+                    if let ProgressKind::FileResult { status, .. } = &mut event {
+                        *status = FileStatus::SucceededPixelLossless;
+                    }
+                }
+                event
+            };
+            let receipt = match receipt {
+                MixedReceipt::Skipped | MixedReceipt::PixelLosslessComparison(_) => None,
                 MixedReceipt::Png(value) | MixedReceipt::PngLosslessComparison(value) | MixedReceipt::Raster(value) => value.as_ref(),
                 MixedReceipt::Jpeg(value) => Some(value.commit()),
                 #[cfg(windows)]
@@ -825,7 +844,7 @@ fn record_result(
                 MixedReceipt::Iff(value) => value.as_ref(),
                 #[cfg(windows)]
                 MixedReceipt::Jxr(Some(value)) => {
-                    return record_lossy(
+                    return record_pixels(
                         summary,
                         index,
                         value.destination.clone(),
@@ -837,7 +856,7 @@ fn record_result(
                 MixedReceipt::Jxr(None) => None,
                 #[cfg(windows)]
                 MixedReceipt::Webp(Some(value)) => {
-                    return record_lossy(
+                    return record_pixels(
                         summary,
                         index,
                         value.destination.clone(),
@@ -849,7 +868,7 @@ fn record_result(
                 MixedReceipt::Webp(None) => None,
                 #[cfg(windows)]
                 MixedReceipt::Tga(Some(value)) => {
-                    return record_lossy(
+                    return record_pixels(
                         summary,
                         index,
                         value.destination.clone(),
@@ -861,11 +880,11 @@ fn record_result(
                 MixedReceipt::Tga(None) | MixedReceipt::Still(None) => None,
                 #[cfg(windows)]
                 MixedReceipt::Still(Some(value)) => {
-                    return record_lossy(summary, index, value.destination.clone(), value.source_bytes, value.output_bytes)
+                    return record_pixels(summary, index, value.destination.clone(), value.source_bytes, value.output_bytes)
                 }
                 #[cfg(windows)]
                 MixedReceipt::BmpPixel(Some(value)) => {
-                    return record_lossy(
+                    return record_pixels(
                         summary,
                         index,
                         value.destination.clone(),
@@ -877,7 +896,7 @@ fn record_result(
                 MixedReceipt::BmpPixel(None) => None,
                 #[cfg(windows)]
                 MixedReceipt::Gif(Some(value)) => {
-                    return record_lossy(
+                    return record_pixels(
                         summary,
                         index,
                         value.destination.clone(),
@@ -889,7 +908,7 @@ fn record_result(
                 MixedReceipt::Gif(None) => None,
                 #[cfg(windows)]
                 MixedReceipt::Tiff(Some(value)) => {
-                    return record_lossy(
+                    return record_pixels(
                         summary,
                         index,
                         value.destination.clone(),
@@ -901,7 +920,7 @@ fn record_result(
                 MixedReceipt::Tiff(None) => None,
                 #[cfg(windows)]
                 MixedReceipt::Heic(Some(value)) => {
-                    return record_lossy(
+                    return record_pixels(
                         summary,
                         index,
                         value.destination.clone(),
@@ -913,7 +932,7 @@ fn record_result(
                 MixedReceipt::Heic(None) => None,
                 #[cfg(windows)]
                 MixedReceipt::LossyExr(Some(value)) => {
-                    return record_lossy(
+                    return record_pixels(
                         summary,
                         index,
                         value.destination.clone(),
@@ -925,7 +944,7 @@ fn record_result(
                 MixedReceipt::LossyExr(None) => None,
                 #[cfg(windows)]
                 MixedReceipt::Avif(Some(value)) => {
-                    return record_lossy(
+                    return record_pixels(
                         summary,
                         index,
                         value.destination.clone(),
@@ -937,7 +956,7 @@ fn record_result(
                 MixedReceipt::Avif(None) => None,
                 #[cfg(windows)]
                 MixedReceipt::IffRgba16(Some(value)) => {
-                    return record_lossy(
+                    return record_pixels(
                         summary,
                         index,
                         value.destination.clone(),
@@ -949,7 +968,7 @@ fn record_result(
                 MixedReceipt::IffRgba16(None) => None,
                 #[cfg(windows)]
                 MixedReceipt::JpegFallback(Some(value)) => {
-                    let mut event = record_lossy(
+                    let mut event = record_pixels(
                         summary,
                         index,
                         value.destination.clone(),
@@ -969,7 +988,7 @@ fn record_result(
                 MixedReceipt::JpegFallback(None) => None,
                 #[cfg(windows)]
                 MixedReceipt::LossyJfif(Some(value)) => {
-                    let mut event = record_lossy(
+                    let mut event = record_pixels(
                         summary,
                         index,
                         value.destination.clone(),
@@ -1006,7 +1025,7 @@ fn record_result(
             summary.skipped += 1;
             #[cfg(windows)]
             if matches!(value, MixedReceipt::JpegFallback(None)) {
-                reason = Some("Re-encoded and lossless JPEG XL outputs were both larger than the original; original kept.".into());
+                reason = Some("The lossless JPEG transcode was larger than the original; original kept.".into());
             }
             FileStatus::Skipped
         }
@@ -1688,6 +1707,23 @@ mod tests {
             matches!(event,ProgressKind::FileResult {index:3,status:FileStatus::Succeeded,output_path:Some(ref value),input_bytes:Some(1000),output_bytes:Some(375),..} if *value==path)
         );
     }
+    #[cfg(windows)]
+    #[test]
+    fn comparison_reports_lossless_for_restricted_pixel_receipts() {
+        let mut summary = BatchSummary::default();
+        let receipt = MixedReceipt::Gif(Some(crate::output_commit::GifReceipt {
+            source_bytes: 1000, output_bytes: 375, destination: std::env::temp_dir().join("winner.jxl"),
+        }));
+        let result = JobResult::Success(Completed::Success(
+            MixedReceipt::PixelLosslessComparison(Box::new(receipt))
+        ));
+        let event = record_result(&mut summary, 3, &result);
+        assert!(matches!(event, ProgressKind::FileResult {
+            status: FileStatus::SucceededPixelLossless, input_bytes: Some(1000), output_bytes: Some(375), ..
+        }));
+        assert_eq!(summary.succeeded, 1);
+    }
+
     #[test]
     fn review_outcomes_remain_review_with_reason_and_issue() {
         let mut summary = BatchSummary::default();

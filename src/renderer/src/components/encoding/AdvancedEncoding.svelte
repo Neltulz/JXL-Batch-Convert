@@ -36,9 +36,10 @@
   const defaults = defaultSettings();
   const performanceDisabled = $derived(onlyJpegTranscode || noPerformanceInputs);
   function jpegMode(value: Settings): 'transcode' | 'fallback' | 'encode' {
+    if (value.preset === 'near-lossless' && value.compareNearLossless) return 'encode';
     return !value.forceVardct && value.outputBitDepth === 'auto'
       ? 'transcode'
-      : value.jpegFallback && value.outputBitDepth === 'auto' && value.distance > 0
+      : value.jpegFallback && value.outputBitDepth === 'auto' && (value.distance > 0 || value.preset === 'lossless')
         ? 'fallback'
         : 'encode';
   }
@@ -162,7 +163,9 @@
         jpegMode({
           ...defaults,
           outputBitDepth: settings.outputBitDepth,
-          distance: settings.distance
+          distance: settings.distance,
+          compareNearLossless: settings.compareNearLossless,
+          preset: settings.preset
         })
           ? () => update({ forceVardct: defaults.forceVardct, jpegFallback: defaults.jpegFallback })
           : undefined}
@@ -170,6 +173,7 @@
         {#snippet children(attributes)}<Select
             {...attributes}
             fitOptions
+            disabled={settings.preset === 'near-lossless' && settings.compareNearLossless}
             value={jpegMode(settings)}
             onchange={(event) =>
               update({
@@ -180,10 +184,11 @@
             <option value="transcode" disabled={settings.outputBitDepth !== 'auto'}>
               Lossless JPEG transcode
             </option>
-            <option value="encode">Re-encode pixels</option>
+            <option value="encode">{settings.preset === 'near-lossless' && settings.compareNearLossless
+              ? 'Compare both pixel encodes' : 'Re-encode pixels'}</option>
             <option
               value="fallback"
-              disabled={settings.outputBitDepth !== 'auto' || settings.distance === 0}
+              disabled={settings.outputBitDepth !== 'auto' || (settings.distance === 0 && settings.preset !== 'lossless')}
             >
               Re-encode with lossless fallback
             </option>

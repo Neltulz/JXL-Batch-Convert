@@ -428,7 +428,7 @@ pub(crate) async fn execute_job(
     failure: &Mutex<Option<String>>,
     retry: Option<RenameRetry<'_>>,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
-    comparison: Option<ComparisonPlan<'_>>,
+    mut comparison: Option<&mut crate::near_comparison::Comparison<'_>>,
 ) -> Outcome<Option<CommitReceipt>, io::Error> {
     let name = job
         .source
@@ -474,7 +474,8 @@ pub(crate) async fn execute_job(
         )
         .map_err(io::Error::other)?;
         estimate.output_bytes = estimate.output_bytes.max(1024 * 1024);
-        if comparison.is_some() { estimate.output_bytes = estimate.output_bytes.saturating_mul(2); }
+        let per_output = estimate.output_bytes;
+        estimate.output_bytes = crate::near_comparison::output_budget(per_output, comparison.is_some());
         let _reservation = budget.reserve(estimate, child_cancel, |needed, active| {
             if control.is_cancelled() {
                 return Err(io::Error::new(
@@ -484,10 +485,10 @@ pub(crate) async fn execute_job(
             }
             resource_monitor::probe_resources(directory, &job.journal_dir, needed, active, reserves)
         })?;
-        let stage = if is_jxl {
+        let encode = |encoding: &PngEncoding| if is_jxl {
             crate::pixel_conversion::convert_jxl_with_limit(&job.source, directory, &job.journal_dir,
                 Tools { encoder: tools.encoder, decoder: tools.decoder, inspector: tools.inspector },
-                child_cancel, timeout, &job.expected_identity, encoding, Some(estimate.output_bytes))?
+                child_cancel, timeout, &job.expected_identity, encoding, Some(per_output))
         } else { convert_png_with_limit(
             &job.source,
             directory,
@@ -501,53 +502,22 @@ pub(crate) async fn execute_job(
             timeout,
             Some(&job.expected_identity),
             encoding,
-            Some(estimate.output_bytes),
-        )? };
+            Some(per_output),
+        ) };
+        let stage = encode(encoding)?;
         if child_cancel.load(Ordering::Relaxed) || control.is_cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Batch cancelled",
-            ));
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Batch cancelled"));
         }
-        let mut winning_lossless = false;
         let mut destination = job.destination.clone();
-        let mut selected = stage;
-        if let Some(plan) = comparison.as_ref() {
-            let mut lossless_settings = encoding.encoder().clone();
-            lossless_settings.distance = 0.0;
-            lossless_settings.math_mode = "modular".into();
-            lossless_settings.noise = false;
-            lossless_settings.output_bit_depth = crate::encoder_arguments::OutputBitDepth::Auto;
-            lossless_settings.alpha_distance = 0.0;
-            lossless_settings.keep_invisible = true;
-            let lossless = PngEncoding::new(lossless_settings, encoding.threads())?.with_untagged_srgb(encoding.assumes_untagged_srgb());
-            let tools_for_candidate = Tools { encoder: tools.encoder, decoder: tools.decoder, inspector: tools.inspector };
-            let alternative = if is_jxl {
-                crate::pixel_conversion::convert_jxl_with_limit(&job.source, directory, &job.journal_dir,
-                    tools_for_candidate, child_cancel, timeout, &job.expected_identity, &lossless, Some(estimate.output_bytes / 2))?
-            } else {
-                convert_png_with_limit(&job.source, directory, &job.journal_dir,
-                    tools_for_candidate, child_cancel, timeout, Some(&job.expected_identity), &lossless, Some(estimate.output_bytes / 2))?
-            };
-            if alternative.output_bytes() <= selected.output_bytes() {
-                winning_lossless = true;
-                destination = plan.target.to_owned();
-                if destination != job.destination {
-                    if !plan.rename_new && crate::output_collision::should_skip(&destination)? {
-                        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "The lossless comparison output already exists."));
-                    }
-                    plan.checkpoint.revise_active_output(plan.id, &job.destination, &destination)?;
-                }
-                selected.discard()?;
-                selected = alternative;
-            } else {
-                alternative.discard()?;
-            }
-        }
+        let selected = crate::near_comparison::select(
+            comparison.as_deref_mut(), &mut destination, child_cancel, stage,
+            || encode(&crate::near_comparison::lossless(encoding)?),
+        )?;
+        let winning_lossless = comparison.as_ref().is_some_and(|c| c.won());
         drop(_reservation);
         let selected = selected.for_publication(child_cancel).await?;
         let receipt = if winning_lossless {
-            let plan = comparison.as_ref().expect("comparison exists");
+            let plan = &comparison.as_ref().expect("comparison exists").plan;
             let mut update = |old: &std::path::Path, new: &std::path::Path| {
                 plan.checkpoint.revise_active_output(plan.id, old, new)
             };

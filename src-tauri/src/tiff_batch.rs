@@ -52,6 +52,7 @@ pub async fn execute(
     budget: &ResourceBudget,
     reserves: ResourceReserves,
     failure: &Mutex<Option<String>>,
+    comparison: Option<&mut crate::near_comparison::Comparison<'_>>,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
 ) -> Outcome<MixedReceipt, io::Error> {
     let name = job
@@ -75,6 +76,8 @@ pub async fn execute(
         }
         Ok(false) => (),
     }
+    let mut destination = job.destination.clone();
+    let comparing = comparison.is_some();
     let result = async {
         if control.is_cancelled() || cancel.load(Ordering::Acquire) {
             return Err(io::Error::new(
@@ -89,7 +92,7 @@ pub async fn execute(
         let needed = JobResources {
             memory_bytes: 1024u64.max(reserves.job_memory_mib()) * 1024 * 1024,
             temporary_bytes: 160 * 1024 * 1024,
-            output_bytes: 40 * 1024 * 1024,
+            output_bytes: crate::near_comparison::output_budget(40 * 1024 * 1024, comparing),
         };
         let _reservation = budget.reserve(needed, cancel, |required, active| {
             crate::resource_monitor::probe_resources(
@@ -107,7 +110,7 @@ pub async fn execute(
                 reserves,
             )
         })?;
-        let converted = crate::tiff_conversion::convert(
+        let encode = |encoding: &pixel_conversion::PngEncoding| crate::tiff_conversion::convert(
             &job.source,
             &job.destination,
             &job.scratch_root,
@@ -119,7 +122,10 @@ pub async fn execute(
             encoding.assumes_untagged_srgb(),
             timeout,
             cancel,
-        )?;
+        );
+        let converted = crate::near_comparison::select(comparison, &mut destination, cancel,
+            encode(encoding)?, || encode(&crate::near_comparison::lossless(encoding)?))?;
+
         let has_icc = converted.has_icc;
         let has_ancillary = converted.has_ancillary;
         drop(_reservation);
@@ -127,7 +133,7 @@ pub async fn execute(
         let receipt = crate::output_commit::commit_tiff(
             converted,
             &job.source,
-            &job.destination,
+            &destination,
             cancel,
             timestamps,
         )?;
@@ -166,7 +172,7 @@ pub async fn execute(
             };
             Outcome::Success {
                 value: MixedReceipt::Tiff(Some(receipt)),
-                record: json!({"name":name,"status":"success","outputPath":job.destination,"encoding":if encoding.encoder().distance == 0.0 {"pixel-lossless"} else {"lossy-pixels"},"distance":encoding.encoder().distance,"effort":encoding.encoder().effort,"sourceColor":source_color,"outputBitDepth":depth,"message":message}),
+                record: json!({"name":name,"status":"success","outputPath":destination,"encoding":if encoding.encoder().distance == 0.0 {"pixel-lossless"} else {"lossy-pixels"},"distance":encoding.encoder().distance,"effort":encoding.encoder().effort,"sourceColor":source_color,"outputBitDepth":depth,"message":message}),
             }
         }
         Err(error)

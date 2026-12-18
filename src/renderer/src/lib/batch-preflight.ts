@@ -25,11 +25,11 @@ function originals(s: Settings): string[] {
   const lines = [{
     keep: 'Keep eligible originals in place.',
     move: `Move eligible originals to “${s.originalSubfolder}” under each input folder.`,
-    recycle: 'Send eligible originals to the Recycle Bin via staging. Restoring returns them to the staging folder.',
-    delete: 'Permanently delete eligible originals. This bypasses the Recycle Bin.'
+    recycle: 'Send eligible originals to the Recycle Bin. Restored files go to a separate folder beside the source.',
+    delete: 'Permanently delete eligible originals.'
   }[s.originalAction]];
   if (s.originalAction !== 'keep')
-    lines.push('Only verified, byte-reconstructable JPEGs and certain verified static RGB sRGB PNGs can qualify after conversion.');
+    lines.push('Only JPEGs that can be reconstructed exactly and certain static sRGB PNGs qualify after verification.');
   if (s.protectOriginals) {
     if (protectedAction === 'archive')
       lines.push(`Archive eligible protected files in ${s.protectedOriginalDestination === 'input' ? 'the input folder' : '“' + folder + '”'} and retain the originals.`);
@@ -37,7 +37,7 @@ function originals(s: Settings): string[] {
       lines.push(`Move eligible protected originals to “${folder}”.`);
     else lines.push('Keep protected originals in place for review.');
   }
-  if (s.keepOriginalIfNotSmaller) lines.push('Keep the original if the output is no smaller.');
+  if (s.keepOriginalIfNotSmaller) lines.push('Keep the original unless the output is smaller.');
   return lines;
 }
 
@@ -48,7 +48,7 @@ function output(s: Settings): string {
     skip: 'Skip existing outputs.', overwrite: 'Overwrite existing outputs.',
     'rename-old': 'Rename the existing output.', 'rename-new': 'Give the new output a different name if needed.'
   }[s.existingAction];
-  return `${folder}. ${collision ?? 'Choose a collision policy.'}`;
+  return `${folder}. ${collision ?? 'Choose how to handle existing outputs.'}`;
 }
 
 interface PreflightContext {
@@ -69,7 +69,7 @@ export function summarizeBatch(candidates: InputFile[], s: Settings, context: Pr
   let uninspected = 0, ready = 0, review = 0, unsupported = 0, excluded = 0;
   if (!encoderExists) blockers.add('Select an available encoder.');
   if (!['skip', 'rename-new', 'overwrite', 'rename-old'].includes(s.existingAction))
-    blockers.add('Choose a supported output collision action.');
+    blockers.add('Choose a supported action for existing outputs.');
   if (s.outputMode === 'specific' && !s.outputDir.trim()) blockers.add('Choose an output folder.');
   if (s.noise && (s.mathMode !== 'vardct' || s.distance <= 0 || s.noiseIso <= 0))
     blockers.add('Photon noise needs VarDCT, a distance above 0, and an ISO above 0.');
@@ -86,7 +86,7 @@ export function summarizeBatch(candidates: InputFile[], s: Settings, context: Pr
     if (uncertainResult(file)) {
       excluded++;
       review++;
-      issues.push({ path: file.path, category: 'Needs review', reason: 'Output publication is uncertain. Review saved records in Recovery and inspect the output before retrying.' });
+      issues.push({ path: file.path, category: 'Needs review', reason: 'This file will be skipped. Check its output in Recovery before retrying.' });
       continue;
     }
     const details = inspected.get(file);
@@ -100,7 +100,7 @@ export function summarizeBatch(candidates: InputFile[], s: Settings, context: Pr
     const conflict = blocked ?? formatIssue(file, s, details);
     const previous = ['needs-review', 'error'].includes(statuses[file.id])
       ? result?.message || 'Check the previous result before retrying.' : undefined;
-    const inspection = details?.metadataError ? 'Source inspection unavailable. ' + details.metadataError : undefined;
+    const inspection = details?.metadataError ? 'Could not read file details. ' + details.metadataError : undefined;
     const reason = [inspection, sourceIssue(file, s, details) ?? previous].filter(Boolean).join(' ');
     if (conflict) {
       unsupported++;
@@ -115,7 +115,7 @@ export function summarizeBatch(candidates: InputFile[], s: Settings, context: Pr
       issues.push({ path: file.path, category: 'Needs review', reason });
     } else ready++;
   }
-  if (excluded === candidates.length) blockers.add('Inspect uncertain outputs in Recovery before retrying these files.');
+  if (excluded === candidates.length) blockers.add('Check these files’ outputs in Recovery before retrying.');
   if (candidates.length - excluded > 10000) blockers.add('Reduce the batch to 10,000 files or fewer.');
   const missing: string[] = [];
   if (capabilities?.encoderPath === s.cjxlPath) {
@@ -132,7 +132,7 @@ export function summarizeBatch(candidates: InputFile[], s: Settings, context: Pr
     check(s.outputBitDepth !== 'auto', '--override_bitdepth', 'output bit depth');
   }
   const encoderWarning = missing.length
-    ? 'The encoder does not advertise ' + missing.join(', ') + '. Files using these options may fail. Reset unsupported options in Encoding or select another encoder.'
+    ? 'Encoder support is unconfirmed for ' + missing.join(', ') + '. Reset these options in Encoding or select another encoder.'
     : undefined;
   return {
     ready, uninspected, review, unsupported, excluded, issues: conflicts.concat(issues), encoderWarning,

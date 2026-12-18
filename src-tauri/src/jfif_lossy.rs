@@ -1,4 +1,4 @@
-//! Private lossy JFIF experiment: metadata and decode checks, not pixel equality.
+//! JPEG pixel re-encoding with metadata checks and streamed RGB verification for comparison.
 //! The returned stage is not a publication or original-action capability.
 use crate::{
     encoder_arguments::{encoder_arguments, EncoderSettings, OutputBitDepth},
@@ -30,6 +30,7 @@ pub struct LossyJfifStage {
     verified: VerifiedStage,
     source: SourceSnapshot,
     ancillary_metadata: bool,
+    pixel_lossless: bool,
     _source_pin: crate::source_identity::ReadPin,
     _stage_pin: crate::source_identity::ReadPin,
 }
@@ -52,6 +53,7 @@ pub(crate) async fn execute(
     failure: &std::sync::Mutex<Option<String>>,
     retry: Option<crate::output_commit::RenameRetry<'_>>,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
+    comparison: Option<&mut crate::near_comparison::Comparison<'_>>,
     fallback: Option<FallbackPlan<'_>>,
 ) -> crate::checkpointed_batch::Outcome<crate::mixed_batch::MixedReceipt, io::Error> {
     use crate::checkpointed_batch::Outcome;
@@ -104,7 +106,8 @@ pub(crate) async fn execute(
             .destination
             .parent()
             .ok_or_else(|| io::Error::other("Output directory missing"))?;
-        let stage = convert_inner(
+        let comparing = comparison.is_some();
+        let encode = |settings: &EncoderSettings| convert_inner(
             &job.source,
             directory,
             &job.journal_dir,
@@ -115,14 +118,40 @@ pub(crate) async fn execute(
             },
             reference_decoder,
             true,
-            encoding,
+            settings,
             budget,
             reserves,
             timeout,
             cancel,
             &job.expected_identity,
-        )?;
+            comparing,
+        );
+        let stage = encode(encoding)?;
         ancillary_metadata = stage.ancillary_metadata;
+        let stage = if let Some(comparison) = comparison {
+            let candidate = || {
+                let mut exact = encoding.clone();
+                exact.distance = 0.0;
+                exact.math_mode = "modular".into();
+                exact.output_bit_depth = OutputBitDepth::Auto;
+                exact.noise = false;
+                encode(&exact)
+            };
+            match comparison.choose(stage, candidate, &job.destination, cancel)? {
+                crate::near_comparison::Winner::Near(stage) => stage,
+                crate::near_comparison::Winner::Lossless(stage) => {
+                    let plan = &comparison.plan;
+                    let mut update = |old: &Path, new: &Path| plan.checkpoint.revise_active_output(plan.id, old, new);
+                    let retry = if plan.rename_new { Some(crate::output_commit::RenameRetry {
+                        base: plan.base, checkpoint_update: &mut update,
+                    }) } else { None };
+                    drop((_pin, snapshot));
+                    let receipt = crate::output_commit::commit_lossy_jfif_with_policy(
+                        stage.for_publication(cancel).await?, &job.source, plan.target, cancel, retry, timestamps)?;
+                    return Ok(crate::mixed_batch::MixedReceipt::LossyJfif(Some(receipt)));
+                }
+            }
+        } else { stage };
         if let Some(plan) = fallback.filter(|_| matches!(encoding.output_bit_depth, OutputBitDepth::Auto)
             && stage.verified.identity().size > stage.source.identity.size) {
             let destination = crate::mixed_output_plan::choose(
@@ -298,10 +327,19 @@ pub(crate) async fn execute(
         },
     }
 }
+impl crate::near_comparison::Candidate for LossyJfifStage {
+    fn bytes(&self) -> u64 { self.verified.identity().size }
+    fn discard_candidate(self) -> io::Result<()> {
+        let Self { stage, verified, _stage_pin, .. } = self;
+        drop(_stage_pin);
+        crate::near_comparison::discard(stage, verified)
+    }
+}
 impl LossyJfifStage {
+    pub(crate) fn pixel_lossless(&self) -> bool { self.pixel_lossless }
     pub(crate) fn has_ancillary_metadata(&self) -> bool { self.ancillary_metadata }
     pub(crate) async fn for_publication(self, cancel: &AtomicBool) -> io::Result<Self> {
-        let Self {stage, verified, source, ancillary_metadata, _source_pin, _stage_pin, } = self;
+        let Self {stage, verified, source, ancillary_metadata, pixel_lossless, _source_pin, _stage_pin, } = self;
         drop((_source_pin, _stage_pin));
         let (stage, verified, source) = crate::publication_phase::Detached::new(stage, verified, source).resume(cancel).await?;
         let _source_pin = source.pin_read_only(cancel)?;
@@ -310,7 +348,7 @@ impl LossyJfifStage {
             return Err(io::Error::other("JXL stage changed before it could be pinned"));
         }
         let _stage_pin = stage_snapshot.pin_read_only(cancel)?;
-        Ok(Self {stage, verified, source, ancillary_metadata, _source_pin, _stage_pin, })
+        Ok(Self {stage, verified, source, ancillary_metadata, pixel_lossless, _source_pin, _stage_pin, })
     }
 
     pub fn path(&self) -> &Path {
@@ -336,6 +374,7 @@ impl LossyJfifStage {
             verified,
             source,
             ancillary_metadata: _,
+            pixel_lossless: _,
             _source_pin,
             _stage_pin,
         } = self;
@@ -357,6 +396,7 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
 struct SampleSink<'a> {
     header: &'a [u8],
     samples: u64,
+    digest: Option<sha2::Sha256>,
 }
 impl io::Write for SampleSink<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -367,6 +407,9 @@ impl io::Write for SampleSink<'_> {
             ));
         }
         self.header = &self.header[count..];
+        if let Some(digest) = &mut self.digest {
+            sha2::Digest::update(digest, &bytes[count..]);
+        }
         self.samples += (bytes.len() - count) as u64;
         Ok(bytes.len())
     }
@@ -375,11 +418,11 @@ impl io::Write for SampleSink<'_> {
     }
 }
 impl SampleSink<'_> {
-    fn finish(self, expected: u64) -> io::Result<()> {
+    fn finish(self, expected: u64) -> io::Result<Option<[u8; 32]>> {
         if !self.header.is_empty() || self.samples != expected {
             return Err(bad("Unexpected decoded JPEG sample count"));
         }
-        Ok(())
+        Ok(self.digest.map(|hash| sha2::Digest::finalize(hash).into()))
     }
 }
 
@@ -426,6 +469,7 @@ pub fn convert(
                 timeout,
                 child,
                 expected,
+                false,
             )
         },
     )
@@ -443,7 +487,10 @@ fn convert_inner(
     timeout: Duration,
     cancel: &AtomicBool,
     expected: &SourceIdentity,
+    comparing: bool,
 ) -> io::Result<LossyJfifStage> {
+    let pixel_lossless = comparing && encoding.distance == 0.0 && encoding.math_mode == "modular"
+        && matches!(encoding.output_bit_depth, OutputBitDepth::Auto) && encoding.force_vardct && !encoding.noise;
     if !explicit_srgb
         || !source.is_absolute()
         || !destination_dir.is_absolute()
@@ -456,9 +503,8 @@ fn convert_inner(
         ]
         .iter()
         .all(|p| p.is_absolute())
-        || !(0.1..=5.0).contains(&encoding.distance)
         || !(1..=9).contains(&encoding.effort)
-        || encoding.math_mode != "vardct"
+        || (!pixel_lossless && (!(0.1..=5.0).contains(&encoding.distance) || encoding.math_mode != "vardct"))
         || (!encoding.force_vardct && matches!(encoding.output_bit_depth, OutputBitDepth::Auto))
         || timeout.is_zero()
     {
@@ -487,7 +533,7 @@ fn convert_inner(
     let estimate = JobResources {
         memory_bytes: (768u64.max(reserves.job_memory_mib()) * 1024 * 1024).max(pixels * 64),
         temporary_bytes: 0,
-        output_bytes: LIMIT as u64,
+        output_bytes: crate::near_comparison::output_budget(LIMIT as u64, comparing),
     };
     let _reservation = budget.reserve(estimate, cancel, |needed, active| {
         probe_resources(destination_dir, journal, needed, active, reserves)
@@ -513,6 +559,7 @@ fn convert_inner(
     let mut rgb = SampleSink {
         header: &[],
         samples: 0,
+        digest: pixel_lossless.then(sha2::Sha256::new),
     };
     crate::stage_process::run_to_sink_limited(
         reference_decoder,
@@ -544,7 +591,7 @@ fn convert_inner(
         estimate.memory_bytes as usize,
     )
     .map_err(io::Error::other)?;
-    rgb.finish(samples)?;
+    let reference_digest = rgb.finish(samples)?;
     snapshot.assert_unchanged(cancel)?;
     let stage = crate::batch_staging::create_jxl(destination_dir, journal)?;
     let args = encoder_arguments(source, Path::new("-"), encoding, 1, false)
@@ -653,17 +700,20 @@ fn convert_inner(
     let mut decoded = SampleSink {
         header: header.as_bytes(),
         samples: 0,
+        digest: pixel_lossless.then(sha2::Sha256::new),
     };
+    let mut decode_args = vec![
+        stage.path().as_os_str().into(), "-".into(), "--output_format=ppm".into(),
+        format!("--bits_per_sample={output_depth}").into(), "--num_threads=1".into(),
+    ];
+    // The embedded ICC has already been matched byte-for-byte. Converting it
+    // again would alter the RGB values used for the independent exact check.
+    if !pixel_lossless || photo.icc.is_none() {
+        decode_args.push("--color_space=RGB_D65_SRG_Rel_SRG".into());
+    }
     crate::stage_process::run_to_sink_limited(
         tools.decoder,
-        &[
-            stage.path().as_os_str().into(),
-            "-".into(),
-            "--output_format=ppm".into(),
-            format!("--bits_per_sample={output_depth}").into(),
-            "--color_space=RGB_D65_SRG_Rel_SRG".into(),
-            "--num_threads=1".into(),
-        ],
+        &decode_args,
         &mut decoded,
         decoded_bytes + header.len() as u64,
         cancel,
@@ -671,7 +721,9 @@ fn convert_inner(
         estimate.memory_bytes as usize,
     )
     .map_err(io::Error::other)?;
-    decoded.finish(decoded_bytes)?;
+    if decoded.finish(decoded_bytes)? != reference_digest {
+        return Err(bad("JPEG XL pixels differ from the independently decoded JPEG"));
+    }
     snapshot.assert_unchanged(cancel)?;
     output.assert_unchanged(cancel)?;
     verified.assert_unchanged(cancel)?;
@@ -680,6 +732,7 @@ fn convert_inner(
         verified,
         source: snapshot,
         ancillary_metadata: photo.ancillary_metadata,
+        pixel_lossless,
         _source_pin: source_pin,
         _stage_pin: stage_pin,
     })
@@ -733,7 +786,7 @@ mod tests {
             let id = job.id.clone();
             execute(job, &control, &cancel, &tools, Duration::from_secs(120), &standard_encoding(1.5, 5), &budget, ResourceReserves::default(), &failure, None,
                 Some(crate::output_times::TimestampPolicy {helper:&helper, creation:true, modified:true, timeout:Duration::from_secs(60)}),
-                Some(FallbackPlan {base:&base, checkpoint:&checkpoint, id:&id, rename_new:true})).await
+                None, Some(FallbackPlan {base:&base, checkpoint:&checkpoint, id:&id, rename_new:true})).await
         };
         let mut saw_barrier = false;
         let report = checkpointed_batch::run_phased_observed(items, 4, &control, &checkpoint,
@@ -790,7 +843,7 @@ mod tests {
             &BatchControl::new(), &cancel, &Tools { encoder:&bin.join("cjxl.exe"), decoder:&bin.join("djxl.exe"), inspector:&bin.join("jxlinfo.exe") }, Duration::from_secs(120), &standard_encoding(1.5, 5),
             &ResourceBudget::default(), ResourceReserves::default(), &std::sync::Mutex::new(None), None,
             Some(crate::output_times::TimestampPolicy { helper:&bin.join("remove-original.exe"), creation:true, modified:true, timeout:Duration::from_secs(60) }),
-            Some(FallbackPlan { base:&fallback, checkpoint:&checkpoint, id:&id, rename_new:true }),
+            None, Some(FallbackPlan { base:&fallback, checkpoint:&checkpoint, id:&id, rename_new:true }),
         )));
         let output = match outcome {
             Outcome::Success { value:MixedReceipt::JpegFallback(Some(receipt)), .. } => {
@@ -909,7 +962,7 @@ mod tests {
             &source, &root, &root.join("journal"),
             Tools { encoder: &encoder, decoder: &decoder, inspector: &inspector },
             &magick, true, &advanced, &ResourceBudget::default(),
-            ResourceReserves::new(64, 128).unwrap(), timeout, &cancel, &id,
+            ResourceReserves::new(64, 128).unwrap(), timeout, &cancel, &id, false,
         ).unwrap();
         stage.assert_unchanged(&cancel).unwrap();
         let stage_path = stage.path().to_owned();

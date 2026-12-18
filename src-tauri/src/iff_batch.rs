@@ -182,10 +182,12 @@ pub async fn execute(
     control: &BatchControl,
     cancel: &AtomicBool,
     tools: &pixel_conversion::Tools<'_>,
+    encoding: &pixel_conversion::PngEncoding,
     timeout: Duration,
     budget: &ResourceBudget,
     reserves: ResourceReserves,
     failure: &Mutex<Option<String>>,
+    mut comparison: Option<&mut crate::near_comparison::Comparison<'_>>,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
 ) -> Outcome<MixedReceipt, io::Error> {
     let name = job
@@ -238,6 +240,8 @@ pub async fn execute(
             cancel,
             timestamps,
             Some((source, _pin)),
+            Some(encoding),
+            comparison.as_deref_mut(),
         ).await
     }.await;
     if result
@@ -258,10 +262,10 @@ pub async fn execute(
         )));
     }
     match result {
-        Ok(receipt) => Outcome::Success {
+        Ok(receipt) => { let destination = receipt.destination.clone(); Outcome::Success {
             value: MixedReceipt::Iff(Some(receipt)),
-            record: json!({"name":name,"status":"success","outputPath":job.destination,"encoding":"pixel-lossless","distance":0,"effort":4,"outputBitDepth":"auto","sourceColor":"sRGB"}),
-        },
+            record: json!({"name":name,"status":"success","outputPath":destination,"encoding":if encoding.encoder().distance == 0.0 || comparison.as_ref().is_some_and(|v| v.won()) {"pixel-lossless"} else {"lossy-pixels"},"distance":if comparison.as_ref().is_some_and(|v| v.won()) { 0.0 } else { encoding.encoder().distance },"effort":encoding.encoder().effort,"outputBitDepth":"auto","sourceColor":"sRGB","message":"Original retained for review"}),
+        } },
         Err(error)
             if error.kind() == io::ErrorKind::Interrupted
                 || control.is_cancelled()
@@ -284,10 +288,12 @@ pub async fn execute(
     _: &BatchControl,
     _: &AtomicBool,
     _: &pixel_conversion::Tools<'_>,
+    _: &pixel_conversion::PngEncoding,
     _: Duration,
     _: &ResourceBudget,
     _: ResourceReserves,
     _: &Mutex<Option<String>>,
+    _: Option<&mut crate::near_comparison::Comparison<'_>>,
     _: Option<crate::output_times::TimestampPolicy<'_>>,
 ) -> Outcome<MixedReceipt, io::Error> {
     review(job, "IFF conversion requires Windows", None)

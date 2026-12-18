@@ -269,7 +269,7 @@
                   title="Near-lossless comparison"
                   help={{
                     heading: 'Compare output file sizes',
-                    text: 'With this option on, the Near lossless preset encodes each file twice, once near lossless and once pixel lossless. It keeps the smaller file and chooses pixel lossless if the sizes match. This takes extra time and temporary disk space. This option currently supports PNG and JXL files only.',
+                    text: 'With this option on, the Near lossless preset encodes each file twice, once near lossless and once pixel lossless. It keeps the smaller file and chooses pixel lossless if the sizes match. This takes extra time and temporary disk space. JPEG comparison uses decoded pixels and skips the JPEG reconstruction fallback. IFF comparison supports RGB8, not RGBA16. Source format and verification limits still apply.',
                     footer: 'Recommended: on.',
                     tone: 'positive'
                   }}

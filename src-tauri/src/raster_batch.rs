@@ -66,6 +66,7 @@ pub async fn execute(
     cancel: &AtomicBool,
     tools: &Tools<'_>,
     timeout: Duration,
+    effort: u8,
     budget: &ResourceBudget,
     reserves: ResourceReserves,
     failure: &Mutex<Option<String>>,
@@ -196,6 +197,7 @@ pub async fn execute(
                     cancel,
                     timeout,
                     &job.expected_identity,
+                    effort,
                     Some(estimate.output_bytes),
                 )?
             }

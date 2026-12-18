@@ -36,6 +36,7 @@ pub async fn execute(
     budget: &ResourceBudget,
     reserves: ResourceReserves,
     failure: &Mutex<Option<String>>,
+    comparison: Option<&mut crate::near_comparison::Comparison<'_>>,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
 ) -> Outcome<Option<AvifReceipt>, io::Error> {
     let name = job
@@ -73,6 +74,7 @@ pub async fn execute(
         reserves,
         timeout,
         cancel,
+        comparison,
         timestamps,
     ).await;
     if result

@@ -50,6 +50,7 @@ pub async fn execute(
     budget: &ResourceBudget,
     reserves: ResourceReserves,
     failure: &Mutex<Option<String>>,
+    comparison: Option<&mut crate::near_comparison::Comparison<'_>>,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
 ) -> Outcome<MixedReceipt, io::Error> {
     let name = job
@@ -73,6 +74,8 @@ pub async fn execute(
         }
         Ok(false) => (),
     }
+    let mut destination = job.destination.clone();
+    let comparing = comparison.is_some();
     let result = async {
         if control.is_cancelled() || cancel.load(Ordering::Acquire) {
             return Err(io::Error::new(
@@ -87,7 +90,7 @@ pub async fn execute(
         let needed = JobResources {
             memory_bytes: 1536u64.max(reserves.job_memory_mib()) * 1024 * 1024,
             temporary_bytes: 40 * 1024 * 1024,
-            output_bytes: 40 * 1024 * 1024,
+            output_bytes: crate::near_comparison::output_budget(40 * 1024 * 1024, comparing),
         };
         let _reservation = budget.reserve(needed, cancel, |required, active| {
             crate::resource_monitor::probe_resources(
@@ -126,7 +129,7 @@ pub async fn execute(
             .parent()
             .ok_or_else(|| io::Error::other("JPEG XR helper directory unavailable"))?
             .join("jxr-icc.exe");
-        let converted = if embedded_icc {
+        let encode = |encoding| if embedded_icc {
             crate::jxr_sdr_conversion::convert_profiled(
                 &job.source,
                 output,
@@ -140,7 +143,7 @@ pub async fn execute(
                 encoding,
                 cancel,
                 timeout.min(Duration::from_secs(120)),
-            )?
+            )
         } else {
             crate::jxr_sdr_conversion::convert(
                 &job.source,
@@ -156,8 +159,10 @@ pub async fn execute(
                 encoding,
                 cancel,
                 timeout.min(Duration::from_secs(120)),
-            )?
+            )
         };
+        let converted = crate::near_comparison::select(comparison, &mut destination, cancel,
+            encode(encoding)?, || encode(encoding.pixel_lossless()))?;
         pin.assert_unchanged(cancel)?;
         drop(_reservation);
         drop((pin, snapshot));
@@ -165,7 +170,7 @@ pub async fn execute(
         let receipt = crate::output_commit::commit_jxr_sdr_with_times(
             converted,
             &job.source,
-            &job.destination,
+            &destination,
             cancel,
             timestamps,
         )?;
@@ -191,7 +196,7 @@ pub async fn execute(
     match result {
         Ok((receipt, embedded_icc)) => Outcome::Success {
             value: MixedReceipt::Jxr(Some(receipt)),
-            record: json!({"name":name,"status":"success","outputPath":job.destination,"encoding":if encoding.lossless() { "pixel-lossless" } else { "lossy-pixels" },"distance":encoding.distance(),"effort":encoding.effort(),"outputBitDepth":8,"sourceColor":if embedded_icc {"embedded ICC"} else {"sRGB (assumed)"},"message":"Original retained for review"}),
+            record: json!({"name":name,"status":"success","outputPath":destination,"encoding":if encoding.lossless() { "pixel-lossless" } else { "lossy-pixels" },"distance":encoding.distance(),"effort":encoding.effort(),"outputBitDepth":8,"sourceColor":if embedded_icc {"embedded ICC"} else {"sRGB (assumed)"},"message":"Original retained for review"}),
         },
         Err(error)
             if error.kind() == io::ErrorKind::Interrupted

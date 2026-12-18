@@ -19,26 +19,20 @@
       <div class="counts">
         <span><strong>{plan.ready}</strong> No known issues</span>
         <span><strong>{plan.review}</strong> Needs review</span>
-        <span><strong>{plan.unsupported}</strong> Unsupported format or settings</span>
+        <span><strong>{plan.unsupported}</strong> Unsupported</span>
       </div>
-      <p>Estimate for {total} selected {total === 1 ? 'file' : 'files'} based on settings and available details. The backend still checks file contents, permissions, output paths and recovery records. Unresolved journals or checkpoints can block the entire batch.</p>
-      {#if plan.uninspected}<p>Source details not yet inspected for {plan.uninspected} of {total}.</p>{/if}
+      <p>Additional checks run when conversion starts.</p>
+      {#if plan.uninspected}<p>File details unchecked for {plan.uninspected} of {total}.</p>{/if}
       <div>
         <strong>Originals</strong>
         {#each plan.originals as line}<p>{line}</p>{/each}
       </div>
       <p><strong>Output</strong> · {plan.output}</p>
       {#if plan.encoderWarning}<p class="warning">{plan.encoderWarning}</p>{/if}
-      {#if plan.checkingPublication}<p role="status">Checking output publication journals and checkpoints…</p>{/if}
+      {#if plan.checkingPublication}<p role="status">Checking for unresolved outputs…</p>{/if}
       {#each plan.blockers as blocker}<strong class="warning">{blocker}</strong>{/each}
-      {#if !plan.blockers.length && !plan.checkingPublication}
-        <p>Continue requests conversion of {total} {total === 1 ? 'file' : 'files'}.
-          {#if plan.unsupported || plan.review}
-            {#if plan.unsupported}Unsupported files will be submitted and can fail individually.{/if}
-            {#if plan.review}Files needing source review may return for review.{/if}
-            Cancel to adjust settings or review the queue.
-          {/if}
-        </p>
+      {#if plan.unsupported && !plan.blockers.length && !plan.checkingPublication}
+        <p>Unsupported files may fail if you continue.</p>
       {/if}
       {#if plan.issues.length}
         {#if plan.issues.length > pageSize}

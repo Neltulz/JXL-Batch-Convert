@@ -467,8 +467,8 @@ export class AppController {
     if (this.preflight !== pending) return;
     if (blocked !== false) {
       preview.blockers.push(blocked === true
-        ? 'An output publication may be incomplete or its records cannot be verified. This blocks all batches, including retries. Inspect retained publication journals and checkpoints in Recovery before retrying.'
-        : 'Could not check output publication journals and checkpoints. Cancel and try again before starting or retrying a batch.');
+        ? 'Check Recovery for unfinished or unverified outputs before starting or retrying any batch.'
+        : 'Could not check for unresolved outputs. Cancel and try again.');
     }
     this.preflight = preview;
   }
@@ -504,7 +504,7 @@ export class AppController {
     this.sessionPendingIds = files.map((file) => file.id);
     this.cancelling = false;
     this.addLog('info', `Preparing batch: checking ${files.length} files.`);
-    if (s.preset === 'near-lossless' && s.compareNearLossless) this.addLog('info', 'Each file will be encoded twice; the smaller near-lossless or pixel-lossless result will be kept.');
+    if (s.preset === 'near-lossless' && s.compareNearLossless) this.addLog('info', 'Each eligible file will be encoded twice. The smaller output wins, with pixel lossless preferred on ties.');
     if (files.some((file) => /\.png$/i.test(file.path))) {
       this.addLog('warning', 'PNG text and resolution metadata may not be preserved in the JXL. Protected-original settings apply.');
     }

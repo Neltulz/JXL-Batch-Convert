@@ -1,7 +1,7 @@
 use super::*;
 use std::{collections::HashMap, fs};
 
-fn fixture(indices: &[u8]) -> Vec<u8> {
+pub(super) fn fixture(indices: &[u8]) -> Vec<u8> {
     let mut data = b"GIF89a".to_vec();
     data.extend_from_slice(&[2, 0, 1, 0, 0x80, 0, 0]);
     data.extend_from_slice(&[255, 0, 0, 0, 0, 255]);

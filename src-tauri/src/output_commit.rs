@@ -831,6 +831,7 @@ pub(crate) fn commit_iff_rgb(
     converted: crate::iff_rgb_executor::IffConvertedStage,
     source: &Path,
     destination: &Path,
+    lossy: bool,
     cancel: &AtomicBool,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
 ) -> io::Result<CommitReceipt> {
@@ -839,7 +840,7 @@ pub(crate) fn commit_iff_rgb(
         source,
         destination,
         cancel,
-        None,
+        lossy.then_some(EncodingEvidence::LossyPixels),
         |_| Ok(()),
     )
 }
@@ -862,6 +863,7 @@ pub(crate) fn commit_lossy_jfif_with_policy(
     retry: Option<RenameRetry<'_>>,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
 ) -> io::Result<LossyJfifReceipt> {
+    let evidence = (!converted.pixel_lossless()).then_some(EncodingEvidence::LossyPixels);
     let ancillary_metadata = converted.has_ancillary_metadata();
     let (parts, _source_pin) = converted.into_commit_parts();
     let receipt = commit_parts_with_retry(
@@ -869,7 +871,7 @@ pub(crate) fn commit_lossy_jfif_with_policy(
         source,
         destination,
         cancel,
-        Some(EncodingEvidence::LossyPixels),
+        evidence,
         retry,
         |_| Ok(()),
     )?;

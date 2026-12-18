@@ -36,6 +36,7 @@ it('reviews a mixed queue before submission and cancels without changing prior r
   expect(root.textContent).toContain('Review the EXR channels');
   expect(root.textContent).toContain('Cannot convert .apng');
   expect(root.textContent).toContain('Keep all originals');
+  expect(root.textContent).toContain('Unsupported files may fail if you continue.');
   expect(model.running).toBe(false);
   expect(startBatch).not.toHaveBeenCalled();
   flushSync(() => button('Cancel').click());
@@ -53,7 +54,7 @@ it('reviews a mixed queue before submission and cancels without changing prior r
 });
 
 it.each<[string, Partial<Settings>, string]>([
-  ['a.jpg', { preset: 'near-lossless' }, 'comparison'],
+  ['a.jpg', { preset: 'near-lossless', forceVardct: false }, 'comparison'],
   ['a.gif', { noise: true }, 'photon noise'],
   ['a.jpe', { noise: true, forceVardct: false }, 'pixel re-encoding'],
   ['a.wdp', {}, 'JPEG XR'],
@@ -92,11 +93,12 @@ it('does not submit changed settings or a changed selection after confirmation',
   expect(startBatch).not.toHaveBeenCalled();
 });
 
-it('explains protection, size checks, and recycle staging without guaranteeing eligibility', () => {
+it('explains eligibility, where recycled files are restored, and when the original is kept', () => {
   const { model } = batch(['a.jpg'], { originalAction: 'recycle', protectedOriginalAction: 'archive' });
   model.start();
   const message = model.preflight!.originals.join(' ');
-  for (const phrase of ['staging folder', 'verified', 'retain the originals', 'no smaller']) expect(message).toContain(phrase);
+  for (const phrase of ['separate folder beside the source', 'qualify after verification', 'retain the originals', 'unless the output is smaller'])
+    expect(message).toContain(phrase);
 });
 
 it('blocks unsafe policies for known recovered files without changing them', async () => {
@@ -194,8 +196,8 @@ it('distinguishes a failed source inspection from a file not yet inspected', () 
   model.start();
   const root = render(BatchPreflightDialog, { model });
   expect(model.preflight).toMatchObject({ review: 1, uninspected: 1, ready: 1, blockers: [] });
-  expect(root.textContent).toContain('Source inspection unavailable. Invalid header');
-  expect(root.textContent).toContain('Source details not yet inspected for 1 of 2');
+  expect(root.textContent).toContain('Could not read file details. Invalid header');
+  expect(root.textContent).toContain('File details unchecked for 1 of 2');
 });
 
 it('uses fresh publication status even when cached Recovery snapshots still show uncertainty', async () => {
@@ -209,7 +211,7 @@ it('uses fresh publication status even when cached Recovery snapshots still show
   window.desktop.outputPublicationBlocked = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
   await model.start(true);
   const root = render(BatchPreflightDialog, { model });
-  expect(root.textContent).toContain('blocks all batches');
+  expect(root.textContent).toContain('Check Recovery for unfinished or unverified outputs');
   expect(root.textContent).not.toContain('Continue');
   await model.continueBatch();
   expect(startBatch).not.toHaveBeenCalled();
@@ -245,7 +247,7 @@ it.each([false, true])('checks actual publication status for null-issue artifact
   window.desktop.outputPublicationBlocked = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
   await model.start(failedOnly);
   const root = render(BatchPreflightDialog, { model });
-  expect(root.textContent).toContain('blocks all batches, including retries');
+  expect(root.textContent).toContain('before starting or retrying any batch');
   expect(root.textContent).not.toContain('Continue');
   await model.continueBatch();
   expect(startBatch).not.toHaveBeenCalled();
@@ -264,14 +266,14 @@ it('prevents confirmation during a journal check and ignores stale responses aft
     .mockRejectedValueOnce(new Error('offline'));
   const pending = model.start();
   const root = render(BatchPreflightDialog, { model });
-  expect(root.textContent).toContain('Checking output publication');
+  expect(root.querySelector('[role="status"]')?.textContent).toContain('Checking for unresolved outputs');
   expect(root.textContent).not.toContain('Continue');
   await model.continueBatch();
   model.cancelPreflight();
   await model.start();
   finish(false);
   await pending;
-  expect(model.preflight?.blockers.join(' ')).toContain('Could not check output publication');
+  expect(model.preflight?.blockers.join(' ')).toContain('Could not check for unresolved outputs. Cancel and try again.');
   await model.continueBatch();
   expect(startBatch).not.toHaveBeenCalled();
 });
@@ -320,6 +322,29 @@ it.each(['overwrite', 'rename-old'] as const)('reserves the fixed e7 JPEG fallba
   expect(startBatch).not.toHaveBeenCalled();
 });
 
+it.each([true, false])('accepts a JPEG with the Lossless preset and fallback=%s', async (jpegFallback) => {
+  const { model, startBatch } = batch(['photo.jpg'], {
+    preset: 'lossless', distance: 0, effort: 7, mathMode: 'modular',
+    forceVardct: true, jpegFallback, outputBitDepth: 'auto'
+  });
+  await model.start();
+  expect(model.preflight).toMatchObject({ ready: 1, unsupported: 0, blockers: [] });
+  await model.continueBatch();
+  expect(startBatch).toHaveBeenCalledOnce();
+});
+
+it.each(['overwrite', 'rename-old'] as const)('reserves the Lossless JPEG fallback destination under %s', async existingAction => {
+  const { model, startBatch } = batch(['photo.jpg', 'photo [JPEG transcode e7].png'], {
+    existingAction, appendNames: false, stripFilenameBrackets: false,
+    preset: 'lossless', distance: 0, effort: 7, mathMode: 'modular',
+    forceVardct: true, jpegFallback: true, outputBitDepth: 'auto'
+  });
+  await model.start();
+  expect(model.preflight?.issues.filter(issue => issue.reason.includes('Duplicate planned output'))).toHaveLength(2);
+  await model.continueBatch();
+  expect(startBatch).not.toHaveBeenCalled();
+});
+
 it.each<Partial<Settings>>([
   { existingAction: 'skip' }, { jpegFallback: false }, { distance: 0 },
   { outputBitDepth: 8 }, { forceVardct: false }, { outputMode: 'specific', outputDir: 'D:/out' },
@@ -331,4 +356,23 @@ it.each<Partial<Settings>>([
   });
   await model.start();
   expect(model.preflight?.issues.some(issue => issue.reason.includes('Duplicate planned output'))).toBe(false);
+});
+
+it('preflights the supported pixel pipelines with comparison enabled', async () => {
+  const { model } = batch(['a.jpg', 'b.webp', 'c.gif', 'd.bmp', 'e.png', 'f.jxl', 'g.exr',
+    'h.iff', 'i.tiff', 'j.avif', 'k.heic', 'l.ppm', 'm.tga'], { preset: 'near-lossless', distance: 0.1 });
+  await model.start();
+  expect(model.preflight).toMatchObject({ ready: 13, unsupported: 0, blockers: [] });
+});
+
+it('detects collisions between lossless candidates even when requested efforts differ', async () => {
+  const { model } = batch(['same.exr', 'same.ppm'], {
+    preset: 'near-lossless', distance: 0.1, existingAction: 'skip', effort: 4,
+    filenameColor: false
+  });
+  model.files[0].encodingOverrides = { effort: 7 };
+  model.files[0].reviewedSourceIdentity = { device: '1', inode: '2', size: 12, modified: '3', changed: '4', sha256: 'a'.repeat(64) };
+  expect(plannedFilename(model.files[0], model.settings)).not.toBe(plannedFilename(model.files[1], model.settings));
+  await model.start();
+  expect(model.preflight?.blockers.length).toBeGreaterThan(0);
 });

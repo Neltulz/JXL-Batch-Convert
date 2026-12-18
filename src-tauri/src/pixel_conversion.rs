@@ -78,6 +78,7 @@ pub fn convert_jfif_pixels_lossless(
         cancel,
         timeout,
         expected,
+        3,
         None,
     )
 }
@@ -91,9 +92,10 @@ pub(crate) fn convert_jfif_pixels_with_limit(
     cancel: &AtomicBool,
     timeout: Duration,
     expected: &SourceIdentity,
+    effort: u8,
     output_limit: Option<u64>,
 ) -> io::Result<ConvertedStage> {
-    if !explicit_srgb
+    if !(1..=9).contains(&effort) || !explicit_srgb
         || !source.is_absolute()
         || !reference_decoder.is_absolute()
         || source.extension().and_then(|v| v.to_str()).is_none_or(|v| {
@@ -164,74 +166,79 @@ pub(crate) fn convert_jfif_pixels_with_limit(
         ));
     }
     snapshot.assert_unchanged(cancel)?;
-    let stage = crate::batch_staging::create_jxl(destination_dir, journal_dir)?;
-    encode_bounded(
-        tools.encoder,
-        vec![
-            source.as_os_str().into(),
-            "-".into(),
-            "--lossless_jpeg=0".into(),
-            "--distance=0".into(),
-            "--modular=1".into(),
-            "--effort=3".into(),
-            "--num_threads=1".into(),
-            "--container=1".into(),
-        ],
-        cancel,
-        deadline,
-        &stage,
-        output_limit,
+    let (stage, verified) = crate::stage_cleanup::prepare(
+        || crate::batch_staging::create_jxl(destination_dir, journal_dir),
+        |stage| {
+            encode_bounded(
+                tools.encoder,
+                vec![
+                    source.as_os_str().into(),
+                    "-".into(),
+                    "--lossless_jpeg=0".into(),
+                    "--distance=0".into(),
+                    "--modular=1".into(),
+                    format!("--effort={effort}").into(),
+                    "--num_threads=1".into(),
+                    "--container=1".into(),
+                ],
+                cancel,
+                deadline,
+                stage,
+                output_limit,
+            )?;
+            let verified = stage.capture_after_encoding(cancel)?;
+            let inspection = run(
+                tools.inspector,
+                vec!["-v".into(), stage.path().as_os_str().into()],
+                cancel,
+                deadline,
+            )?;
+            let declared = SourceInfo {
+                width: info.width.into(),
+                height: info.height.into(),
+                orientation: info.orientation,
+                frames: 1,
+                depth: 8,
+                has_alpha: false,
+                alpha_proven_opaque: true,
+                colorspace: "sRGB".into(),
+                profiles: vec![],
+                source_srgb_proven: true,
+            };
+            let verified_metadata =
+                verify_original_eligibility(Some(&declared), Some(8), true, Some(&inspection));
+            if !verified_metadata.verified {
+                return Err(invalid(format!(
+                    "JPEG output metadata verification failed: {}",
+                    verified_metadata.reasons.join("; ")
+                )));
+            }
+            let decoded = crate::process_runner::run_tool_binary(
+                tools.decoder,
+                &[
+                    stage.path().as_os_str().into(),
+                    "-".into(),
+                    "--output_format=png".into(),
+                    "--bits_per_sample=8".into(),
+                    "--color_space=RGB_D65_SRG_Rel_SRG".into(),
+                    "--num_threads=1".into(),
+                ],
+                cancel,
+                remaining()?,
+                16 * 1024 * 1024,
+            )
+            .map_err(io::Error::other)?;
+            let samples = crate::bmp_verify::BmpRgb {
+                width: info.width.into(),
+                height: info.height.into(),
+                pixels: reference,
+            };
+            crate::bmp_png_compare::compare_bytes(&samples, &decoded, cancel)?;
+            verified.assert_unchanged(cancel)?;
+            snapshot.assert_unchanged(cancel)?;
+            Ok(verified)
+        },
     )?;
-    let verified = stage.capture_after_encoding(cancel)?;
-    let inspection = run(
-        tools.inspector,
-        vec!["-v".into(), stage.path().as_os_str().into()],
-        cancel,
-        deadline,
-    )?;
-    let declared = SourceInfo {
-        width: info.width.into(),
-        height: info.height.into(),
-        orientation: info.orientation,
-        frames: 1,
-        depth: 8,
-        has_alpha: false,
-        alpha_proven_opaque: true,
-        colorspace: "sRGB".into(),
-        profiles: vec![],
-        source_srgb_proven: true,
-    };
-    let verified_metadata =
-        verify_original_eligibility(Some(&declared), Some(8), true, Some(&inspection));
-    if !verified_metadata.verified {
-        return Err(invalid(format!(
-            "JPEG output metadata verification failed: {}",
-            verified_metadata.reasons.join("; ")
-        )));
-    }
-    let decoded = crate::process_runner::run_tool_binary(
-        tools.decoder,
-        &[
-            stage.path().as_os_str().into(),
-            "-".into(),
-            "--output_format=png".into(),
-            "--bits_per_sample=8".into(),
-            "--color_space=RGB_D65_SRG_Rel_SRG".into(),
-            "--num_threads=1".into(),
-        ],
-        cancel,
-        remaining()?,
-        16 * 1024 * 1024,
-    )
-    .map_err(io::Error::other)?;
-    let samples = crate::bmp_verify::BmpRgb {
-        width: info.width.into(),
-        height: info.height.into(),
-        pixels: reference,
-    };
-    crate::bmp_png_compare::compare_bytes(&samples, &decoded, cancel)?;
-    verified.assert_unchanged(cancel)?;
-    snapshot.assert_unchanged(cancel)?;
     Ok(ConvertedStage {
         stage,
         verified,
@@ -379,6 +386,11 @@ pub(crate) struct WebpConverted {
     pub(crate) lossy: bool,
 }
 #[cfg(windows)]
+impl crate::near_comparison::Candidate for WebpConverted {
+    fn bytes(&self) -> u64 { self._converted.output_bytes() }
+    fn discard_candidate(self) -> io::Result<()> { self.into_converted().discard() }
+}
+#[cfg(windows)]
 impl WebpConverted {
     pub(crate) async fn for_publication(self, cancel: &AtomicBool) -> io::Result<Self> {
         Ok(Self { _converted: self._converted.for_publication(cancel).await?, lossy: self.lossy })
@@ -518,6 +530,11 @@ pub(crate) fn convert_webp(
 pub(crate) struct TgaConverted {
     _converted: ConvertedStage,
     pub(crate) lossy: bool,
+}
+#[cfg(windows)]
+impl crate::near_comparison::Candidate for TgaConverted {
+    fn bytes(&self) -> u64 { self._converted.output_bytes() }
+    fn discard_candidate(self) -> io::Result<()> { self.into_converted().discard() }
 }
 #[cfg(windows)]
 impl TgaConverted {
@@ -660,6 +677,11 @@ pub(crate) struct BmpPixelConverted {
     pub(crate) lossy: bool,
 }
 #[cfg(windows)]
+impl crate::near_comparison::Candidate for BmpPixelConverted {
+    fn bytes(&self) -> u64 { self._converted.output_bytes() }
+    fn discard_candidate(self) -> io::Result<()> { self.into_converted().discard() }
+}
+#[cfg(windows)]
 impl BmpPixelConverted {
     pub(crate) async fn for_publication(self, cancel: &AtomicBool) -> io::Result<Self> {
         Ok(Self { _converted: self._converted.for_publication(cancel).await?, lossy: self.lossy })
@@ -796,6 +818,11 @@ pub(crate) struct GifConverted {
     pub(crate) lossy: bool,
 }
 #[cfg(windows)]
+impl crate::near_comparison::Candidate for GifConverted {
+    fn bytes(&self) -> u64 { self._converted.output_bytes() }
+    fn discard_candidate(self) -> io::Result<()> { self.into_converted().discard() }
+}
+#[cfg(windows)]
 impl GifConverted {
     pub(crate) async fn for_publication(self, cancel: &AtomicBool) -> io::Result<Self> {
         Ok(Self { _converted: self._converted.for_publication(cancel).await?, lossy: self.lossy })
@@ -930,6 +957,11 @@ pub(crate) fn convert_gif(
 pub(crate) struct HeicConverted {
     _converted: ConvertedStage,
     pub(crate) lossy: bool,
+}
+#[cfg(windows)]
+impl crate::near_comparison::Candidate for HeicConverted {
+    fn bytes(&self) -> u64 { self._converted.output_bytes() }
+    fn discard_candidate(self) -> io::Result<()> { self.into_converted().discard() }
 }
 #[cfg(windows)]
 impl HeicConverted {
@@ -1270,6 +1302,7 @@ pub(crate) fn convert_jpeg_lossless_with_limit(
                     source.as_os_str().into(),
                     "-".into(),
                     "--lossless_jpeg=1".into(),
+                    "--effort=7".into(),
                     "--num_threads=1".into(),
                     "--container=1".into(),
                 ],
@@ -1516,8 +1549,29 @@ pub(crate) fn convert_jxl_with_limit(
     };
     let original = decode(source)?;
     let stage = crate::batch_staging::create_jxl(destination_dir, journal_dir)?;
-    encode_bounded(tools.encoder, encoder_arguments(source, Path::new("-"), encoding.encoder(), encoding.threads(), false)
-        .into_iter().map(Into::into).collect(), cancelled, deadline, &stage, output_limit)?;
+    // Direct JXL re-encoding can quantize the codec's internal floating-point
+    // image differently from djxl's integer output. For ordinary still images
+    // encode the same decoded samples that are used as the exact reference.
+    // Retain the native path for extra boxes and non-PNG sample precisions.
+    #[cfg(windows)]
+    let use_reference = encoding.encoder().distance == 0.0
+        && report.lines().any(|line| line.starts_with("JPEG XL image,") && line.contains(", lossy,"))
+        && matches!(info.depth, 8 | 16) && output_depth == info.depth
+        && crate::verification::jxl_can_use_reference_png(&report);
+    #[cfg(not(windows))]
+    let use_reference = false;
+    if use_reference {
+        #[cfg(windows)]
+        {
+            let args = encoder_arguments(Path::new("-"), Path::new("-"), encoding.encoder(), encoding.threads(), false)
+                .into_iter().map(Into::into).collect::<Vec<_>>();
+            crate::stage_process::encode_from_png(tools.encoder, &args, &original, &stage,
+                output_limit.unwrap_or(16 * 1024 * 1024), cancelled, remaining()?).map_err(io::Error::other)?;
+        }
+    } else {
+        encode_bounded(tools.encoder, encoder_arguments(source, Path::new("-"), encoding.encoder(), encoding.threads(), false)
+            .into_iter().map(Into::into).collect(), cancelled, deadline, &stage, output_limit)?;
+    }
     let verified = stage.capture_after_encoding(cancelled)?;
     let decoded = decode(stage.path())?;
     info.alpha_proven_opaque |= crate::png_samples::compare_encoded(
@@ -2200,6 +2254,26 @@ mod tests {
             &identity
         )
         .is_err());
+        // An unavailable verifier fails after encoding has created the stage.
+        let journal = root.join("journal");
+        let missing_decoder = root.join("missing-djxl.exe");
+        assert!(convert_jfif_pixels_with_limit(
+            &source,
+            &root,
+            &journal,
+            Tools { decoder: &missing_decoder, ..tools() },
+            &magick,
+            true,
+            &cancel,
+            Duration::from_secs(30),
+            &identity,
+            7,
+            None,
+        )
+        .is_err());
+        assert_eq!(fs::read_dir(&journal).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        assert_eq!(fs::read(&source).unwrap(), original);
         let converted = convert_jfif_pixels_lossless(
             &source,
             &root,

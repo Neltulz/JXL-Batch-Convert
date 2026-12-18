@@ -104,6 +104,7 @@ pub(crate) async fn convert(
     reserves: ResourceReserves,
     timeout: Duration,
     cancel: &AtomicBool,
+    comparison: Option<&mut crate::near_comparison::Comparison<'_>>,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
 ) -> io::Result<AvifReceipt> {
     if ![
@@ -128,7 +129,8 @@ pub(crate) async fn convert(
     let output_dir = destination
         .parent()
         .ok_or_else(|| io::Error::other("Missing output directory"))?;
-    let estimate = resources(reserves);
+    let mut estimate = resources(reserves);
+    estimate.output_bytes = crate::near_comparison::output_budget(estimate.output_bytes, comparison.is_some());
     let _reservation = budget.reserve(estimate, cancel, |job, active| {
         probe_resources(output_dir, journal, job, active, reserves)?;
         probe_resources(scratch, journal, job, active, reserves)
@@ -159,7 +161,7 @@ pub(crate) async fn convert(
         ));
     }
     snapshot.assert_unchanged(cancel)?;
-    let (stage, verified) = crate::stage_cleanup::prepare(
+    let encode = |encoding: AvifEncoding| crate::stage_cleanup::prepare(
         || crate::batch_staging::create_jxl(output_dir, journal),
         |stage| {
             crate::stage_process::run_to_stage(
@@ -196,7 +198,20 @@ pub(crate) async fn convert(
             snapshot.assert_unchanged(cancel)?;
             Ok(verified)
         },
-    )?;
+    );
+    let mut destination = destination.to_owned();
+    let mut lossy = encoding.lossy;
+    let near = encode(encoding)?;
+    let (stage, verified) = if let Some(comparison) = comparison {
+        match comparison.choose(near, || encode(AvifEncoding { distance: 0.0, effort: 4, lossy: false }), &destination, cancel)? {
+            crate::near_comparison::Winner::Near(stage) => stage,
+            crate::near_comparison::Winner::Lossless(stage) => {
+                destination = comparison.plan.target.to_owned();
+                lossy = false;
+                stage
+            }
+        }
+    } else { near };
     drop(_reservation);
     drop(prepared);
     let (stage, verified, snapshot) =
@@ -209,10 +224,10 @@ pub(crate) async fn convert(
             verified,
             source_path: source.to_owned(),
             snapshot,
-            lossy: encoding.lossy,
+            lossy,
         },
         source,
-        destination,
+        &destination,
         cancel,
         timestamps,
     )
@@ -336,6 +351,7 @@ mod tests {
             ResourceReserves::new(64, 128).unwrap(),
             timeout,
             &cancel,
+            None,
             None
         ))
         .is_err());
@@ -357,6 +373,7 @@ mod tests {
             ResourceReserves::new(64, 128).unwrap(),
             timeout,
             &cancel,
+            None,
             None
         ))
         .is_err());
@@ -376,6 +393,7 @@ mod tests {
             timeout,
             &cancel,
             None,
+            None,
         ))
         .is_err());
         assert!(!output.exists());
@@ -394,6 +412,7 @@ mod tests {
             ResourceReserves::new(64, 128).unwrap(),
             timeout,
             &cancel,
+            None,
             Some(crate::output_times::TimestampPolicy {
                 helper: &date_helper,
                 creation: true,
@@ -429,6 +448,7 @@ mod tests {
             ResourceReserves::new(64, 128).unwrap(),
             timeout,
             &cancel,
+            None,
             None,
         ));
         assert!(another.is_err());

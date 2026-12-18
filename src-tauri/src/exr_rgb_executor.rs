@@ -23,6 +23,13 @@ pub(crate) struct RgbConvertedStage {
     snapshot: SourceSnapshot,
 
 }
+impl crate::near_comparison::Candidate for RgbConvertedStage {
+    fn bytes(&self) -> u64 { self.verified.identity().size }
+    fn discard_candidate(self) -> io::Result<()> {
+        let Self { stage, verified, .. } = self;
+        crate::near_comparison::discard(stage, verified)
+    }
+}
 impl RgbConvertedStage {
     pub(crate) fn into_parts(
         self,
@@ -35,6 +42,7 @@ impl RgbConvertedStage {
         Ok(Self {stage, verified, source, snapshot})
     }
 }
+#[derive(Clone, Copy)]
 pub struct Tools<'a> {
     pub helper: &'a Path,
     pub magick: &'a Path,
@@ -117,6 +125,7 @@ pub(crate) async fn convert_inner(
         timeout,
         cancel,
         None,
+        false,
     )?;
     drop(source_guard);
     let stage = stage.for_publication(cancel).await?;
@@ -171,23 +180,24 @@ pub(crate) async fn convert_inner_lossy(
     encoding: LossyExrEncoding,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
     source_guard: Option<(SourceSnapshot, crate::source_identity::ReadPin)>,
-) -> io::Result<crate::output_commit::LossyExrReceipt> {
-    let stage = prepare_encoded(
-        source,
-        destination,
-        scratch,
-        journal,
-        tools,
-        color,
-        budget,
-        reserves,
-        timeout,
-        cancel,
-        Some(encoding),
-    )?;
+    comparison: Option<&mut crate::near_comparison::Comparison<'_>>,
+) -> io::Result<crate::near_comparison::Winner<crate::output_commit::LossyExrReceipt, crate::output_commit::CommitReceipt>> {
+    use crate::near_comparison::Winner;
+    let comparing = comparison.is_some();
+    let encode = |settings| prepare_encoded(source, destination, scratch, journal, tools, color, budget, reserves,
+        timeout, cancel, settings, comparing);
+    let near = encode(Some(encoding))?;
+    let selected = if let Some(comparison) = comparison {
+        let winner = comparison.choose(near, || encode(None), destination, cancel)?;
+        (winner, comparison.plan.target)
+    } else { (Winner::Near(near), destination) };
     drop(source_guard);
-    let stage = stage.for_publication(cancel).await?;
-    crate::output_commit::commit_lossy_exr(stage, source, destination, cancel, timestamps)
+    match selected {
+        (Winner::Near(stage), _) => crate::output_commit::commit_lossy_exr(
+            stage.for_publication(cancel).await?, source, destination, cancel, timestamps).map(Winner::Near),
+        (Winner::Lossless(stage), target) => crate::output_commit::commit_exr_rgb(
+            stage.for_publication(cancel).await?, source, target, cancel, timestamps).map(Winner::Lossless),
+    }
 }
 fn prepare_encoded(
     source: &Path,
@@ -201,6 +211,7 @@ fn prepare_encoded(
     timeout: Duration,
     cancel: &AtomicBool,
     encoding: Option<LossyExrEncoding>,
+    comparing: bool,
 ) -> io::Result<RgbConvertedStage> {
     if !source.is_absolute()
         || !destination.is_absolute()
@@ -220,7 +231,7 @@ fn prepare_encoded(
     let estimate = JobResources {
         memory_bytes: (768_u64.max(reserves.job_memory_mib())) * 1024 * 1024,
         temporary_bytes: 16 * 1024 * 1024,
-        output_bytes: 16 * 1024 * 1024,
+        output_bytes: crate::near_comparison::output_budget(16 * 1024 * 1024, comparing),
     };
     let _reservation = budget.reserve(estimate, cancel, |job, active| {
         probe_resources(destination_dir, journal, job, active, reserves)?;
@@ -496,6 +507,7 @@ mod tests {
                     timeout,
                 }),
                 None,
+                None,
             ))
         };
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -508,7 +520,7 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), b"existing");
         assert_eq!(fs::read(&source).unwrap(), before);
         fs::remove_file(&dest).unwrap();
-        let receipt = run().unwrap();
+        let crate::near_comparison::Winner::Near(receipt) = run().unwrap() else { panic!("unexpected comparison") };
         assert!(receipt.intent_path.is_file());
         assert!(receipt.completion_path.is_file());
         assert!(dest.is_file());

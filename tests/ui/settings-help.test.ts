@@ -51,7 +51,7 @@ it('explains which files are compared and that equal sizes favor lossless', () =
   expect(explanation).toContain('encodes each file twice, once near lossless and once pixel lossless');
   expect(explanation).toContain('keeps the smaller file and chooses pixel lossless if the sizes match');
   expect(explanation).toContain('extra time and temporary disk space');
-  expect(explanation).toContain('supports PNG and JXL files only');
+  expect(explanation).toContain('IFF comparison supports RGB8');
   hideTooltip(undefined, true);
   restorePopover();
 });

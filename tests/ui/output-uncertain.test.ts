@@ -17,9 +17,9 @@ it.each([false, true])('blocks the entire mixed batch for uncertain publication 
   expect(model.sourceReviewId).toBe('');
   await model.start(failedOnly);
   expect(model.preflight).toMatchObject({ excluded: 1, review: 2, ready: 0 });
-  expect(model.preflight?.issues[0].reason).toContain('Recovery');
+  expect(model.preflight?.issues[0].reason).toContain('This file will be skipped. Check its output in Recovery');
   await model.continueBatch();
-  expect(model.preflight?.blockers.join(' ')).toContain('blocks all batches');
+  expect(model.preflight?.blockers.join(' ')).toContain('before starting or retrying any batch');
   expect(startBatch).not.toHaveBeenCalled();
   model.cancelPreflight();
   window.desktop.outputPublicationBlocked = async () => false;
@@ -40,5 +40,5 @@ it('does not start when every candidate has an uncertain output', async () => {
   await model.start();
   await model.continueBatch();
   expect(startBatch).not.toHaveBeenCalled();
-  expect(model.preflight?.blockers.join(' ')).toContain('Inspect uncertain outputs');
+  expect(model.preflight?.blockers.join(' ')).toContain('outputs in Recovery before retrying');
 });

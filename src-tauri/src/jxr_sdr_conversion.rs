@@ -36,6 +36,7 @@ pub struct JxrEncoding {
     modular: bool,
 }
 impl JxrEncoding {
+    pub(crate) fn pixel_lossless(self) -> Self { Self { distance: 0.0, modular: true, ..self } }
     pub fn validate(settings: &crate::pixel_conversion::PngEncoding) -> io::Result<Self> {
         use crate::encoder_arguments::OutputBitDepth;
         let v = settings.encoder();
@@ -79,6 +80,14 @@ pub struct VerifiedJxr {
     _stage_pin: ReadPin,
     encoding: JxrEncoding,
     embedded_icc: bool,
+}
+impl crate::near_comparison::Candidate for VerifiedJxr {
+    fn bytes(&self) -> u64 { self.verified.identity().size }
+    fn discard_candidate(self) -> io::Result<()> {
+        let Self { stage, verified, _stage_pin, .. } = self;
+        drop(_stage_pin);
+        crate::near_comparison::discard(stage, verified)
+    }
 }
 impl VerifiedJxr {
     pub(crate) async fn for_publication(self, cancel: &AtomicBool) -> io::Result<Self> {

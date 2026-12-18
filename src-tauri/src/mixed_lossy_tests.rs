@@ -502,3 +502,67 @@ fn skips_when_both_reencode_and_lossless_transcode_are_larger() {
     assert!(!fs::read_dir(&root).unwrap().filter_map(Result::ok).any(|entry| entry.path().extension().is_some_and(|ext| ext == "jxl")));
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn lossless_jpeg_uses_pixel_then_reconstruction_then_skips_if_both_grow() {
+    use crate::{batch_scheduler::JobResult, checkpointed_batch::Completed, mixed_batch::MixedReceipt};
+    let bin = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("bin");
+    let (magick, encoder, decoder, inspector) = (bin.join("imagemagick/magick.exe"), bin.join("cjxl.exe"), bin.join("djxl.exe"), bin.join("jxlinfo.exe"));
+    if [&magick, &encoder, &decoder, &inspector].iter().any(|p| !p.is_file()) { panic!("Required bundled JPEG XL test tools are missing"); }
+    let root = std::env::temp_dir().join(format!("jxl-lossless-jpeg-fallback-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let cancel = AtomicBool::new(false);
+    let timeout = Duration::from_secs(60);
+    let specs = [("pixel.jpg", "512x512", "90", false), ("fallback.jpg", "64x64", "1", true), ("skip.jpg", "16x16", "10", true), ("progressive.jpg", "512x512", "90", false), ("metadata.jpg", "512x512", "90", false)];
+    let mut ids = Vec::new();
+    let mut paths = HashMap::new();
+    let mut originals = Vec::new();
+    for (name, size, quality, noise) in specs {
+        let source = root.join(name);
+        let mut args = vec!["-seed".into(), "42".into(), "-size".into(), size.into(), "xc:#804020".into()];
+        if noise { args.extend(["+noise".into(), "Random".into()]); }
+        if name == "progressive.jpg" { args.extend(["-interlace".into(), "Plane".into()]); }
+        args.extend(["-strip".into(), "-quality".into(), quality.into(), source.as_os_str().into()]);
+        crate::process_runner::run_tool(&magick, &args, &cancel, timeout).unwrap();
+        if name == "metadata.jpg" {
+            let mut bytes = fs::read(&source).unwrap();
+            bytes.splice(2..2, [0xff, 0xfe, 0, 7, b'h', b'e', b'l', b'l', b'o']);
+            fs::write(&source, bytes).unwrap();
+        }
+        originals.push(fs::read(&source).unwrap());
+        let id = uuid::Uuid::new_v4().to_string();
+        ids.push(id.clone()); paths.insert(id, source);
+    }
+    let mut raw = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+    for (key, value) in [("originalAction",json!("keep")), ("protectedOriginalAction",json!("keep")), ("outputMode",json!("original")), ("existingAction",json!("rename-new")), ("appendNames",json!(true)), ("copyOutputCreationTime",json!(false)), ("copyOutputModifiedTime",json!(false)), ("preset",json!("lossless")), ("distance",json!(0)), ("effort",json!(7)), ("mathMode",json!("modular")), ("forceVardct",json!(true)), ("encoderThreads",json!(1)), ("jpegFallback",json!(true)), ("assumeUntaggedSrgb",json!(true))] { raw[key] = value; }
+    let settings = Settings::parse(raw.clone()).unwrap();
+    let pt = Tools { encoder: &encoder, decoder: &decoder, inspector: &inspector };
+    let jt = JpegTools { encoder: &encoder, decoder: &decoder };
+    let checkpoint = root.join("checkpoint.json");
+    let report = run_resolved_observed(|id| paths.get(id).cloned().ok_or_else(|| io::Error::other("unknown")), &ids, &settings, &crate::per_file_settings::Choices::default(), checkpoint.clone(), &root.join("journal"), &root, &magick, &pt, &jt, &BatchControl::new(), &cancel, |_| {}).unwrap();
+    assert!(matches!(&report.results.items[0], Some(JobResult::Success(Completed::Success(MixedReceipt::Raster(Some(_)))))), "{:?}", QueueCheckpoint::new(checkpoint.clone()).read().unwrap().unwrap().results);
+    let Some(JobResult::Success(Completed::Success(MixedReceipt::JpegFallback(Some(receipt))))) = &report.results.items[1] else { panic!("Expected verified JPEG transcode fallback: {:?}", QueueCheckpoint::new(checkpoint.clone()).read().unwrap().unwrap().results); };
+    assert!(crate::jpeg_reconstruction::verify(&receipt.destination, &decoder, &SourceSnapshot::capture(&paths[&ids[1]], &cancel).unwrap().identity, &cancel, timeout).unwrap());
+    assert!(matches!(&report.results.items[2], Some(JobResult::Success(Completed::Skipped(MixedReceipt::JpegFallback(None))))));
+    let Some(JobResult::Success(Completed::Success(MixedReceipt::JpegFallback(Some(progressive))))) = &report.results.items[3] else { panic!("Expected byte-exact fallback for progressive JPEG"); };
+    assert!(crate::jpeg_reconstruction::verify(&progressive.destination, &decoder, &SourceSnapshot::capture(&paths[&ids[3]], &cancel).unwrap().identity, &cancel, timeout).unwrap());
+    let Some(JobResult::Success(Completed::Success(MixedReceipt::JpegFallback(Some(metadata))))) = &report.results.items[4] else { panic!("Expected byte-exact fallback for JPEG metadata"); };
+    assert!(crate::jpeg_reconstruction::verify(&metadata.destination, &decoder, &SourceSnapshot::capture(&paths[&ids[4]], &cancel).unwrap().identity, &cancel, timeout).unwrap());
+    let saved = QueueCheckpoint::new(checkpoint).read().unwrap().unwrap();
+    assert_eq!(saved.results[&ids[0]]["encoding"], "pixel-lossless");
+    assert_eq!(saved.results[&ids[1]]["encoding"], "jpeg-transcode");
+    assert_eq!(saved.results[&ids[2]]["status"], "skipped");
+    assert!(saved.results[&ids[3]]["message"].as_str().unwrap().contains("verification is unavailable"));
+    let existing = receipt.destination.clone();
+    let existing_bytes = fs::read(&existing).unwrap();
+    raw["existingAction"] = json!("skip");
+    let skip_settings = Settings::parse(raw).unwrap();
+    let second_checkpoint = root.join("collision-checkpoint.json");
+    let collision = run_resolved_observed(|id| paths.get(id).cloned().ok_or_else(|| io::Error::other("unknown")), &ids[1..2], &skip_settings, &crate::per_file_settings::Choices::default(), second_checkpoint.clone(), &root.join("journal"), &root, &magick, &pt, &jt, &BatchControl::new(), &cancel, |_| {}).unwrap();
+    assert!(matches!(&collision.results.items[0], Some(JobResult::Success(Completed::Skipped(MixedReceipt::Raster(None))))));
+    assert_eq!(fs::read(&existing).unwrap(), existing_bytes);
+    assert!(QueueCheckpoint::new(second_checkpoint).read().unwrap().unwrap().results[&ids[1]]["message"].as_str().unwrap().contains("already exists"));
+    for (index, id) in ids.iter().enumerate() { assert_eq!(fs::read(&paths[id]).unwrap(), originals[index]); }
+    assert!(!fs::read_dir(&root).unwrap().filter_map(Result::ok).any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp.jxl")));
+    fs::remove_dir_all(root).unwrap();
+}

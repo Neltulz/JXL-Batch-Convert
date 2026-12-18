@@ -66,6 +66,16 @@ export function plannedFilename(file: InputFile, s: Settings): string | undefine
   return `${name}${properties}${s.outputSuffix} [${tag.join(' ')}]${extra}.jxl`;
 }
 
+export function comparisonFilename(file: InputFile, s: Settings): string | undefined {
+  if (s.preset !== 'near-lossless' || !s.compareNearLossless) return;
+  const ext = file.extension.toLowerCase();
+  const effort = ext === '.exr' || ext === '.avif' ? 4 : file.encodingOverrides?.effort ?? s.effort;
+  return plannedFilename({ ...file, encodingOverrides: undefined }, {
+    ...s, distance: 0, effort, outputBitDepth: 'auto', mathMode: 'modular',
+    noise: false, keepInvisible: true, alphaDistance: 0
+  });
+}
+
 export function duplicateOutputs(files: InputFile[], s: Settings): Set<string> {
   const duplicates = new Set<string>();
   if (s.existingAction === 'rename-new') return duplicates;
@@ -75,11 +85,12 @@ export function duplicateOutputs(files: InputFile[], s: Settings): Set<string> {
     const directory = s.outputMode === 'specific' ? file.relativeDirectory : file.directory;
     if (directory === undefined || (!directory && s.outputMode !== 'specific')) continue;
     const folder = directory.split(/[\\/]+/).filter(part => part && part !== '.').join('/');
-    const names = [plannedFilename(file, s)];
+    const names = [plannedFilename(file, s), comparisonFilename(file, s)];
     // Replacement admission also reserves the lossless transcode fallback.
     if ((s.existingAction === 'overwrite' || s.existingAction === 'rename-old') &&
+        !(s.preset === 'near-lossless' && s.compareNearLossless) &&
         jpeg.test(file.extension.toLowerCase()) && s.jpegFallback && s.forceVardct &&
-        s.distance > 0 && s.outputBitDepth === 'auto') {
+        (s.distance > 0 || s.preset === 'lossless') && s.outputBitDepth === 'auto') {
       names.push(plannedFilename(file, { ...s, appendNames: true, forceVardct: false, effort: 7 }));
     }
     for (const filename of names) {

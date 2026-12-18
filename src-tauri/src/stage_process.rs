@@ -127,7 +127,16 @@ pub fn run_to_sink<W: Write>(
     cancel: &AtomicBool,
     timeout: Duration,
 ) -> Result<String, ToolError> {
-    run_to_sink_with_memory(executable, args, sink, maximum, cancel, timeout, None)
+    run_to_sink_with_memory(
+        executable,
+        args,
+        sink,
+        maximum,
+        cancel,
+        timeout,
+        None,
+        Stdio::null(),
+    )
 }
 
 pub(crate) fn run_to_sink_limited<W: Write>(
@@ -153,7 +162,48 @@ pub(crate) fn run_to_sink_limited<W: Write>(
         cancel,
         timeout,
         Some(memory_limit),
+        Stdio::null(),
     )
+}
+
+/// Feed the already bounded reference PNG directly to cjxl. Drain stdout
+/// concurrently. Dropping the child and job closes the pipe on every exit,
+/// including spawn failures, timeout and cancellation, before joining the writer.
+pub(crate) fn encode_from_png(
+    executable: &Path,
+    args: &[OsString],
+    png: &[u8],
+    stage: &StagedOutput,
+    maximum: u64,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<(), ToolError> {
+    let mut writer = stage.begin_stream(maximum, cancel).map_err(ToolError::Io)?;
+    let (reader, mut input) = io::pipe().map_err(ToolError::Io)?;
+    thread::scope(|scope| {
+        let sender = thread::Builder::new()
+            .spawn_scoped(scope, move || input.write_all(png))
+            .map_err(ToolError::Io)?;
+        let output = run_to_sink_with_memory(
+            executable,
+            args,
+            &mut Sink {
+                writer: &mut writer,
+                cancel,
+            },
+            maximum,
+            cancel,
+            timeout,
+            None,
+            Stdio::from(reader),
+        );
+        let sent = sender
+            .join()
+            .map_err(|_| ToolError::Io(io::Error::other("PNG input writer stopped")))?;
+        output?;
+        sent.map_err(ToolError::Io)?;
+        writer.finish(cancel).map_err(ToolError::Io)
+    })
 }
 
 fn run_to_sink_with_memory<W: Write>(
@@ -164,6 +214,7 @@ fn run_to_sink_with_memory<W: Write>(
     cancel: &AtomicBool,
     timeout: Duration,
     memory_limit: Option<usize>,
+    input: Stdio,
 ) -> Result<String, ToolError> {
     if cancel.load(Ordering::Acquire) {
         return Err(ToolError::Cancelled);
@@ -176,7 +227,7 @@ fn run_to_sink_with_memory<W: Write>(
     let mut command = Command::new(executable);
     command
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .creation_flags(0x0800_0000 | 0x0000_0004);
@@ -370,6 +421,36 @@ mod tests {
         drop((good, failed, overflow));
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn blocked_png_input_writer_joins_on_timeout_and_spawn_failure() {
+        let root = root();
+        let cancel = AtomicBool::new(false);
+        let data = vec![0; 1024 * 1024];
+        for missing in [false, true] {
+            let stage = StagedOutput::create(&root, &root.join("journal")).unwrap();
+            let executable = if missing {
+                root.join("missing.exe")
+            } else {
+                std::env::current_exe().unwrap()
+            };
+            let result = encode_from_png(
+                &executable,
+                &args("fixture_sleep"),
+                &data,
+                &stage,
+                4096,
+                &cancel,
+                Duration::from_millis(200),
+            );
+            if missing {
+                assert!(matches!(result, Err(ToolError::Io(_))));
+            } else {
+                assert!(matches!(result, Err(ToolError::TimedOut)));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn spawn_failure_and_timeout_preserve_stages_without_late_writes() {
         let root = root();

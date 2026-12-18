@@ -154,6 +154,8 @@ mod input_validation;
 #[allow(dead_code)]
 mod jfif_lossy;
 #[cfg(windows)]
+mod lossless_jfif;
+#[cfg(windows)]
 #[allow(dead_code)]
 mod joined_pipe;
 #[allow(dead_code)]
@@ -249,6 +251,7 @@ mod output_transaction;
 #[allow(dead_code)]
 mod pixel_conversion;
 mod png_batch;
+mod near_comparison;
 #[allow(dead_code)]
 mod png_metadata;
 #[allow(dead_code)]

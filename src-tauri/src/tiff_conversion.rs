@@ -30,6 +30,13 @@ pub(crate) struct TiffStage {
     pub(crate) has_icc: bool,
     pub(crate) has_ancillary: bool,
 }
+impl crate::near_comparison::Candidate for TiffStage {
+    fn bytes(&self) -> u64 { self.verified.identity().size }
+    fn discard_candidate(self) -> io::Result<()> {
+        let Self { stage, verified, .. } = self;
+        crate::near_comparison::discard(stage, verified)
+    }
+}
 impl TiffStage {
     pub(crate) async fn for_publication(self, cancel: &AtomicBool) -> io::Result<Self> {
         let Self {

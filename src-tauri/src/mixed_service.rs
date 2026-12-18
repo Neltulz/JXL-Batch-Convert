@@ -590,8 +590,9 @@ fn run_resolved_observed_with_layout<
         });
     }
     let compare_near = raw_settings["preset"] == "near-lossless" && raw_settings["compareNearLossless"] == true;
-    if compare_near && inputs.iter().any(|input| !matches!(input.extension.as_str(), "png" | "jxl")) {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "Near-lossless comparison currently supports PNG and JXL inputs only."));
+    if compare_near && inputs.iter().any(|input| matches!(input.extension.as_str(), "jpg" | "jpeg" | "jpe" | "jfif"))
+        && (!encoding.encoder().force_vardct || encoding.encoder().distance <= 0.0) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "JPEG comparison requires near-lossless pixel re-encoding with forced VarDCT."));
     }
     if raw_settings["noise"] == true && inputs.iter().any(|input| !matches!(input.extension.as_str(), "png" | "jpg" | "jpeg" | "jpe" | "jfif")) {
         return Err(io::Error::new(io::ErrorKind::Unsupported,
@@ -854,9 +855,9 @@ fn run_resolved_observed_with_layout<
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "JXL output cannot replace its source; choose Rename new or another output folder."));
             }
         }
-        let lossless_plan = if compare_near {
+        let lossless_plan = if compare_near && !unsupported {
             let per_file = choices.encoding.get(id).and_then(|v| v.as_ref());
-            let base_lossless = crate::mixed_output_plan::pixel_lossless_base(&source, global, per_file, &relative)?;
+            let base_lossless = crate::mixed_output_plan::pixel_lossless_base(&source, global, per_file, &relative, choices.colors.get(id).and_then(|v| v.as_ref()), avif_depth)?;
             if base_lossless == base { Some((base_lossless, destination.clone())) }
             else {
                 let target = crate::mixed_output_plan::choose(&base_lossless, rename_new, &mut outputs)?;
@@ -875,7 +876,7 @@ fn run_resolved_observed_with_layout<
         } else { None };
         if replace && !unsupported {
             replacements.capture(id, &destination, cancel)?;
-            if is_lossy_jfif && raw_settings["jpegFallback"] == true && raw_settings["outputBitDepth"] == "auto" {
+            if !compare_near && is_jfif && (is_lossy_jfif || raw_settings["preset"] == "lossless") && raw_settings["jpegFallback"] == true && raw_settings["outputBitDepth"] == "auto" {
                 let fallback = crate::mixed_output_plan::jpeg_fallback_base(&source, global, &relative)?;
                 if fallback != destination {
                     crate::mixed_output_plan::choose(&fallback, false, &mut outputs)?;
@@ -3072,6 +3073,9 @@ mod mixed_tga_tests;
 #[path = "mixed_bmp_tests.rs"]
 mod mixed_bmp_tests;
 
+#[cfg(all(test, windows))]
+#[path = "mixed_comparison_tests.rs"]
+mod mixed_comparison_tests;
 #[cfg(all(test, windows))]
 #[path = "mixed_gif_tests.rs"]
 mod mixed_gif_tests;

@@ -2,8 +2,6 @@
 //! Uses an independently decoded in-memory reference and read-pinned app-owned
 //! intermediate. The shared Windows read-pin mapping and power-loss caveats apply.
 use crate::{
-    bmp_png_compare,
-    bmp_verify::BmpRgb,
     iff_rgb_verify,
     output_commit::CommitReceipt,
     output_transaction::{StagedOutput, VerifiedStage},
@@ -30,6 +28,12 @@ impl IffConvertedStage {
         (self.stage, self.verified, self.source, self.snapshot)
     }
 }
+struct Candidate { stage: StagedOutput, verified: VerifiedStage, lossy: bool }
+impl crate::near_comparison::Candidate for Candidate {
+    fn bytes(&self) -> u64 { self.verified.identity().size }
+    fn discard_candidate(self) -> io::Result<()> { crate::near_comparison::discard(self.stage, self.verified) }
+}
+
 pub struct Tools<'a> {
     pub encoder: &'a Path,
     pub decoder: &'a Path,
@@ -75,6 +79,8 @@ pub fn convert(
                 child_cancel,
                 None,
                 None,
+                None,
+                None,
             ))
         },
     )
@@ -92,6 +98,8 @@ pub(crate) async fn convert_inner(
     cancel: &AtomicBool,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
     source_guard: Option<(SourceSnapshot, crate::source_identity::ReadPin)>,
+    encoding: Option<&crate::pixel_conversion::PngEncoding>,
+    comparison: Option<&mut crate::near_comparison::Comparison<'_>>,
 ) -> io::Result<CommitReceipt> {
     if color != crate::iff_inspection::IffColor::Srgb
         || !source.is_absolute()
@@ -117,7 +125,7 @@ pub(crate) async fn convert_inner(
     let estimate = JobResources {
         memory_bytes: 768u64.max(reserves.job_memory_mib()) * 1024 * 1024,
         temporary_bytes: LIMIT as u64,
-        output_bytes: LIMIT as u64,
+        output_bytes: crate::near_comparison::output_budget(LIMIT as u64, comparison.is_some()),
     };
     let _reservation = budget.reserve(estimate, cancel, |needed, active| {
         probe_resources(directory, journal, needed, active, reserves)?;
@@ -154,58 +162,57 @@ pub(crate) async fn convert_inner(
     }
     let input_snapshot = SourceSnapshot::capture(input_stage.path(), cancel)?;
     let _input_pin = input_snapshot.pin_read_only(cancel)?;
-    let stage = crate::batch_staging::create_jxl(directory, journal)?;
-    let encoded = crate::process_runner::run_tool_binary(
-        tools.encoder,
-        &[
-            input_stage.path().as_os_str().into(),
-            "-".into(),
-            "--distance=0".into(),
-            "--modular=1".into(),
-            "--effort=4".into(),
-            "--num_threads=1".into(),
-        ],
-        cancel,
-        remaining(deadline)?,
-        LIMIT,
-    )
-    .map_err(io::Error::other)?;
-    stage.write_bounded(&encoded, LIMIT, cancel)?;
-    let verified = stage.capture_after_encoding(cancel)?;
-    if verified.identity().sha256 != format!("{:x}", Sha256::digest(&encoded)) {
-        return Err(io::Error::other("IFF output stage changed"));
-    }
+    let mut reference_png = Vec::new();
     {
-        let output_snapshot = SourceSnapshot::capture(stage.path(), cancel)?;
-        let _output_pin = output_snapshot.pin_read_only(cancel)?;
-        crate::iff_output::inspect_jxl(
-            stage.path(),
-            tools.inspector,
-            crate::iff_inspection::IffColor::Srgb,
-            cancel,
-            remaining(deadline)?,
-        )?;
-        let decoded = crate::process_runner::run_tool_binary(
-            tools.decoder,
+        let mut writer = png::Encoder::new(&mut reference_png, image.width, image.height);
+        writer.set_color(png::ColorType::Rgb);
+        writer.set_depth(png::BitDepth::Eight);
+        writer.write_header().map_err(io::Error::other)?
+            .write_image_data(&image.rgb).map_err(io::Error::other)?;
+    }
+    let encode = |distance: f32, effort: u8, modular: bool| -> io::Result<Candidate> {
+        let stage = crate::batch_staging::create_jxl(directory, journal)?;
+        let encoded = crate::process_runner::run_tool_binary(
+            tools.encoder,
             &[
-                stage.path().as_os_str().into(),
+                input_stage.path().as_os_str().into(),
                 "-".into(),
-                "--output_format=png".into(),
+                format!("--distance={distance}").into(),
+                format!("--modular={}", u8::from(modular)).into(),
+                format!("--effort={effort}").into(),
                 "--num_threads=1".into(),
             ],
             cancel,
             remaining(deadline)?,
             LIMIT,
-        )
-        .map_err(io::Error::other)?;
-        let expected = BmpRgb {
-            width: image.width,
-            height: image.height,
-            pixels: image.rgb,
-        };
-        bmp_png_compare::compare_bytes(&expected, &decoded, cancel)?;
+        ).map_err(io::Error::other)?;
+        stage.write_bounded(&encoded, LIMIT, cancel)?;
+        let verified = stage.capture_after_encoding(cancel)?;
+        if verified.identity().sha256 != format!("{:x}", Sha256::digest(&encoded)) {
+            return Err(io::Error::other("IFF output stage changed"));
+        }
+        let output_snapshot = SourceSnapshot::capture(stage.path(), cancel)?;
+        let _output_pin = output_snapshot.pin_read_only(cancel)?;
+        crate::iff_output::inspect_jxl(stage.path(), tools.inspector,
+            crate::iff_inspection::IffColor::Srgb, cancel, remaining(deadline)?)?;
+        let decoded = crate::process_runner::run_tool_binary(
+            tools.decoder,
+            &[stage.path().as_os_str().into(), "-".into(), "--output_format=png".into(), "--num_threads=1".into()],
+            cancel, remaining(deadline)?, LIMIT,
+        ).map_err(io::Error::other)?;
+        crate::png_samples::compare_encoded(&reference_png, &decoded,
+            crate::png_samples::Comparison { exact_color: distance == 0.0, exact_alpha: true, keep_invisible: true }, cancel)?;
         output_snapshot.assert_unchanged(cancel)?;
-    }
+        verified.assert_unchanged(cancel)?;
+        Ok(Candidate { stage, verified, lossy: distance != 0.0 })
+    };
+    let (distance, effort, modular) = match encoding {
+        Some(e) => (e.encoder().distance as f32, e.encoder().effort, e.encoder().math_mode == "modular"),
+        None => (0.0, 4, true),
+    };
+    let mut destination = destination.to_owned();
+    let Candidate { stage, verified, lossy } = crate::near_comparison::select(comparison, &mut destination,
+        cancel, encode(distance, effort, modular)?, || encode(0.0, effort, true))?;
     input_snapshot.assert_unchanged(cancel)?;
     verified.assert_unchanged(cancel)?;
     source_snapshot.assert_unchanged(cancel)?;
@@ -220,7 +227,7 @@ pub(crate) async fn convert_inner(
         },
         reserves,
     )?;
-    drop((input, ppm, encoded));
+    drop((input, ppm, reference_png));
     drop(_reservation);
     drop((source_guard, _source_pin, _input_pin, input_verified, input_snapshot));
     let (stage, verified, source_snapshot) = crate::publication_phase::Detached::new(stage, verified, source_snapshot).resume(cancel).await?;
@@ -232,7 +239,8 @@ pub(crate) async fn convert_inner(
             snapshot: source_snapshot,
         },
         source,
-        destination,
+        &destination,
+        lossy,
         cancel,
         timestamps,
     )
@@ -371,6 +379,95 @@ mod tests {
         assert!(receipt.completion_path.is_file());
         assert_eq!(fs::read(&source).unwrap(), original);
         assert!(out.is_file());
+        fs::remove_file(&out).unwrap();
+
+        let mut settings = crate::pixel_conversion::PngEncoding::default().encoder().clone();
+        settings.distance = 0.1;
+        settings.effort = 7;
+        settings.math_mode = "vardct".into();
+        let encoding = crate::pixel_conversion::PngEncoding::new(settings, 1).unwrap();
+        let checkpoint = crate::checkpoint::QueueCheckpoint::new(root.join("comparison.json"));
+        let mut comparison = crate::near_comparison::Comparison {
+            plan: crate::png_batch::ComparisonPlan {
+                base: &out, target: &out, checkpoint: &checkpoint,
+                id: "fixture", rename_new: false,
+            },
+            sizes: None, occupied: false,
+        };
+        let result = crate::publication_phase::single(convert_inner(
+            &source, &out, &root, &journal,
+            Tools { encoder: &encoder, decoder: &decoder, inspector: &inspector },
+            crate::iff_inspection::IffColor::Srgb, &ResourceBudget::default(),
+            ResourceReserves::new(64, 128).unwrap(), timeout, &cancel, None, None,
+            Some(&encoding), Some(&mut comparison),
+        )).unwrap();
+        let (near, lossless) = comparison.sizes.expect("both candidates encoded");
+        assert_eq!(fs::metadata(&out).unwrap().len(), near.min(lossless));
+        assert_eq!(comparison.won(), lossless <= near);
+        assert_eq!(result.destination, out);
+        assert_eq!(fs::read(&source).unwrap(), original);
+
+        // Use distinct output names and a real active checkpoint, as batches do.
+        // A tiny image favors lossless; noisy pixels at a larger distance favor
+        // VarDCT, exercising both checkpoint paths and both winners.
+        let noisy_ppm = root.join("noisy.ppm");
+        let noisy_iff = root.join("noisy.iff");
+        let mut noisy = b"P6\n32 32\n255\n".to_vec();
+        let mut random = 0x12345678u32;
+        for _ in 0..32 * 32 * 3 {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            noisy.push(random as u8);
+        }
+        fs::write(&noisy_ppm, noisy).unwrap();
+        crate::process_runner::run_tool(&oiio, &[
+            noisy_ppm.as_os_str().into(), "-d".into(), "uint8".into(),
+            "--compression".into(), "none".into(), "-o".into(), noisy_iff.as_os_str().into(),
+        ], &cancel, timeout).unwrap();
+        for (label, input, distance, expect_lossless) in [
+            ("tiny", &source, 0.1, true),
+            ("noisy", &noisy_iff, 5.0, false),
+        ] {
+            let before = fs::read(input).unwrap();
+            let near_path = root.join(format!("{label}-near.jxl"));
+            let lossless_path = root.join(format!("{label}-lossless.jxl"));
+            let id = uuid::Uuid::new_v4().to_string();
+            let store = crate::checkpoint::QueueCheckpoint::new(root.join(format!("{label}-checkpoint.json")));
+            store.begin(crate::checkpoint::Checkpoint {
+                version: 1, settings: serde_json::json!({}),
+                files: vec![serde_json::json!({"id":id,"path":input,"plannedOutput":near_path})],
+                states: [(id.clone(), crate::checkpoint::QueueState::Pending)].into(),
+                modified: Default::default(), results: Default::default(), identities: Default::default(),
+            }).unwrap();
+            store.set_state(&id, crate::checkpoint::QueueState::Active).unwrap();
+            let mut config = encoding.encoder().clone();
+            config.distance = distance;
+            let config = crate::pixel_conversion::PngEncoding::new(config, 1).unwrap();
+            let mut choice = crate::near_comparison::Comparison {
+                plan: crate::png_batch::ComparisonPlan { base: &lossless_path, target: &lossless_path,
+                    checkpoint: &store, id: &id, rename_new: false },
+                sizes: None, occupied: false,
+            };
+            let receipt = crate::publication_phase::single(convert_inner(
+                input, &near_path, &root, &journal,
+                Tools { encoder: &encoder, decoder: &decoder, inspector: &inspector },
+                crate::iff_inspection::IffColor::Srgb, &ResourceBudget::default(),
+                ResourceReserves::new(64, 128).unwrap(), timeout, &cancel, None, None,
+                Some(&config), Some(&mut choice),
+            )).unwrap();
+            let (near, lossless) = choice.sizes.unwrap();
+            assert_eq!(choice.won(), expect_lossless, "{label}: near={near}, lossless={lossless}");
+            let expected = if expect_lossless { &lossless_path } else { &near_path };
+            let rejected = if expect_lossless { &near_path } else { &lossless_path };
+            assert_eq!(&receipt.destination, expected);
+            let evidence = crate::output_commit::review_intent(&receipt.intent_path).unwrap().intent.encoding_evidence;
+            assert_eq!(evidence, if expect_lossless { None } else { Some(crate::output_commit::EncodingEvidence::LossyPixels) });
+            assert_eq!(fs::metadata(expected).unwrap().len(), near.min(lossless));
+            assert!(!rejected.exists());
+            assert_eq!(store.read().unwrap().unwrap().files[0]["plannedOutput"], expected.to_str().unwrap());
+            assert_eq!(fs::read(input).unwrap(), before);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }

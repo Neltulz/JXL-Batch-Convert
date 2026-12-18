@@ -1,13 +1,13 @@
 import type { FileDetails, InputFile, Settings } from '../../../shared/types';
-import { plannedFilename, plannedStem } from './preflight-output';
+import { comparisonFilename, plannedFilename, plannedStem } from './preflight-output';
 import { isConvertibleFormat, stillExtensions } from './file-warnings';
 
 // Mirror mixed_service admission separately from mixed_batch per-job checks.
 // A failed admission stops every file, even when only one input conflicts.
 export function admissionIssue(file: InputFile, s: Settings): string | undefined {
   const ext = file.extension.toLowerCase();
-  if (s.preset === 'near-lossless' && s.compareNearLossless && !['.png', '.jxl'].includes(ext))
-    return 'Turn off near-lossless comparison or use only PNG and JXL files.';
+  if (s.preset === 'near-lossless' && s.compareNearLossless && isJpeg(ext) && (!s.forceVardct || s.distance <= 0))
+    return 'JPEG comparison requires near-lossless pixel re-encoding with forced VarDCT.';
   if (s.noise && ext !== '.png') {
     if (!isJpeg(ext)) return 'Turn off photon noise or use only PNG and JPEG files.';
     if (!s.forceVardct && s.outputBitDepth === 'auto')
@@ -17,7 +17,7 @@ export function admissionIssue(file: InputFile, s: Settings): string | undefined
   if (cleaned === '' && isConvertibleFormat(ext))
     return 'Removing bracketed text leaves an empty filename. Turn off bracket removal or rename the input.';
   if (ext === '.jxl' && s.outputMode === 'original' && s.existingAction !== 'rename-new' &&
-      plannedFilename(file, s)?.toLowerCase() === file.name.toLowerCase())
+      [plannedFilename(file, s), comparisonFilename(file, s)].some(name => name?.toLowerCase() === file.name.toLowerCase()))
     return 'JXL output cannot replace its source. Choose Rename new or another output folder.';
   if (isJxr(ext) && (s.outputMode !== 'original' || s.existingAction === 'rename-new' ||
       s.appendNames || s.outputPrefix || s.outputSuffix))
@@ -54,6 +54,11 @@ export function formatIssue(file: InputFile, s: Settings, details?: FileDetails)
   if (advanced && (!tiff || transparency))
     return 'Reset advanced encoding options for this format (progressive, decoding, transparency or buffering).';
   if (jpeg) {
+    if (s.preset === 'lossless' && s.mathMode !== 'modular')
+      return 'Lossless JPEG pixel conversion requires Modular mode.';
+    if (s.preset === 'lossless' && s.distance === 0 && s.forceVardct &&
+        s.outputBitDepth === 'auto' && s.assumeUntaggedSrgb && single && s.effort >= 1 && s.effort <= 9)
+      return;
     if (!single || !s.assumeUntaggedSrgb || s.effort !== 3 || s.outputBitDepth !== 'auto' || !s.forceVardct)
       return 'For JPEG pixel conversion at distance 0 use assumed sRGB, effort 3, Auto depth, forced VarDCT and Auto or one thread.';
     return;
@@ -63,8 +68,13 @@ export function formatIssue(file: InputFile, s: Settings, details?: FileDetails)
   const modular = !s.forceVardct && s.mathMode === 'modular';
   const vardct = s.forceVardct && s.mathMode === 'vardct';
   if (['.iff', '.exr', '.avif'].includes(ext)) {
-    const lossless = modular && distance === 0 && effort === 4;
-    const lossy = ext !== '.iff' && vardct && distance >= 0.1 && distance <= 5 && effort <= 9;
+    const comparing = s.preset === 'near-lossless' && s.compareNearLossless;
+    if (comparing && ext === '.iff' && file.iffAlpha)
+      return 'RGBA16 IFF requires lossless conversion. Turn off comparison and choose Modular, distance 0 and effort 4.';
+    if (comparing && (!single || depth !== 'auto' || !vardct || distance < 0.1 || distance > 5 || effort > 9))
+      return 'Comparison requires Auto depth, Auto or one thread, forced VarDCT, distance 0.1–5 and effort 1–9.';
+    const lossless = !comparing && modular && distance === 0 && effort === 4;
+    const lossy = (ext !== '.iff' || comparing) && vardct && distance >= 0.1 && distance <= 5 && effort <= 9;
     if (!single || depth !== 'auto' || !(lossless || lossy))
       return 'Use Auto depth and Auto or one thread. Choose Modular with forced VarDCT off, distance 0 and effort 4.' +
         (ext === '.iff' ? '' : ' Or force VarDCT with distance 0.1–5 and effort 1–9.');

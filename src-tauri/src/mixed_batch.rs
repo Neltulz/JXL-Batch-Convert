@@ -315,6 +315,7 @@ pub enum MixedReceipt {
     Skipped,
     Png(Option<CommitReceipt>),
     PngLosslessComparison(Option<CommitReceipt>),
+    PixelLosslessComparison(Box<MixedReceipt>),
     Jpeg(JpegReceipt),
     Raster(Option<CommitReceipt>),
     #[cfg(windows)]
@@ -351,6 +352,7 @@ impl MixedReceipt {
     fn verified_sizes(&self) -> Option<(u64, u64)> {
         let receipt = match self {
             Self::Skipped => None,
+            Self::PixelLosslessComparison(receipt) => return receipt.verified_sizes(),
             Self::Png(value) | Self::PngLosslessComparison(value) | Self::Raster(value) | Self::Iff(value) => value.as_ref(),
             Self::Jpeg(value) => Some(value.commit()),
             #[cfg(windows)]
@@ -767,15 +769,17 @@ pub(crate) fn run_resolved_observed<
                 }
             }
         };
-        if saved.settings["preset"] == "near-lossless" && saved.settings["compareNearLossless"] == true {
-            if !matches!(job, MixedJob::Png(_)) {
-                return Err(io::Error::new(io::ErrorKind::Unsupported, "Near-lossless comparison currently supports PNG and JXL inputs only."));
+        if !unsupported && saved.settings["preset"] == "near-lossless" && saved.settings["compareNearLossless"] == true {
+            if matches!(job, MixedJob::Jpeg(_) | MixedJob::Raster(_)) {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "Comparison requires two pixel encodes."));
             }
             let relative = if saved.settings["outputMode"] == "specific" {
                 resolve_relative.ok_or_else(|| io::Error::other("Missing source layout"))?(job.id())?
             } else { PathBuf::new() };
             let alt_base = crate::mixed_output_plan::pixel_lossless_base(job.source(), &saved_settings,
-                saved_override.as_ref().and_then(|s| s.encoding.as_ref()), &relative)?;
+                saved_override.as_ref().and_then(|s| s.encoding.as_ref()), &relative,
+                saved_override.as_ref().and_then(|s| s.color.as_ref()),
+                checkpoint_file.get("avifSourceDepth").and_then(|d| d.as_u64()).and_then(|d| u8::try_from(d).ok()))?;
             let target = checkpoint_file.get("losslessOutput").and_then(|v| v.as_str())
                 .map(PathBuf::from).ok_or_else(|| io::Error::other("Missing lossless comparison plan"))?;
             if alt_base.parent() != job.destination().parent()
@@ -987,6 +991,11 @@ pub(crate) fn run_resolved_observed<
                 let actual = single_thread.as_ref().unwrap_or(selected);
                 #[cfg(not(windows))]
                 let actual = selected;
+                if validated_lossless.contains_key(job.id()) && actual.encoder().distance <= 0.0 {
+                    let reason = "Comparison requires a positive near-lossless distance.";
+                    let name = job.source().file_name().and_then(|s| s.to_str()).unwrap_or("source");
+                    return Outcome::Failure { error: io::Error::new(io::ErrorKind::Unsupported, reason), record: serde_json::json!({"name": name, "status": "error", "message": reason}) };
+                }
                 let supports_advanced = match &job {
                     MixedJob::Png(_) | MixedJob::Jpeg(_) | MixedJob::Unsupported(_) => true,
                     #[cfg(windows)]
@@ -1026,13 +1035,22 @@ pub(crate) fn run_resolved_observed<
                 let jxr_review = if jxr_encoding.is_none() {
                     Some("JPEG XR requires supported quality and effort settings, auto depth and one thread")
                 } else { None };
+                let iff_rgb_ok = if validated_lossless.contains_key(job.id()) {
+                    let e = actual.encoder();
+                    e.force_vardct && e.math_mode == "vardct" && (0.1..=5.0).contains(&e.distance)
+                        && (1..=9).contains(&e.effort) && actual.threads() == 1
+                        && matches!(e.output_bit_depth, crate::encoder_arguments::OutputBitDepth::Auto)
+                } else { specialized_encoding_ok };
+                let iff_settings_issue = if validated_lossless.contains_key(job.id()) {
+                    "IFF comparison requires RGB8 sRGB, VarDCT, distance 0.1–5, effort 1–9, auto depth and one thread"
+                } else { "IFF currently requires lossless modular, auto depth, effort 4 and one thread" };
                 let current_iff_review = match choice.and_then(|c| c.color.as_ref()) {
                     Some(Color::RequireMetadata) => Some(("Choose the IFF color interpretation before conversion", Some("iff-unknown-color"))),
-                    Some(Color::Srgb) => if specialized_encoding_ok { None } else { Some(("IFF currently requires lossless modular, auto depth, effort 4 and one thread", None)) },
+                    Some(Color::Srgb) => if iff_rgb_ok { None } else { Some((iff_settings_issue, None)) },
                     Some(Color::LinearSrgb | Color::Acescg) => Some(("This IFF color interpretation requires an explicit supported alpha choice", None)),
                     _ if saved.settings["iffColor"] == "unknown" => Some(("Choose the IFF color interpretation before conversion", Some("iff-unknown-color"))),
                     _ if saved.settings["iffColor"] != "srgb" => Some(("Only sRGB IFF conversion is currently supported", None)),
-                    _ if !specialized_encoding_ok => Some(("IFF currently requires lossless modular, auto depth, effort 4 and one thread", None)),
+                    _ if !iff_rgb_ok => Some((iff_settings_issue, None)),
                     _ => None,
                 };
                 #[cfg(windows)]
@@ -1053,12 +1071,12 @@ pub(crate) fn run_resolved_observed<
                         Ok(false) => (),
                     }
                 }
-                let retry_eligible = match &job { MixedJob::Png(_) | MixedJob::Jpeg(_) => true, #[cfg(windows)] MixedJob::LossyJfif(_) => true, _ => false };
+                let retry_eligible = match &job { MixedJob::Png(_) | MixedJob::Jpeg(_) => true, #[cfg(windows)] MixedJob::LossyJfif(_) | MixedJob::Raster(RasterJob { kind: RasterKind::Jfif { .. }, .. }) => true, _ => false };
                 let retry_base = if saved.settings["existingAction"] == "rename-new" && retry_eligible {
                     match validated_bases.get(job.id()) { Some(path) => Some(path.clone()), None => return Outcome::Fatal(io::Error::other("Missing validated output plan")) }
                 } else { None };
                 #[cfg(windows)]
-                let fallback_base = if saved.settings["jpegFallback"] == true && matches!(&job, MixedJob::LossyJfif(_))
+                let fallback_base = if !validated_lossless.contains_key(job.id()) && saved.settings["jpegFallback"] == true && (matches!(&job, MixedJob::LossyJfif(_)) || (saved.settings["preset"] == "lossless" && matches!(&job, MixedJob::Raster(RasterJob { kind: RasterKind::Jfif { .. }, .. }))))
                     && matches!(actual.encoder().output_bit_depth, crate::encoder_arguments::OutputBitDepth::Auto) {
                     let relative = if saved.settings["outputMode"] == "specific" {
                         let Some(raw)=checkpoint_files.get(job.id()).and_then(|f|f.get("relativeDirectory")).and_then(|v|v.as_str()) else {return Outcome::Fatal(io::Error::other("Missing source layout for JPEG fallback"));};
@@ -1091,6 +1109,11 @@ pub(crate) fn run_resolved_observed<
                         }
                     }
                 } else { false };
+                let mut comparison = validated_lossless.get(&retry_id).map(|(base, target)| crate::near_comparison::Comparison {
+                    plan: png_batch::ComparisonPlan { base, target, checkpoint, id: &retry_id, rename_new: saved.settings["existingAction"] == "rename-new" },
+                    sizes: None, occupied: false,
+                });
+                let fixed_lossless_effort = matches!(job.source().extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase().as_str(), "avif" | "exr");
                 let outcome = match job {
                 MixedJob::Unsupported(job) => {
                     let name=job.source.file_name().and_then(|v|v.to_str()).unwrap_or("source");
@@ -1112,10 +1135,7 @@ pub(crate) fn run_resolved_observed<
                     &failure,
                     retry,
                     timestamps,
-                    validated_lossless.get(&retry_id).map(|(base, target)| png_batch::ComparisonPlan {
-                        base, target, checkpoint, id: &retry_id,
-                        rename_new: saved.settings["existingAction"] == "rename-new",
-                    }),
+                    comparison.as_mut(),
                 ).await {
                     Outcome::Success { value, mut record } => {
                         let actual = effective_encoding.as_ref().unwrap_or(encoding).encoder();
@@ -1172,8 +1192,14 @@ pub(crate) fn run_resolved_observed<
                     Outcome::Fatal(error) => Outcome::Fatal(error),
                     Outcome::Cancelled => Outcome::Cancelled,
                 },
+                #[cfg(windows)]
+                MixedJob::Raster(job) if matches!(&job.kind, RasterKind::Jfif { .. }) && saved.settings["preset"] == "lossless" && saved.settings["jpegFallback"] == true && saved.settings["assumeUntaggedSrgb"] == true && actual.encoder().distance == 0.0 && actual.encoder().math_mode == "modular" && (1..=9).contains(&actual.encoder().effort) && (actual.threads() == 1 || saved.settings["encoderThreads"] == "auto") && matches!(actual.encoder().output_bit_depth, crate::encoder_arguments::OutputBitDepth::Auto) && actual.encoder().force_vardct => {
+                    let Some(base) = fallback_base.as_deref() else { return Outcome::Fatal(io::Error::other("Missing JPEG fallback output plan")); };
+                    crate::lossless_jfif::execute(job, control, &child_cancel, png_tools, timeout, actual.encoder().effort, &budget, reserves, &failure, retry, timestamps, crate::jfif_lossy::FallbackPlan { base, checkpoint, id: &retry_id, rename_new: saved.settings["existingAction"] == "rename-new" }).await
+                }
                 MixedJob::Raster(job) if saved.settings["assumeUntaggedSrgb"] != true
-                    || actual.encoder().distance != 0.0 || actual.encoder().effort != 3
+                    || (matches!(&job.kind, RasterKind::Jfif { .. }) && saved.settings["preset"] == "lossless" && actual.encoder().math_mode != "modular")
+                    || actual.encoder().distance != 0.0 || (actual.encoder().effort != 3 && !(matches!(&job.kind, RasterKind::Jfif { .. }) && saved.settings["preset"] == "lossless" && actual.encoder().math_mode == "modular" && (1..=9).contains(&actual.encoder().effort)))
                     || (actual.threads() != 1 && saved.settings["encoderThreads"] != "auto")
                     || !matches!(actual.encoder().output_bit_depth, crate::encoder_arguments::OutputBitDepth::Auto)
                     || (matches!(&job.kind, RasterKind::Jfif { .. }) && !actual.encoder().force_vardct) => {
@@ -1187,6 +1213,7 @@ pub(crate) fn run_resolved_observed<
                     &child_cancel,
                     png_tools,
                     timeout,
+                    actual.encoder().effort,
                     &budget,
                     reserves,
                     &failure,
@@ -1211,7 +1238,7 @@ pub(crate) fn run_resolved_observed<
                     Outcome::Failure { error:io::Error::new(io::ErrorKind::Unsupported,reason), record:serde_json::json!({"name":name,"status":"error","message":reason}) }
                 }
                 #[cfg(windows)]
-                MixedJob::LossyJfif(job) => match crate::jfif_lossy::execute(job, control, &child_cancel, png_tools, timeout, actual.encoder(), &budget, reserves, &failure, retry, timestamps, fallback_base.as_deref().map(|base| crate::jfif_lossy::FallbackPlan {base, checkpoint, id: &retry_id, rename_new: saved.settings["existingAction"] == "rename-new"})).await {
+                MixedJob::LossyJfif(job) => match crate::jfif_lossy::execute(job, control, &child_cancel, png_tools, timeout, actual.encoder(), &budget, reserves, &failure, retry, timestamps, comparison.as_mut(), fallback_base.as_deref().map(|base| crate::jfif_lossy::FallbackPlan {base, checkpoint, id: &retry_id, rename_new: saved.settings["existingAction"] == "rename-new"})).await {
                     Outcome::Success {value,record} => Outcome::Success {value,record},
                     Outcome::Skipped {value,record} => Outcome::Skipped {value,record},
                     Outcome::Failure {error,record} => Outcome::Failure {error,record},
@@ -1223,13 +1250,7 @@ pub(crate) fn run_resolved_observed<
                     { let (reason, issue) = current_exr_review.unwrap(); crate::exr_batch::review(job, reason, Some(issue)) }
                 }
                 #[cfg(windows)]
-                MixedJob::Exr(job) if lossy_exr.is_some() => match crate::exr_batch::execute_lossy(job, control, &child_cancel, png_tools, timeout, &budget, reserves, &failure, lossy_exr.unwrap(), timestamps).await {
-                    Outcome::Success {value,record} => Outcome::Success {value:MixedReceipt::LossyExr(value),record},
-                    Outcome::Skipped {value,record} => Outcome::Skipped {value:MixedReceipt::LossyExr(value),record},
-                    Outcome::Failure {error,record} => Outcome::Failure {error,record},
-                    Outcome::Fatal(error) => Outcome::Fatal(error),
-                    Outcome::Cancelled => Outcome::Cancelled,
-                },
+                MixedJob::Exr(job) if lossy_exr.is_some() => crate::exr_batch::execute_lossy(job, control, &child_cancel, png_tools, timeout, &budget, reserves, &failure, lossy_exr.unwrap(), comparison.as_mut(), timestamps).await,
                 #[cfg(windows)]
                 MixedJob::Exr(job) => match crate::exr_batch::execute(
                     job,
@@ -1262,7 +1283,7 @@ pub(crate) fn run_resolved_observed<
                         let name=job.source.file_name().and_then(|s|s.to_str()).unwrap_or("source");
                         Outcome::Failure {error:io::Error::new(io::ErrorKind::Unsupported,reason),record:serde_json::json!({"name":name,"status":"error","message":reason})}
                     } else {
-                        match crate::avif_batch::execute(job,control,&child_cancel,png_tools,timeout,avif_encoding.unwrap(),&budget,reserves,&failure,timestamps).await {
+                        match crate::avif_batch::execute(job,control,&child_cancel,png_tools,timeout,avif_encoding.unwrap(),&budget,reserves,&failure,comparison.as_mut(),timestamps).await {
                             Outcome::Success {value,record} => Outcome::Success {value:MixedReceipt::Avif(value),record},
                             Outcome::Skipped {value,record} => Outcome::Skipped {value:MixedReceipt::Avif(value),record},
                             Outcome::Failure {error,record} => Outcome::Failure {error,record},
@@ -1274,51 +1295,51 @@ pub(crate) fn run_resolved_observed<
                 #[cfg(windows)]
                 MixedJob::Jxr(job) => {
                     if let Some(reason) = jxr_review { crate::jxr_batch::review(job, reason) }
-                    else { crate::jxr_batch::execute(job, control, &child_cancel, png_tools, timeout, jxr_encoding.expect("validated JXR encoding"), choice.and_then(|c| c.color.as_ref()) == Some(&Color::Srgb), &budget, reserves, &failure, timestamps).await }
+                    else { crate::jxr_batch::execute(job, control, &child_cancel, png_tools, timeout, jxr_encoding.expect("validated JXR encoding"), choice.and_then(|c| c.color.as_ref()) == Some(&Color::Srgb), &budget, reserves, &failure, comparison.as_mut(), timestamps).await }
                 }
                 #[cfg(windows)]
                 MixedJob::Webp(job) => {
                     let e = actual.encoder();
                     if !actual.assumes_untagged_srgb() || e.distance > 5.0 || !(1..=9).contains(&e.effort) || actual.threads() != 1 || !matches!(e.output_bit_depth, crate::encoder_arguments::OutputBitDepth::Auto | crate::encoder_arguments::OutputBitDepth::Bits(8)) {
                         crate::webp_batch::review(job, "WebP currently requires assumed sRGB, distance 0â€“5, effort 1â€“9, 8-bit or auto depth and one thread")
-                    } else { crate::webp_batch::execute(job, control, &child_cancel, png_tools, actual, timeout, &budget, reserves, &failure, timestamps).await }
+                    } else { crate::webp_batch::execute(job, control, &child_cancel, png_tools, actual, timeout, &budget, reserves, &failure, comparison.as_mut(), timestamps).await }
                 }
                 #[cfg(windows)]
-                MixedJob::Still(job) => crate::still_batch::execute(job, control, &child_cancel, png_tools, actual, timeout, &budget, reserves, &failure, timestamps).await,
+                MixedJob::Still(job) => crate::still_batch::execute(job, control, &child_cancel, png_tools, actual, timeout, &budget, reserves, &failure, comparison.as_mut(), timestamps).await,
                 #[cfg(windows)]
                 MixedJob::Tga(job) => {
                     let e = actual.encoder();
                     if !actual.assumes_untagged_srgb() || e.distance > 5.0 || !(1..=9).contains(&e.effort) || actual.threads() != 1 || !matches!(e.output_bit_depth, crate::encoder_arguments::OutputBitDepth::Auto | crate::encoder_arguments::OutputBitDepth::Bits(8)) {
                         crate::tga_batch::review(job, "TGA currently requires assumed sRGB, distance 0â€“5, effort 1â€“9, 8-bit or auto depth and one thread")
-                    } else { crate::tga_batch::execute(job, control, &child_cancel, png_tools, actual, timeout, &budget, reserves, &failure, timestamps).await }
+                    } else { crate::tga_batch::execute(job, control, &child_cancel, png_tools, actual, timeout, &budget, reserves, &failure, comparison.as_mut(), timestamps).await }
                 }
                 #[cfg(windows)]
                 MixedJob::BmpPixel(job) => {
                     let e = actual.encoder();
                     if !actual.assumes_untagged_srgb() || e.distance > 5.0 || !(1..=9).contains(&e.effort) || actual.threads() != 1 || !matches!(e.output_bit_depth, crate::encoder_arguments::OutputBitDepth::Auto | crate::encoder_arguments::OutputBitDepth::Bits(8)) {
                         crate::bmp_pixel_batch::review(job, "BMP currently requires assumed sRGB, distance 0â€“5, effort 1â€“9, 8-bit or auto depth and one thread")
-                    } else { crate::bmp_pixel_batch::execute(job, control, &child_cancel, png_tools, actual, timeout, &budget, reserves, &failure, timestamps).await }
+                    } else { crate::bmp_pixel_batch::execute(job, control, &child_cancel, png_tools, actual, timeout, &budget, reserves, &failure, comparison.as_mut(), timestamps).await }
                 }
                 #[cfg(windows)]
                 MixedJob::Gif(job) => {
                     let e = actual.encoder();
                     if !actual.assumes_untagged_srgb() || e.distance > 5.0 || !(1..=9).contains(&e.effort) || actual.threads() != 1 || !matches!(e.output_bit_depth, crate::encoder_arguments::OutputBitDepth::Auto | crate::encoder_arguments::OutputBitDepth::Bits(8)) {
                         crate::gif_batch::review(job, "GIF currently requires assumed sRGB, distance 0â€“5, effort 1â€“9, 8-bit or auto depth and one thread")
-                    } else { crate::gif_batch::execute(job, control, &child_cancel, png_tools, actual, timeout, &budget, reserves, &failure, timestamps).await }
+                    } else { crate::gif_batch::execute(job, control, &child_cancel, png_tools, actual, timeout, &budget, reserves, &failure, comparison.as_mut(), timestamps).await }
                 }
                 #[cfg(windows)]
                 MixedJob::Tiff(job) => {
                     let e = actual.encoder();
                     if e.distance > 5.0 || !(1..=9).contains(&e.effort) || actual.threads() != 1 || !matches!(e.output_bit_depth, crate::encoder_arguments::OutputBitDepth::Auto | crate::encoder_arguments::OutputBitDepth::Bits(8) | crate::encoder_arguments::OutputBitDepth::Bits(16)) {
                         crate::tiff_batch::review(job, "TIFF requires distance 0â€“5, effort 1â€“9, 8/16-bit or auto depth and one thread")
-                    } else { crate::tiff_batch::execute(job, control, &child_cancel, png_tools, actual, timeout, &budget, reserves, &failure, timestamps).await }
+                    } else { crate::tiff_batch::execute(job, control, &child_cancel, png_tools, actual, timeout, &budget, reserves, &failure, comparison.as_mut(), timestamps).await }
                 }
                 #[cfg(windows)]
                 MixedJob::Heic(job) => {
                     let e = actual.encoder();
                     if !actual.assumes_untagged_srgb() || e.distance > 5.0 || !(1..=9).contains(&e.effort) || actual.threads() != 1 || !matches!(e.output_bit_depth, crate::encoder_arguments::OutputBitDepth::Auto | crate::encoder_arguments::OutputBitDepth::Bits(8)) {
                         crate::heic_batch::review(job, "HEIC requires explicit sRGB, distance 0â€“5, effort 1â€“9, 8-bit or auto depth and one thread")
-                    } else { crate::heic_batch::execute(job, control, &child_cancel, png_tools, actual, timeout, &budget, reserves, &failure, timestamps).await }
+                    } else { crate::heic_batch::execute(job, control, &child_cancel, png_tools, actual, timeout, &budget, reserves, &failure, comparison.as_mut(), timestamps).await }
                 }
                 MixedJob::IffReview(job) => {
                     if control.is_cancelled()
@@ -1328,7 +1349,7 @@ pub(crate) fn run_resolved_observed<
                     } else if let Some(alpha) = choice.and_then(|c| c.iff_alpha.as_ref()) {
                         #[cfg(windows)]
                         {
-                            if !specialized_encoding_ok {
+                            if !specialized_encoding_ok || comparison.is_some() {
                                 crate::iff_batch::review(job, "IFF RGBA16 requires lossless modular, auto depth, effort 4 and one thread", None)
                             } else {
                                 crate::iff_batch::execute_rgba16(job, alpha, choice.and_then(|c| c.color.as_ref()), control, &child_cancel, png_tools, timeout, &budget, reserves, &failure, timestamps).await
@@ -1344,16 +1365,44 @@ pub(crate) fn run_resolved_observed<
                             control,
                             &child_cancel,
                             png_tools,
+                            actual,
                             timeout,
                             &budget,
                             reserves,
                             &failure,
+                            comparison.as_mut(),
                             timestamps,
                         ).await
                     }
                 }
                 };
                 if retry_failed.load(std::sync::atomic::Ordering::Acquire) { return Outcome::Fatal(io::Error::other("Could not durably update the retry destination")); }
+                let outcome = match (outcome, comparison) {
+                    (Outcome::Failure { record, .. }, Some(comparison)) if comparison.occupied && saved.settings["existingAction"] == "skip" => {
+                        Outcome::Skipped { value: MixedReceipt::Skipped, record: serde_json::json!({
+                            "name": record["name"], "status":"skipped", "outputPath": comparison.plan.target,
+                            "message": "Lossless comparison output already exists"
+                        }) }
+                    }
+                    (Outcome::Success { value, mut record }, Some(comparison)) if comparison.sizes.is_some() => {
+                        let (near, lossless) = comparison.sizes.unwrap();
+                        record["nearLosslessBytes"] = serde_json::json!(near);
+                        record["pixelLosslessBytes"] = serde_json::json!(lossless);
+                        record["comparisonWon"] = serde_json::json!(comparison.won());
+                        if comparison.won() {
+                            record["distance"] = serde_json::json!(0);
+                            record["encoding"] = serde_json::json!("pixel-lossless");
+                            #[cfg(windows)]
+                            if matches!(&value, MixedReceipt::LossyJfif(_)) { record["outputBitDepth"] = serde_json::json!("auto"); }
+                            if fixed_lossless_effort { record["effort"] = serde_json::json!(4); }
+                        }
+                        let value = if comparison.won() && !matches!(value, MixedReceipt::PngLosslessComparison(_)) {
+                            MixedReceipt::PixelLosslessComparison(Box::new(value))
+                        } else { value };
+                        Outcome::Success { value, record }
+                    }
+                    (outcome, _) => outcome,
+                };
                 record_outcome_retention(outcome, saved.settings["keepOriginalIfNotSmaller"] == true,auto_move)
         };
         checkpointed_batch::run_phased_observed(
