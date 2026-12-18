@@ -1,6 +1,21 @@
 import type { ImageMetadata, InputFile, Settings } from '../../../shared/types';
 import type { TooltipContent } from '../components/ui/overlays/no-lag-tooltip';
 
+// Keep in sync with the Tauri mixed-batch dispatcher. Discovery accepts more
+// extensions so that users can see why a file cannot yet be converted.
+const stillExtensions = new Set([
+  '.ico', '.dib', '.psd', '.psb', '.jp2', '.j2k', '.j2c', '.jpc', '.pnm', '.pam', '.ppm', '.pbm', '.pgm'
+]);
+const convertibleExtensions = new Set([
+  '.jpg', '.jpeg', '.jpe', '.jfif', '.png', '.jxl', '.bmp', '.gif', '.exr',
+  '.iff', '.avif', '.webp', '.tga', '.icb', '.vda', '.vst', '.heic', '.heif', '.tif', '.tiff',
+  '.jxr', '.wdp', '.hdp', ...stillExtensions
+]);
+
+export function isConvertibleFormat(extension: string): boolean {
+  return convertibleExtensions.has(extension.toLowerCase());
+}
+
 /** Describe supported, known format limitations without claiming that rejected data is lost. */
 export function fileWarnings(
   file: InputFile,
@@ -17,7 +32,21 @@ export function fileWarnings(
   const warning = (label: string, value: string): void => {
     rows.push({ label, value });
   };
-  if (extension === '.exr') {
+  if (!isConvertibleFormat(extension)) {
+    warning('Unsupported format', 'This format cannot yet be converted by the Tauri app. The original will be kept.');
+    return rows;
+  }
+  if (['.psd', '.psb'].includes(extension)) {
+    warning('Layers', 'Only the saved composite is converted. Layers, masks and document metadata stay in the original, which is always kept.');
+  } else if (['.jp2', '.j2k', '.j2c', '.jpc'].includes(extension)) {
+    warning('JPEG 2000', 'Only a single unsigned grayscale or RGB image is supported. The original is kept.');
+  } else if (extension === '.ico') {
+    warning('Icon', 'Only a single uncompressed 32-bit bitmap is supported. Multi-size and PNG icons are rejected. The original is kept.');
+  } else if (extension === '.dib') {
+    warning('DIB', 'Only uncompressed bottom-up 24-bit DIB images with a 40-byte header are supported. The original is kept.');
+  } else if (['.pnm', '.pbm', '.pgm', '.ppm', '.pam'].includes(extension)) {
+    warning('Portable bitmap', 'Only one integer grayscale or RGB image is supported, with optional PAM alpha. The original is kept.');
+  } else if (extension === '.exr') {
     warning(
       'EXR limits',
       'Supported single-part RGB and RGBA groups can be converted. Other channels are omitted only after review; the original is preserved. Unsupported layouts are rejected.'
@@ -39,18 +68,10 @@ export function fileWarnings(
     );
     if (iffColor === 'unknown' || iffColor === 'require-metadata')
       warning('Color', 'Review this file and choose its IFF source color before conversion.');
-  } else if (['.psd', '.psb'].includes(extension)) {
-    warning(
-      'Layers',
-      'Only the stored composite is converted; Photoshop layers and document data are not included in the JXL.'
-    );
-  } else if (extension === '.ico' || extension === '.cur') {
-    warning('Images', 'Only the largest icon image is converted; other sizes are not included.');
-    if (extension === '.cur') warning('Cursor', 'Cursor hotspot data is not preserved.');
   } else if (['.tif', '.tiff'].includes(extension)) {
     warning(
       'TIFF',
-      'Multiple pages or frames are rejected; tags and extra channels require preservation review.'
+      'Supported single-page RGB TIFFs keep their bit depth and embedded RGB profile. Descriptive tags stay in the original. Multiple pages and unsupported channel layouts are rejected.'
     );
   } else if (['.jxr', '.wdp', '.hdp'].includes(extension)) {
     warning(
@@ -63,7 +84,20 @@ export function fileWarnings(
         'Floating-point or fixed-point JPEG XR requires Auto output bit depth; this file will be rejected with the current override.'
       );
   } else if (['.tga', '.icb', '.vda', '.vst'].includes(extension)) {
-    warning('TGA metadata', 'Extension and developer data may not be preserved.');
+    warning('TGA metadata', 'Extension and developer data may not be preserved. The original is kept.');
+  }
+  if (stillExtensions.has(extension)) {
+    if (metadata?.width && metadata.height && metadata.width * metadata.height > 64 * 1024 * 1024)
+      warning('Image size', 'This image exceeds the 67 megapixel verification limit. The original will be kept.');
+    if (metadata?.hasIcc)
+      warning('Color profile', 'Embedded color profiles are unsupported for this format. The file will be rejected.');
+    if (settings && !settings.assumeUntaggedSrgb)
+      warning('Color', 'Conversion requires the untagged sRGB assumption.');
+    if (outputBitDepth !== undefined && outputBitDepth !== 'auto' &&
+      (outputBitDepth === 10 || outputBitDepth === 12 ||
+        (metadata?.bitDepth && outputBitDepth !== (metadata.bitDepth <= 8 ? 8 : 16))))
+      warning('Bit depth', 'Choose Auto or the matching 8-bit or 16-bit depth. This override will be rejected.');
+    return rows;
   }
   if (
     settings &&

@@ -9,9 +9,9 @@ export function defaultSettings(cjxlPath = ''): Settings {
     cjxlPath,
     preset: 'default',
     outputBitDepth: 'auto',
-    exrAssumeSrgb: false,
+    exrAssumeSrgb: true,
     assumeUntaggedSrgb: true,
-    iffColor: 'unknown',
+    iffColor: 'srgb',
     distance: 1,
     showQuality: false,
     effort: 7,
@@ -31,15 +31,24 @@ export function defaultSettings(cjxlPath = ''): Settings {
     groupOrder: 'auto',
     buffering: 'auto',
     noise: false,
-    noiseIso: 10,
+    noiseIso: 100,
     jpegFallback: true,
+    compareNearLossless: true,
     appendNames: true,
+    filenameHdr: true,
+    filenameMode: true,
+    filenameBitDepth: true,
+    filenameColor: true,
+    filenameProgressive: true,
+    filenameNoise: true,
+    stripFilenameBrackets: true,
+
     outputPrefix: '',
     outputSuffix: '',
     copyOutputCreationTime: true,
     copyOutputModifiedTime: true,
     originalPrefix: '',
-    originalSuffix: ' [original]',
+    originalSuffix: '',
     originalAction: 'keep',
     originalSubfolder: '_JXLBC_Originals',
     protectOriginals: true,
@@ -64,14 +73,14 @@ export function applyPreset(settings: Settings, preset: Settings['preset']): Set
   const presets = {
     default: { distance: 1, effort: 7, mathMode: 'vardct' as const },
     middle: { distance: 1.5, effort: 5, mathMode: 'vardct' as const },
-    screenshot: { distance: 0, effort: 7, mathMode: 'modular' as const },
     lossless: { distance: 0, effort: 7, mathMode: 'modular' as const },
-    'near-lossless': { distance: 0.1, effort: 7, mathMode: 'modular' as const }
+    'near-lossless': { distance: 0.1, effort: 7, mathMode: 'vardct' as const }
   };
   if (preset === 'custom') return { ...settings, preset };
   const next = { ...settings, ...presets[preset], preset };
   return {
     ...next,
-    noise: next.mathMode === 'modular' ? false : next.noise
+    forceVardct: true,
+    noise: next.mathMode === 'modular' || preset === 'near-lossless' ? false : next.noise
   };
 }

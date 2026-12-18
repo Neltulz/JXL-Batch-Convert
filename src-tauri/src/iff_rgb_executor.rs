@@ -62,7 +62,7 @@ pub fn convert(
         cancel,
         || live_probe(&paths, reserves),
         |child_cancel| {
-            convert_inner(
+            crate::publication_phase::single(convert_inner(
                 source,
                 destination,
                 scratch,
@@ -74,11 +74,12 @@ pub fn convert(
                 timeout,
                 child_cancel,
                 None,
-            )
+                None,
+            ))
         },
     )
 }
-pub(crate) fn convert_inner(
+pub(crate) async fn convert_inner(
     source: &Path,
     destination: &Path,
     scratch: &Path,
@@ -90,6 +91,7 @@ pub(crate) fn convert_inner(
     timeout: Duration,
     cancel: &AtomicBool,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
+    source_guard: Option<(SourceSnapshot, crate::source_identity::ReadPin)>,
 ) -> io::Result<CommitReceipt> {
     if color != crate::iff_inspection::IffColor::Srgb
         || !source.is_absolute()
@@ -142,15 +144,17 @@ pub(crate) fn convert_inner(
         scratch,
         &scratch.join(format!("iff-input-{}", uuid::Uuid::new_v4())),
     )?;
+    crate::batch_staging::track_unfinished_intermediate(&input_stage)?;
     input_stage.write_bounded(&ppm, LIMIT, cancel)?;
     let input_verified = input_stage.capture_after_encoding(cancel)?;
+    crate::batch_staging::track_intermediate(&input_stage, &input_verified)?;
     use sha2::{Digest, Sha256};
     if input_verified.identity().sha256 != format!("{:x}", Sha256::digest(&ppm)) {
         return Err(io::Error::other("IFF intermediate changed"));
     }
     let input_snapshot = SourceSnapshot::capture(input_stage.path(), cancel)?;
     let _input_pin = input_snapshot.pin_read_only(cancel)?;
-    let stage = StagedOutput::create(directory, journal)?;
+    let stage = crate::batch_staging::create_jxl(directory, journal)?;
     let encoded = crate::process_runner::run_tool_binary(
         tools.encoder,
         &[
@@ -216,6 +220,10 @@ pub(crate) fn convert_inner(
         },
         reserves,
     )?;
+    drop((input, ppm, encoded));
+    drop(_reservation);
+    drop((source_guard, _source_pin, _input_pin, input_verified, input_snapshot));
+    let (stage, verified, source_snapshot) = crate::publication_phase::Detached::new(stage, verified, source_snapshot).resume(cancel).await?;
     crate::output_commit::commit_iff_rgb(
         IffConvertedStage {
             stage,

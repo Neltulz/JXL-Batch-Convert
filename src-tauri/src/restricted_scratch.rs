@@ -65,6 +65,7 @@ impl RestrictedScratch {
             return Err(e);
         }
         let directory = LockedDirectory::open(&path)?;
+        crate::batch_staging::track_directory(&path, &directory)?;
         Ok(Self {
             path,
             _parent: parent,

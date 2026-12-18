@@ -39,7 +39,7 @@ pub fn review(job: JxrJob, reason: &str) -> Outcome<MixedReceipt, io::Error> {
         record: json!({"name":name,"status":"needs-review","message":reason}),
     }
 }
-pub fn execute(
+pub async fn execute(
     job: JxrJob,
     control: &BatchControl,
     cancel: &AtomicBool,
@@ -58,7 +58,7 @@ pub fn execute(
         .and_then(|s| s.to_str())
         .unwrap_or("source")
         .to_owned();
-    match job.destination.try_exists() {
+    match crate::output_collision::should_skip(&job.destination) {
         Ok(true) => {
             return Outcome::Skipped {
                 value: MixedReceipt::Jxr(None),
@@ -73,7 +73,7 @@ pub fn execute(
         }
         Ok(false) => (),
     }
-    let result = (|| {
+    let result = async {
         if control.is_cancelled() || cancel.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -159,6 +159,9 @@ pub fn execute(
             )?
         };
         pin.assert_unchanged(cancel)?;
+        drop(_reservation);
+        drop((pin, snapshot));
+        let converted = converted.for_publication(cancel).await?;
         let receipt = crate::output_commit::commit_jxr_sdr_with_times(
             converted,
             &job.source,
@@ -167,7 +170,7 @@ pub fn execute(
             timestamps,
         )?;
         Ok((receipt, embedded_icc))
-    })();
+    }.await;
     if result
         .as_ref()
         .err()

@@ -169,6 +169,8 @@ pub fn enumerate(root: &Path) -> io::Result<Vec<Review>> {
             "shell-returned-unverified"
         } else if phases.contains("handoff-attempted-unknown") {
             "handoff-attempted-unknown"
+        } else if phases.contains("staged-unknown") {
+            "staged-needs-review"
         } else {
             "interrupted-needs-review"
         };
@@ -213,6 +215,10 @@ mod tests {
             serde_json::to_vec(&value).unwrap(),
         )
         .unwrap();
+        assert_eq!(
+            enumerate(&root).unwrap()[0].disposition,
+            "staged-needs-review"
+        );
         value["phase"] = "handoff-attempted-unknown".into();
         fs::write(
             root.join(format!("shell-recycle-{id}-handoff-attempted-unknown.json")),

@@ -512,6 +512,9 @@ fn service_requires_explicit_exr_color_and_runs_mixed_job() {
     let paths: HashMap<_, _> = [(e.clone(), third.clone()), (f.clone(), iff.clone())].into();
     let iff_checkpoint = root.join("iff-checkpoint.json");
     let unknown_checkpoint = root.join("iff-unknown-checkpoint.json");
+    let mut iff_value = serde_json::to_value(&settings).unwrap();
+    iff_value["iffColor"] = json!("unknown");
+    let unknown_settings = Settings::parse(iff_value.clone()).unwrap();
     run_resolved(
         |id| {
             paths
@@ -520,7 +523,7 @@ fn service_requires_explicit_exr_color_and_runs_mixed_job() {
                 .ok_or_else(|| io::Error::other("unknown"))
         },
         &[e.clone(), f.clone()],
-        &settings,
+        &unknown_settings,
         unknown_checkpoint.clone(),
         &root.join("journal"),
         &root,
@@ -543,7 +546,6 @@ fn service_requires_explicit_exr_color_and_runs_mixed_job() {
         .unwrap()
         .contains("color interpretation"));
     fs::remove_file(third.with_extension("jxl")).unwrap();
-    let mut iff_value = serde_json::to_value(&settings).unwrap();
     iff_value["iffColor"] = json!("srgb");
     let iff_settings = Settings::parse(iff_value).unwrap();
     let result = run_resolved(

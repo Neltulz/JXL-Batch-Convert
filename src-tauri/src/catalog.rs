@@ -45,6 +45,7 @@ fn error(result: &mut IntakeResult, path: &Path, message: impl ToString) {
 
 /// Enumerates the paths explicitly granted by the platform's picker or drop event.
 /// Callers must authorize each root before calling this function.
+#[cfg(test)]
 pub fn discover(roots: &[PathBuf], excluded_names: &[String]) -> IntakeResult {
     discover_cancellable(roots, excluded_names, &AtomicBool::new(false))
 }

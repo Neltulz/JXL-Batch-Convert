@@ -1,6 +1,20 @@
 import { expect, it } from 'vitest';
 import { AppController } from '../../src/renderer/src/lib/controller.svelte';
 
+it('reports conversion and output publication as separate phases', () => {
+  const model = new AppController();
+  model.running = true;
+  model.staging = true;
+  model.handleConversion({ type: 'staging', completed: 2, total: 3 });
+  expect(model.staged).toBe(2);
+  expect(model.staging).toBe(true);
+  expect(model.completed).toBe(0);
+  model.handleConversion({ type: 'staging', completed: 3, total: 3 });
+  expect(model.staging).toBe(false);
+  model.handleConversion({ type: 'progress', completed: 1, total: 3 });
+  expect(model.completed).toBe(1);
+});
+
 it('retains large-batch outcomes while updating moved and archived originals', () => {
   const model = new AppController();
   model.files = Array.from({ length: 2487 }, (_, n) => ({
@@ -57,4 +71,22 @@ it('retains large-batch outcomes while updating moved and archived originals', (
   expect(model.files).toHaveLength(2486);
   expect(model.selectedId).toBe('');
   expect(model.results.f2486.original?.status).toBe('archived');
+});
+
+
+it('offers another conversion for retained files and removes only successes when requested', () => {
+  const model = new AppController();
+  model.files = [
+    { id: 'a', path: 'C:\\in\\a.png', name: 'a.png', directory: 'C:\\in', extension: '.png', size: 1 },
+    { id: 'b', path: 'C:\\in\\b.png', name: 'b.png', directory: 'C:\\in', extension: '.png', size: 1 }
+  ];
+  model.statuses = { a: 'success', b: 'success' };
+  expect(model.startableFiles).toHaveLength(2);
+  model.statuses = { a: 'success', b: 'error' };
+  expect(model.startableFiles.map((file) => file.id)).toEqual(['b']);
+  model.clearSuccessful = true;
+  Object.defineProperty(window, 'desktop', { configurable: true, value: { bootstrap: () => Promise.reject(new Error('offline')) } });
+  model.handleConversion({ type: 'finished', summary: { succeeded: 1, failed: 1, skipped: 0, cancelled: false } });
+  expect(model.files.map((file) => file.id)).toEqual(['b']);
+  Reflect.deleteProperty(window, 'desktop');
 });

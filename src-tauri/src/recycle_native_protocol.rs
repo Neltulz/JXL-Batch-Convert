@@ -50,6 +50,20 @@ fn authorize_handoff(
 }
 impl Drop for Guard {
     fn drop(&mut self) {
+        // Before authorization, give the helper a chance to unseal the staging
+        // directory for manual recovery. Only R can request shell recycling.
+        if let Some(mut input) = self.child.stdin.take() {
+            if input.write_all(b"C").is_ok() {
+                drop(input);
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    if matches!(self.child.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -213,10 +227,10 @@ fn recycle_inner(
             "Staged original requires review",
         ));
     }
-    let mut input = guard
+    let input = guard
         .child
         .stdin
-        .take()
+        .as_mut()
         .ok_or_else(|| io::Error::other("Recycle helper input unavailable"))?;
     authorize_handoff(
         || {
@@ -227,11 +241,18 @@ fn recycle_inner(
                 "handoff-attempted-unknown",
                 &stage,
                 receipt,
-            )
+            )?;
+            if cancel.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Cancelled before recycle handoff",
+                ));
+            }
+            Ok(())
         },
-        &mut input,
+        input,
     )?;
-    drop(input);
+    drop(guard.child.stdin.take());
     guard.wait_line("RECYCLED", deadline, cancel)?;
     marker(
         &journal,
@@ -274,6 +295,7 @@ pub async fn recycle_coordinated(
     catalog: &crate::drop_intake::DropState,
     thumbnails: &crate::thumbnail_commands::ThumbnailState,
     file_id: &str,
+    notice: &mpsc::Sender<crate::original_move_coordinator::MoveNotice>,
 ) -> io::Result<PathBuf> {
     let _batch = coordinator.lock_for_original_action()?;
     if !eligibility.matches_receipt(receipt) {
@@ -309,7 +331,12 @@ pub async fn recycle_coordinated(
         },
     );
     if attempted.get() {
-        lease.invalidate_uncertain().map_err(io::Error::other)?;
+        let invalidated = lease.invalidate_uncertain();
+        for alias in aliases {
+            let _ = notice
+                .send(crate::original_move_coordinator::MoveNotice::Invalidated { file_id: alias });
+        }
+        invalidated.map_err(io::Error::other)?;
     }
     drop(guards);
     result
@@ -339,6 +366,50 @@ mod tests {
         assert!(recorded);
         assert_eq!(shell, b"R");
     }
+    #[test]
+    fn native_stage_without_authorization_preserves_recoverable_original() {
+        use crate::{
+            output_transaction::StagedOutput, pixel_conversion::ConvertedStage,
+            source_identity::SourceSnapshot,
+        };
+        use std::fs;
+        let helper = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("bin/remove-original.exe");
+        if !helper.is_file() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("jxl-recycle-abort-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("source.png");
+        fs::write(&source, b"original").unwrap();
+        let cancel = AtomicBool::new(false);
+        let staged = StagedOutput::create(&root, &root.join("journal")).unwrap();
+        staged.write_bounded(b"output", 32, &cancel).unwrap();
+        let verified = staged.capture_after_encoding(&cancel).unwrap();
+        let snapshot = SourceSnapshot::capture(&source, &cancel).unwrap();
+        let receipt = crate::output_commit::commit_png(
+            ConvertedStage::fixture(staged, verified, source.clone(), snapshot),
+            &source,
+            &root.join("output.jxl"),
+            &cancel,
+        )
+        .unwrap();
+        let destination = root
+            .join(format!(".jxl-recycle-{}", uuid::Uuid::new_v4()))
+            .join("source.png");
+        let mut guard = start(&helper, &receipt, &destination).unwrap();
+        guard
+            .wait_line("STAGED", Instant::now() + Duration::from_secs(10), &cancel)
+            .unwrap();
+        drop(guard);
+        assert_eq!(fs::read(&destination).unwrap(), b"original");
+        fs::rename(&destination, &source).unwrap();
+        assert_eq!(fs::read(&receipt.destination).unwrap(), b"output");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn failed_spawn_invalidates_catalog_and_keeps_original_for_review() {
         use crate::{
@@ -389,6 +460,7 @@ mod tests {
             .unwrap();
             let json = serde_json::to_value(intake).unwrap();
             let id = json["files"][0]["id"].as_str().unwrap();
+            let (notice, events) = mpsc::channel();
             let result = recycle_coordinated(
                 eligibility,
                 &receipt,
@@ -400,10 +472,14 @@ mod tests {
                 &catalog,
                 &crate::thumbnail_commands::ThumbnailState::default(),
                 id,
+                &notice,
             )
             .await;
             assert!(result.is_err());
             assert!(catalog.resolve_id(id).is_err());
+            assert!(
+                matches!(events.try_recv(), Ok(crate::original_move_coordinator::MoveNotice::Invalidated { file_id }) if file_id == id)
+            );
             assert_eq!(fs::read(&source).unwrap(), b"original");
             assert_eq!(
                 crate::recycle_native_review::enumerate(&journal).unwrap()[0].disposition,

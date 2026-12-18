@@ -47,7 +47,7 @@ pub fn verify(
             "Invalid JPEG verification request",
         ));
     }
-    let snapshot = SourceSnapshot::capture(jxl, cancel)?;
+    let snapshot = SourceSnapshot::capture_output(jxl, cancel)?;
     #[cfg(windows)]
     {
         let mut sink = HashSink {
@@ -67,7 +67,7 @@ pub fn verify(
             timeout,
         )
         .map_err(io::Error::other)?;
-        snapshot.assert_unchanged(cancel)?;
+        snapshot.assert_output_unchanged(cancel)?;
         Ok(sink.length == expected.size
             && format!("{:x}", sink.hash.finalize()).eq_ignore_ascii_case(&expected.sha256))
     }

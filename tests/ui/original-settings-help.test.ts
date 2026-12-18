@@ -13,11 +13,12 @@ afterEach(async () => {
 it('provides contextual, keyboard-accessible explanations for original handling', () => {
   const restorePopover = installPopoverStub();
   const model = new AppController();
+  model.settings.protectedOriginalAction = 'archive';
   const root = render(OriginalSettings, { model });
   expect(root.textContent).not.toContain('Recycle Bin first moves');
   for (const [label, detail] of [
     ['About After successful conversion', 'Permanent deletion cannot be undone'],
-    ['About Protected originals', 'NTFS alternate streams'],
+    ['About Protected originals', 'matching source and output identities'],
     ['About archive preview', '1600 pixels']
   ]) {
     hideTooltip(undefined, true);

@@ -16,10 +16,10 @@ function inputFor(root: HTMLElement, label: string): HTMLInputElement {
     (input) => input.getAttribute('aria-label') === label
   );
   if (named) return named;
-  const id = [...root.querySelectorAll('label')].find(
+  const fieldLabel = [...root.querySelectorAll('label')].find(
     (node) => node.textContent === label
-  )!.htmlFor;
-  return root.querySelector(`[id="${id}"]`)!;
+  )!;
+  return fieldLabel.querySelector('input') ?? root.querySelector(`[id="${fieldLabel.htmlFor}"]`)!;
 }
 
 function selectAdvanced(root: HTMLElement): void {
@@ -54,6 +54,7 @@ it('disables only unsupported advanced options and permits resetting incompatibl
   expect(inputFor(root, 'Faster decoding (0–4)').disabled).toBe(true);
   expect(inputFor(root, 'Alpha distance (0–25)').disabled).toBe(true);
   expect(inputFor(root, 'Encoder input buffering').disabled).toBe(true);
+  expect(inputFor(root, 'Progressive rendering').disabled).toBe(true);
   const order = [...root.querySelectorAll('select')].find((select) => select.value === 'center')!;
   expect(order.disabled).toBe(true);
   const reset = [...root.querySelectorAll('button')].find(
@@ -67,7 +68,7 @@ it('disables only unsupported advanced options and permits resetting incompatibl
       groupOrder: 'auto',
       buffering: 'auto',
       keepInvisible: true,
-      progressive: true
+      progressive: false
     })
   );
 });
@@ -84,6 +85,26 @@ it('shows discovery failures without treating unknown capabilities as unsupporte
   );
   selectAdvanced(root);
   expect(inputFor(root, 'Faster decoding (0–4)').disabled).toBe(false);
+});
+
+it('passes advanced PNG settings and explicit precision through the normal batch start', async () => {
+  const model = new AppController();
+  model.files = [{ id: 'png', path: 'in.png', name: 'in.png', directory: '', extension: '.png', size: 1 }];
+  const settings = {
+    ...defaultSettings(),
+    progressive: true,
+    groupOrder: 'center' as const,
+    fasterDecoding: 2,
+    alphaDistance: 1,
+    keepInvisible: false,
+    buffering: 'streaming' as const,
+    outputBitDepth: 12 as const
+  };
+  model.settings = settings;
+  const startBatch = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(window, 'desktop', { configurable: true, value: { startBatch } });
+  await model.start();
+  expect(startBatch).toHaveBeenCalledWith(expect.objectContaining({ fileIds: ['png'], settings }));
 });
 
 it.each([

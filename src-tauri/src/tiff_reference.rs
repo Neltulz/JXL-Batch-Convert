@@ -2,7 +2,7 @@
 //! Unprofiled RGB is accepted only under explicit sRGB assumption. This is not a
 //! publication or original-action capability and is not registered with IPC.
 use crate::{
-    process_runner::run_tool_binary_limited,
+    process_runner::run_raster_binary_limited,
     source_identity::{SourceIdentity, SourceSnapshot},
 };
 use serde::Deserialize;
@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 const MAX_PIXELS: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_PROFILE: usize = 1024 * 1024;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Metadata {
@@ -20,12 +21,16 @@ struct Metadata {
     height: u32,
     depth: u8,
     alpha: bool,
+    profile_bytes: usize,
+    ancillary: bool,
 }
 pub struct Reference {
     pub width: u32,
     pub height: u32,
     pub depth: u8,
     pub alpha: bool,
+    pub icc: Option<Vec<u8>>,
+    pub ancillary: bool,
     pixels: Vec<u8>,
     source: SourceSnapshot,
     pin: crate::source_identity::ReadPin,
@@ -33,6 +38,38 @@ pub struct Reference {
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
+
+fn validate_rgb_icc(profile: &[u8]) -> io::Result<()> {
+    crate::icc_profile::validate_icc(profile)?;
+    if profile.len() < 132
+        || !matches!(&profile[12..16], b"scnr" | b"mntr" | b"prtr" | b"spac")
+        || &profile[16..20] != b"RGB "
+        || !matches!(&profile[20..24], b"XYZ " | b"Lab ")
+    {
+        return Err(invalid("TIFF ICC profile is not an RGB image profile"));
+    }
+    let word = |bytes: &[u8]| u32::from_be_bytes(bytes.try_into().unwrap()) as usize;
+    let tag_count = word(&profile[128..132]);
+    let table_end = tag_count
+        .checked_mul(12)
+        .and_then(|size| 132usize.checked_add(size))
+        .filter(|end| tag_count > 0 && *end <= profile.len())
+        .ok_or_else(|| invalid("Invalid TIFF ICC tag table"))?;
+    for tag in profile[132..table_end].chunks_exact(12) {
+        let offset = word(&tag[4..8]);
+        let size = word(&tag[8..12]);
+        if offset < table_end
+            || size < 8
+            || offset
+                .checked_add(size)
+                .is_none_or(|end| end > profile.len())
+        {
+            return Err(invalid("Invalid TIFF ICC tag table"));
+        }
+    }
+    Ok(())
+}
+
 pub fn read(
     source: &Path,
     expected: &SourceIdentity,
@@ -41,8 +78,7 @@ pub fn read(
     cancel: &AtomicBool,
     timeout: Duration,
 ) -> io::Result<Reference> {
-    if !assume_srgb
-        || !source.is_absolute()
+    if !source.is_absolute()
         || !helper.is_absolute()
         || !source
             .extension()
@@ -50,22 +86,26 @@ pub fn read(
             .is_some_and(|s| s.eq_ignore_ascii_case("tif") || s.eq_ignore_ascii_case("tiff"))
         || timeout.is_zero()
     {
-        return Err(invalid(
-            "TIFF requires an explicit sRGB assumption and valid paths",
-        ));
+        return Err(invalid("Invalid TIFF reference request"));
     }
     let snapshot = SourceSnapshot::capture(source, cancel)?;
     if &snapshot.identity != expected {
         return Err(invalid("TIFF changed since acceptance"));
     }
     let pin = snapshot.pin_read_only(cancel)?;
-    let (pixels, stderr) = run_tool_binary_limited(
+    let mode = if assume_srgb {
+        "--assume-srgb"
+    } else {
+        "--require-icc"
+    };
+    let (mut pixels, stderr) = run_raster_binary_limited(
         helper,
-        &[source.as_os_str().into(), "--assume-srgb".into()],
+        &[source.as_os_str().into(), mode.into()],
         cancel,
         timeout,
-        MAX_PIXELS,
+        MAX_PIXELS + MAX_PROFILE,
         512 * 1024 * 1024,
+        None,
     )
     .map_err(|e| match e {
         crate::process_runner::ToolError::Cancelled => {
@@ -77,28 +117,48 @@ pub fn read(
         crate::process_runner::ToolError::Failed {
             code: Some(1),
             stderr,
-            ..
-        } if stderr.trim() == "Unsupported or invalid TIFF" => io::Error::new(
-            io::ErrorKind::Unsupported,
-            "TIFF layout, alpha or metadata needs review",
-        ),
+            kind,
+        } => match stderr.trim() {
+            "Unsupported or invalid TIFF" => io::Error::new(
+                io::ErrorKind::Unsupported,
+                "TIFF layout, alpha or metadata needs review",
+            ),
+            "TIFF without an ICC profile requires the sRGB assumption" => {
+                io::Error::new(io::ErrorKind::Unsupported, stderr.trim())
+            }
+            _ => io::Error::other(crate::process_runner::ToolError::Failed {
+                code: Some(1),
+                kind,
+                stderr,
+            }),
+        },
         other => io::Error::other(other),
     })?;
     let meta: Metadata =
         serde_json::from_str(stderr.trim()).map_err(|_| invalid("Invalid TIFF helper metadata"))?;
-    let size = (meta.width as usize)
+    let sample_bytes = (meta.width as usize)
         .checked_mul(meta.height as usize)
         .and_then(|v| v.checked_mul(if meta.alpha { 4 } else { 3 }))
-        .and_then(|v| v.checked_mul((meta.depth / 8) as usize));
+        .and_then(|v| v.checked_mul((meta.depth / 8) as usize))
+        .filter(|bytes| *bytes <= MAX_PIXELS);
     if meta.width == 0
         || meta.height == 0
         || meta.width > 8192
         || meta.height > 8192
         || !matches!(meta.depth, 8 | 16)
-        || size != Some(pixels.len())
+        || meta.profile_bytes > MAX_PROFILE
+        || (!assume_srgb && meta.profile_bytes == 0)
+        || sample_bytes.and_then(|size| size.checked_add(meta.profile_bytes)) != Some(pixels.len())
     {
         return Err(invalid("TIFF helper dimensions or samples invalid"));
     }
+    let icc = if meta.profile_bytes == 0 {
+        None
+    } else {
+        let profile = pixels.split_off(pixels.len() - meta.profile_bytes);
+        validate_rgb_icc(&profile)?;
+        Some(profile)
+    };
     pin.assert_unchanged(cancel)?;
     snapshot.assert_unchanged(cancel)?;
     Ok(Reference {
@@ -106,6 +166,8 @@ pub fn read(
         height: meta.height,
         depth: meta.depth,
         alpha: meta.alpha,
+        icc,
+        ancillary: meta.ancillary,
         pixels,
         source: snapshot,
         pin,
@@ -122,7 +184,7 @@ impl Reference {
     /// PNG must come from an independent bounded JXL decoder; exact mode checks
     /// all samples, lossy mode checks geometry, precision, color and exact alpha.
     pub fn verify_png(&self, data: &[u8], lossless: bool, cancel: &AtomicBool) -> io::Result<()> {
-        if data.len() > MAX_PIXELS || cancel.load(Ordering::Relaxed) {
+        if data.len() > 20 * 1024 * 1024 || cancel.load(Ordering::Relaxed) {
             return Err(invalid("Invalid TIFF verification input"));
         }
         let mut decoder = png::Decoder::new(Cursor::new(data));
@@ -142,13 +204,19 @@ impl Reference {
         } else {
             png::BitDepth::Eight
         };
+        let color_verified = match &self.icc {
+            Some(icc) if lossless => {
+                info.srgb.is_none() && info.icc_profile.as_deref() == Some(icc.as_slice())
+            }
+            Some(_) => info.srgb.is_some() || info.icc_profile.is_some(),
+            None => info.srgb.is_some() && info.icc_profile.is_none(),
+        };
         if info.width != self.width
             || info.height != self.height
             || info.color_type != color
             || info.bit_depth != depth
             || info.interlaced
-            || info.srgb.is_none()
-            || info.icc_profile.is_some()
+            || !color_verified
             || reader.output_buffer_size() != self.pixels.len()
         {
             return Err(invalid("Decoded TIFF output properties differ"));

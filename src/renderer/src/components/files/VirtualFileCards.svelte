@@ -3,9 +3,9 @@
   import { DragDropProvider, PointerSensor, KeyboardSensor } from '@dnd-kit/svelte';
   import { move } from '@dnd-kit/helpers';
   import type { AppController } from '../../lib/controller.svelte';
-  import type { InputFile } from '../../../../shared/types';
+  import type { InputFile, ThumbnailPreview } from '../../../../shared/types';
   import FileQueueCard from './FileQueueCard.svelte';
-  import { virtualOffsets, virtualRange } from './virtual-range';
+  import { VirtualHeightIndex } from './virtual-range';
 
   let { model, scrollContainer }: { model: AppController; scrollContainer?: HTMLDivElement } =
     $props();
@@ -13,19 +13,53 @@
   let viewportTop = $state(0);
   let viewportHeight = $state(600);
   let revision = $state(0);
+  let layoutRevision = $state(0);
   let lastWidth = 0;
   const heights = new Map<string, number>();
+  // Virtualized cards are destroyed while scrolling; keep a bounded preview
+  // cache at the queue level so remounting a card does not decode it again.
+  const previews = new Map<string, ThumbnailPreview>();
+  const previewKey = (file: InputFile): string => JSON.stringify([file.id, file.path, file.size, file.sourceTimes?.modifiedNs]);
+  const fileIndex = $derived.by(() => new Map(model.files.map((file, index) => [file.id, index])));
+  function cachedPreview(file: InputFile): ThumbnailPreview | undefined {
+    const key = previewKey(file);
+    const preview = previews.get(key);
+    if (preview) {
+      previews.delete(key);
+      previews.set(key, preview);
+    }
+    return preview;
+  }
+  function rememberPreview(file: InputFile, preview: ThumbnailPreview): void {
+    const key = previewKey(file);
+    const index = fileIndex.get(file.id);
+    if (index === undefined || previewKey(model.files[index]) !== key) return;
+    previews.delete(key);
+    previews.set(key, preview);
+    if (previews.size > 256) previews.delete(previews.keys().next().value!);
+  }
+  $effect(() => {
+    const indices = fileIndex;
+    for (const key of previews.keys()) {
+      const [id] = JSON.parse(key) as [string];
+      const index = indices.get(id);
+      if (index === undefined || previewKey(model.files[index]) !== key) previews.delete(key);
+    }
+  });
   const gap = 8;
-  const offsets = $derived.by(() => {
-    revision;
-    return virtualOffsets(
+  const heightIndex = $derived.by(() => {
+    layoutRevision;
+    return new VirtualHeightIndex(
       model.files.map((file) => file.id),
       heights,
       88,
       gap
     );
   });
-  const range = $derived(virtualRange(offsets, viewportTop, viewportHeight, 4));
+  const range = $derived.by(() => {
+    revision;
+    return heightIndex.range(viewportTop, viewportHeight, 4);
+  });
   let focusedId = $state<string | null>(null);
   const sensors = [PointerSensor, KeyboardSensor];
   type DragProps = ComponentProps<typeof DragDropProvider>;
@@ -49,7 +83,7 @@
     | { kind: 'spacer'; key: string; height: number }
     | { kind: 'file'; key: string; index: number; file: InputFile };
   const rows = $derived.by(() => {
-    const focused = focusedId ? model.files.findIndex((file) => file.id === focusedId) : -1;
+    const focused = focusedId ? (fileIndex.get(focusedId) ?? -1) : -1;
     const indices: number[] = [];
     if (focused >= 0 && focused < range.start) indices.push(focused);
     for (let i = range.start; i < range.end; i++) indices.push(i);
@@ -57,17 +91,18 @@
     const result: Row[] = [];
     let cursor = 0;
     for (const index of indices) {
-      if (offsets[index] > cursor)
-        result.push({ kind: 'spacer', key: `gap-${index}`, height: offsets[index] - cursor });
+      const offset = heightIndex.offset(index);
+      if (offset > cursor)
+        result.push({ kind: 'spacer', key: `gap-${index}`, height: offset - cursor });
       result.push({
         kind: 'file',
         key: `file-${model.files[index].id}`,
         index,
         file: model.files[index]
       });
-      cursor = offsets[index + 1];
+      cursor = heightIndex.offset(index + 1);
     }
-    const remaining = offsets[model.files.length] - cursor;
+    const remaining = heightIndex.offset(model.files.length) - cursor;
     if (remaining > 0) result.push({ kind: 'spacer', key: 'gap-end', height: remaining });
     return result;
   });
@@ -95,7 +130,7 @@
     const width = scrollContainer.clientWidth;
     if (width && lastWidth && width !== lastWidth) {
       heights.clear();
-      revision++;
+      layoutRevision++;
     }
     if (width) lastWidth = width;
     viewportTop = Math.max(0, scrollContainer.scrollTop - listTop());
@@ -106,6 +141,8 @@
       const height = node.getBoundingClientRect().height;
       if (height > 0 && Math.abs((heights.get(id) ?? 0) - height) > 0.5) {
         heights.set(id, height);
+        const index = fileIndex.get(id);
+        if (index !== undefined) heightIndex.setHeight(index, height);
         revision++;
       }
     };
@@ -150,7 +187,7 @@
     const index = current + (forward ? 1 : -1);
     if (list.querySelector(`.file-card[aria-posinset="${index + 1}"]`)) return;
     event.preventDefault();
-    scrollContainer.scrollTop = listTop() + offsets[index];
+    scrollContainer.scrollTop = listTop() + heightIndex.offset(index);
     refresh();
     await tick();
     const next = list.querySelector<HTMLElement>(`.file-card[aria-posinset="${index + 1}"]`);
@@ -177,6 +214,8 @@
       {#key row.file.path}
       <FileQueueCard
         file={row.file}
+        cachedPreview={cachedPreview(row.file)}
+        onpreview={(preview) => rememberPreview(row.file, preview)}
         status={model.statuses[row.file.id] ?? 'Queued'}
         selected={model.selectedId === row.file.id}
         disabled={model.running}

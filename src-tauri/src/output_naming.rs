@@ -54,12 +54,20 @@ pub struct NamingSettings<'a> {
     pub prefix: &'a str,
     pub suffix: &'a str,
     pub append_names: bool,
+    pub filename_hdr: bool,
+    pub filename_mode: bool,
+    pub filename_bit_depth: bool,
+    pub filename_color: bool,
+    pub filename_progressive: bool,
+    pub filename_noise: bool,
+    pub strip_filename_brackets: bool,
     /// None means auto precision.
     pub output_bit_depth: Option<u8>,
     pub distance: f64,
     pub effort: u8,
     pub force_vardct: bool,
     pub progressive: bool,
+    pub preserves_transparency: bool,
     pub noise: bool,
     pub noise_iso: f64,
     pub modular: bool,
@@ -76,57 +84,19 @@ fn number(n: f64) -> String {
     n.to_string()
 }
 
-fn raster(extension: &str) -> bool {
-    matches!(
-        extension,
-        "webp"
-            | "tif"
-            | "tiff"
-            | "bmp"
-            | "dib"
-            | "heic"
-            | "heif"
-            | "jp2"
-            | "j2k"
-            | "j2c"
-            | "jpc"
-            | "psd"
-            | "psb"
-            | "tga"
-            | "icb"
-            | "vda"
-            | "vst"
-            | "ico"
-            | "cur"
-            | "dds"
-            | "pcx"
-            | "qoi"
-            | "pbm"
-            | "pgm"
-            | "xbm"
-            | "xpm"
-            | "sgi"
-            | "rgb"
-            | "rgba"
-            | "bw"
-            | "ras"
-            | "sun"
-            | "ff"
-            | "farbfeld"
-            | "dcx"
-            | "pict"
-            | "pct"
-            | "six"
-            | "sixel"
-            | "wbmp"
-            | "otb"
-            | "mtv"
-            | "palm"
-            | "pdb"
-            | "cal"
-            | "cals"
-            | "mng"
-    )
+
+
+/// Remove complete bracketed sections, leaving unmatched brackets untouched.
+fn strip_bracketed(stem: &str) -> String {
+    let mut result = String::new();
+    let mut remaining = stem;
+    while let Some(start) = remaining.find('[') {
+        let Some(end) = remaining[start + 1..].find(']') else { break; };
+        result.push_str(&remaining[..start]);
+        remaining = &remaining[start + 1 + end + 1..];
+    }
+    result.push_str(remaining);
+    result.trim().to_owned()
 }
 
 fn valid_windows_name(name: &str) -> bool {
@@ -236,7 +206,7 @@ pub fn output_path(
         None
     };
     let mut property_parts = Vec::new();
-    if let Some(hdr) = properties.hdr {
+    if let Some(hdr) = properties.hdr.filter(|_| settings.append_names && settings.filename_hdr) {
         property_parts.push(format!(
             "HDR-{}",
             match hdr {
@@ -246,7 +216,7 @@ pub fn output_path(
             }
         ));
     }
-    if let Some(bits @ 10..=64) = properties.bit_depth {
+    if let Some(bits @ 10..=64) = properties.bit_depth.filter(|_| settings.append_names && settings.filename_bit_depth) {
         property_parts.push(format!("src-{bits}bit"));
     }
     let properties_tag = if property_parts.is_empty() {
@@ -261,40 +231,48 @@ pub fn output_path(
         {
             format!(" [JPEG transcode e{effort}]")
         } else {
-            let output_depth = depth.or_else(|| {
-                if extension == "exr" {
-                    Some(32)
-                } else if extension == "avif" || raster(&extension) {
-                    Some(16)
-                } else {
-                    None
-                }
+            let output_depth = depth.or_else(|| match extension.as_str() {
+                "avif" => Some(16),
+                "png" | "tif" | "tiff" | "jpg" | "jpeg" | "jpe" | "jfif" | "tga" | "icb" | "vda" | "vst" | "bmp" | "gif" => properties.bit_depth,
+                _ => None,
             });
-            let mut tag = format!(" [d{} e{effort}", number(distance).replace('.', "-"));
-            if let Some(bits) = output_depth {
+            let reduces_precision = properties.bit_depth.zip(depth)
+                .is_some_and(|(source_bits, output_bits)| output_bits < source_bits)
+                || (extension == "jxl" && properties.bit_depth.is_none() && depth.is_some());
+            let may_change_alpha = matches!(extension.as_str(), "png" | "jxl") && !settings.preserves_transparency;
+            let label = if distance == 0.0 && !reduces_precision && !may_change_alpha { "pixel lossless " } else { "" };
+            let mut tag = format!(" [{label}d{} e{effort}", number(distance).replace('.', "-"));
+            if settings.filename_mode {
+                tag.push_str(if distance == 0.0 || settings.modular { " modular" } else { " VarDCT" });
+            }
+            if let Some(bits) = output_depth.filter(|_| settings.filename_bit_depth) {
                 tag.push_str(&format!(" out-{bits}bit"));
             }
-            if settings.progressive {
+            if settings.progressive && settings.filename_progressive {
                 tag.push_str(" prog");
             }
-            if settings.noise && distance > 0.0 && !settings.modular {
+            if settings.noise && settings.filename_noise && distance > 0.0 && !settings.modular {
                 tag.push_str(&format!(" noise{}", number(settings.noise_iso)));
             }
-            if let Some(label) = iff_label {
+            if let Some(label) = iff_label.filter(|_| settings.filename_color) {
                 tag.push_str(&format!(" {label}"));
             }
             tag.push(']');
             tag
         }
     } else {
-        iff_label
-            .map(|label| format!(" [{label}]"))
-            .unwrap_or_default()
+        String::new()
     };
     let stem = Path::new(source.name)
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or("Invalid input filename.")?;
+    let cleaned;
+    let stem = if settings.strip_filename_brackets {
+        cleaned = strip_bracketed(stem);
+        if cleaned.is_empty() { return Err("Removing bracketed text leaves an empty filename."); }
+        cleaned.as_str()
+    } else { stem };
     let name = format!(
         "{}{stem}{properties_tag}{}{tag}.jxl",
         settings.prefix, settings.suffix
@@ -326,11 +304,15 @@ mod tests {
             prefix: "",
             suffix: "",
             append_names: true,
+            filename_hdr: true, filename_mode: true, filename_bit_depth: true,
+            filename_color: true, filename_progressive: true, filename_noise: true,
+            strip_filename_brackets: true,
             output_bit_depth: None,
             distance: 1.0,
             effort: 7,
             force_vardct: true,
             progressive: false,
+            preserves_transparency: true,
             noise: false,
             noise_iso: 10.0,
             modular: false,
@@ -349,18 +331,18 @@ mod tests {
         };
         assert_eq!(
             name(output_path(&source("photo.avif"), &s, p).unwrap()),
-            "photo [HDR-PQ src-10bit] [d1 e7 out-16bit].jxl"
+            "photo [HDR-PQ src-10bit] [d1 e7 VarDCT out-16bit].jxl"
         );
     }
     #[test]
-    fn iff_color_is_tagged_even_without_encoding_suffix() {
+    fn iff_color_is_hidden_when_encoding_suffix_is_disabled() {
         let mut s = settings();
         s.append_names = false;
         let mut f = source("image.IFF");
         f.color_choice = Some(ColorChoice::LinearSrgb);
         assert_eq!(
             name(output_path(&f, &s, ImageProperties::default()).unwrap()),
-            "image [LsRGB].jxl"
+            "image.jxl"
         );
     }
     #[test]
@@ -376,7 +358,7 @@ mod tests {
         f.overrides.output_bit_depth = Some(Some(16));
         assert_eq!(
             name(output_path(&f, &s, ImageProperties::default()).unwrap()),
-            "image [d1 e5 out-16bit].jxl"
+            "image [d1 e5 VarDCT out-16bit].jxl"
         );
     }
     #[test]
@@ -400,6 +382,51 @@ mod tests {
         let mut f = source("photo.png");
         f.relative_directory = Path::new("../other");
         assert!(output_path(&f, &s, ImageProperties::default()).is_err());
+    }
+    #[test]
+    fn lossless_pixel_names_differ_from_jpeg_transcodes() {
+        let mut s = settings();
+        s.distance = 0.0;
+        s.modular = true;
+        assert_eq!(name(output_path(&source("image.png"), &s, ImageProperties::default()).unwrap()),
+            "image [pixel lossless d0 e7 modular].jxl");
+        s.output_bit_depth = Some(16);
+        assert_eq!(name(output_path(&source("image.png"), &s, ImageProperties::default()).unwrap()),
+            "image [pixel lossless d0 e7 modular out-16bit].jxl");
+        s.output_bit_depth = Some(8);
+        assert_eq!(name(output_path(&source("image.png"), &s, ImageProperties { bit_depth: Some(16), hdr: None }).unwrap()),
+            "image [src-16bit] [d0 e7 modular out-8bit].jxl");
+        s.output_bit_depth = None;
+        s.force_vardct = false;
+        assert_eq!(name(output_path(&source("photo.jpg"), &s, ImageProperties::default()).unwrap()),
+            "photo [JPEG transcode e7].jxl");
+        s.append_names = false;
+        assert_eq!(name(output_path(&source("image.png"), &s, ImageProperties::default()).unwrap()),
+            "image.jxl");
+    }
+    #[test]
+    fn strips_complete_brackets_only_when_enabled() {
+        let mut s = settings();
+        assert_eq!(name(output_path(&source("wasserfassstelle_original [d0 e7] [sRGB-assumed].png"), &s, ImageProperties::default()).unwrap()), "wasserfassstelle_original [d1 e7 VarDCT].jxl");
+        s.strip_filename_brackets = false;
+        assert_eq!(name(output_path(&source("image [old].png"), &s, ImageProperties::default()).unwrap()), "image [old] [d1 e7 VarDCT].jxl");
+        s.strip_filename_brackets = true;
+        assert!(output_path(&source("[only].png"), &s, ImageProperties::default()).is_err());
+        assert_eq!(strip_bracketed("name [unfinished"), "name [unfinished");
+    }
+    #[test]
+    fn filename_detail_preferences_only_add_selected_actual_values() {
+        let mut s = settings();
+        s.progressive = true; s.noise = true; s.noise_iso = 400.0;
+        let p = ImageProperties { bit_depth: Some(16), hdr: Some(Hdr::Pq) };
+        let full = name(output_path(&source("image.png"), &s, p).unwrap());
+        for part in ["HDR-PQ", "src-16bit", "VarDCT", "out-16bit", "prog", "noise400"] { assert!(full.contains(part), "{part}"); }
+        s.filename_hdr = false; s.filename_mode = false; s.filename_bit_depth = false;
+        s.filename_color = false; s.filename_progressive = false; s.filename_noise = false;
+        assert_eq!(name(output_path(&source("image.png"), &s, p).unwrap()), "image [d1 e7].jxl");
+        s.filename_color = false;
+        let mut iff = source("image.iff"); iff.color_choice = Some(ColorChoice::LinearSrgb);
+        assert!(!name(output_path(&iff, &s, ImageProperties::default()).unwrap()).contains("LsRGB"));
     }
     #[test]
     fn noise_is_only_labeled_when_used() {

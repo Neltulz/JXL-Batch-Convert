@@ -48,7 +48,7 @@ pub fn review<R>(job: ExrJob, reason: &str, issue: Option<&str>) -> Outcome<R, i
         error,
     }
 }
-pub fn execute(
+pub async fn execute(
     job: ExrJob,
     control: &BatchControl,
     cancel: &AtomicBool,
@@ -65,7 +65,7 @@ pub fn execute(
         .and_then(|v| v.to_str())
         .unwrap_or("source")
         .to_owned();
-    match job.destination.try_exists() {
+    match crate::output_collision::should_skip(&job.destination) {
         Ok(true) => {
             return Outcome::Skipped {
                 value: None,
@@ -80,7 +80,7 @@ pub fn execute(
         }
         Ok(false) => (),
     }
-    let result = (|| {
+    let result = async {
         if control.is_cancelled() || cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -110,6 +110,7 @@ pub fn execute(
                 "EXR channels or color need review",
             ));
         }
+        drop(header_bytes);
         exr_rgb_executor::convert_inner(
             &job.source,
             &job.destination,
@@ -128,8 +129,9 @@ pub fn execute(
             timeout,
             cancel,
             timestamps,
-        )
-    })();
+            Some((source, _pin)),
+        ).await
+    }.await;
     if result
         .as_ref()
         .err()
@@ -171,7 +173,7 @@ pub fn execute(
     }
 }
 
-pub fn execute_lossy(
+pub async fn execute_lossy(
     job: ExrJob,
     control: &BatchControl,
     cancel: &AtomicBool,
@@ -189,7 +191,7 @@ pub fn execute_lossy(
         .and_then(|v| v.to_str())
         .unwrap_or("source")
         .to_owned();
-    match job.destination.try_exists() {
+    match crate::output_collision::should_skip(&job.destination) {
         Ok(true) => {
             return Outcome::Skipped {
                 value: None,
@@ -204,7 +206,7 @@ pub fn execute_lossy(
         }
         Ok(false) => (),
     }
-    let result = (|| {
+    let result = async {
         if control.is_cancelled() || cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -234,6 +236,7 @@ pub fn execute_lossy(
                 "EXR channels or color need review",
             ));
         }
+        drop(header_bytes);
         exr_rgb_executor::convert_inner_lossy(
             &job.source,
             &job.destination,
@@ -253,8 +256,9 @@ pub fn execute_lossy(
             cancel,
             encoding,
             timestamps,
-        )
-    })();
+            Some((source, _pin)),
+        ).await
+    }.await;
     if result
         .as_ref()
         .err()

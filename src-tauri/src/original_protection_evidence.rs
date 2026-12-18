@@ -1,6 +1,5 @@
-//! Identity-bound, read-only protection evidence. It never grants an action.
-//! Output precision, color and alpha preservation remain unknown until
-//! independently verified output semantics are bound to the same receipt.
+//! Identity-bound protection evidence. A general assessment is read-only.
+//! Automatic PNG actions additionally require an exact published-output check.
 use crate::{
     original_protection::{
         self, AncillaryMetadata, OutputBitDepth, ProtectionSettings, SourceContent,
@@ -11,6 +10,7 @@ use crate::{
 use std::{
     fs::File,
     io,
+    io::Read,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -38,7 +38,60 @@ impl Assessment {
     }
 }
 
-fn png_content(source: &SourceSnapshot, cancel: &AtomicBool) -> io::Result<SourceContent> {
+// PNG conversion also accepts text and physical dimensions. Never treat these
+// as absent merely because the decoder returned pixels. Verify every CRC,
+// including ancillary chunks, and bind the exact comparison bytes to the pin.
+fn plain_png(source: &SourceSnapshot) -> io::Result<(Vec<u8>, &'static str)> {
+    use sha2::{Digest, Sha256};
+    let mut data = Vec::new();
+    File::open(source.path())?
+        .take(MAX_PNG_BYTES + 1)
+        .read_to_end(&mut data)?;
+    let invalid = || io::Error::other("PNG requires protection review");
+    if data.len() as u64 > MAX_PNG_BYTES
+        || format!("{:x}", Sha256::digest(&data)) != source.identity.sha256
+    {
+        return Err(invalid());
+    }
+    let mut rest = data
+        .strip_prefix(b"\x89PNG\r\n\x1a\n")
+        .ok_or_else(invalid)?;
+    let mut intent = None;
+    while !rest.is_empty() {
+        let len =
+            u32::from_be_bytes(rest.get(..4).ok_or_else(invalid)?.try_into().unwrap()) as usize;
+        let end = len.checked_add(12).ok_or_else(invalid)?;
+        let chunk = rest.get(..end).ok_or_else(invalid)?;
+        let mut crc = flate2::Crc::new();
+        crc.update(&chunk[4..end - 4]);
+        if crc.sum().to_be_bytes() != chunk[end - 4..] {
+            return Err(invalid());
+        }
+        match &chunk[4..8] {
+            b"IHDR" | b"IDAT" | b"IEND" => (),
+            b"sRGB" if len == 1 && intent.is_none() => {
+                intent = Some(
+                    *["Perceptual", "Relative", "Saturation", "Absolute"]
+                        .get(chunk[8] as usize)
+                        .ok_or_else(invalid)?,
+                );
+            }
+            _ => return Err(invalid()),
+        }
+        rest = &rest[end..];
+    }
+    Ok((data, intent.ok_or_else(invalid)?))
+}
+
+struct PlainPng {
+    bytes: Vec<u8>,
+    intent: &'static str,
+}
+
+fn png_content(
+    source: &SourceSnapshot,
+    cancel: &AtomicBool,
+) -> io::Result<(SourceContent, PlainPng)> {
     if source.identity.size > MAX_PNG_BYTES {
         return Err(io::Error::other("PNG inspection limit exceeded"));
     }
@@ -46,9 +99,9 @@ fn png_content(source: &SourceSnapshot, cancel: &AtomicBool) -> io::Result<Sourc
     // without auxiliary chunks. The decoder additionally checks PNG integrity.
     let dimensions =
         crate::pixel_conversion::png_dimensions(source.path(), &source.identity, cancel)?;
-    let file = File::open(source.path())?;
+    let (file, intent) = plain_png(source)?;
     let decoder = png::Decoder::new_with_limits(
-        file,
+        file.as_slice(),
         png::Limits {
             bytes: MAX_DECODED_BYTES,
         },
@@ -77,19 +130,25 @@ fn png_content(source: &SourceSnapshot, cancel: &AtomicBool) -> io::Result<Sourc
         ));
     }
     source.assert_unchanged(cancel)?;
-    Ok(SourceContent {
-        width: dimensions.width as u32,
-        height: dimensions.height as u32,
-        depth: 8,
-        frames: 1,
-        alpha: Some(false),
-        alpha_opaque: Some(true),
-        orientation: 1,
-        colorspace: "sRGB".into(),
-        profiles: vec![],
-        ancillary_metadata: AncillaryMetadata::None,
-        source_srgb: Some(true),
-    })
+    Ok((
+        SourceContent {
+            width: dimensions.width as u32,
+            height: dimensions.height as u32,
+            depth: 8,
+            frames: 1,
+            alpha: Some(false),
+            alpha_opaque: Some(true),
+            orientation: 1,
+            colorspace: "sRGB".into(),
+            profiles: vec![],
+            ancillary_metadata: AncillaryMetadata::None,
+            source_srgb: Some(true),
+        },
+        PlainPng {
+            bytes: file,
+            intent,
+        },
+    ))
 }
 
 fn jfif_content(source: &SourceSnapshot, cancel: &AtomicBool) -> io::Result<SourceContent> {
@@ -113,6 +172,13 @@ fn jfif_content(source: &SourceSnapshot, cancel: &AtomicBool) -> io::Result<Sour
 }
 
 pub fn inspect(receipt: &CommitReceipt, cancel: &AtomicBool) -> io::Result<Assessment> {
+    assess_content(receipt, cancel).map(|(assessment, _)| assessment)
+}
+
+fn assess_content(
+    receipt: &CommitReceipt,
+    cancel: &AtomicBool,
+) -> io::Result<(Assessment, Option<PlainPng>)> {
     let source = SourceSnapshot::capture(receipt.source_path(), cancel)?;
     if &source.identity != receipt.source_identity() {
         return Err(io::Error::other("Source changed since conversion"));
@@ -129,8 +195,12 @@ pub fn inspect(receipt: &CommitReceipt, cancel: &AtomicBool) -> io::Result<Asses
         .and_then(|v| v.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let mut png = None;
     let result = match extension.as_str() {
-        "png" => png_content(&source, cancel),
+        "png" => png_content(&source, cancel).map(|(content, data)| {
+            png = Some(data);
+            content
+        }),
         "jpg" | "jpeg" | "jpe" | "jfif" => jfif_content(&source, cancel),
         _ => Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -155,14 +225,132 @@ pub fn inspect(receipt: &CommitReceipt, cancel: &AtomicBool) -> io::Result<Asses
             alpha_distance: None,
         },
     );
-    Ok(Assessment {
-        reasons,
-        content,
-        source,
-        output,
-        _source_pin: source_pin,
-        _output_pin: output_pin,
-    })
+    Ok((
+        Assessment {
+            reasons,
+            content,
+            source,
+            output,
+            _source_pin: source_pin,
+            _output_pin: output_pin,
+        },
+        png,
+    ))
+}
+
+/// Only these checked, in-memory receipts may reach automatic removal.
+/// Recovery records and general publication receipts cannot construct this type.
+pub(crate) struct AutomaticReceipt {
+    commit: CommitReceipt,
+    png: bool,
+}
+impl From<crate::jpeg_batch::JpegReceipt> for AutomaticReceipt {
+    fn from(value: crate::jpeg_batch::JpegReceipt) -> Self {
+        Self {
+            commit: value.into_commit(),
+            png: false,
+        }
+    }
+}
+impl AutomaticReceipt {
+    pub fn commit(&self) -> &CommitReceipt {
+        &self.commit
+    }
+    pub fn into_commit(self) -> CommitReceipt {
+        self.commit
+    }
+    pub fn is_png(&self) -> bool {
+        self.png
+    }
+
+    pub fn png(
+        commit: CommitReceipt,
+        decoder: &std::path::Path,
+        inspector: &std::path::Path,
+        cancel: &AtomicBool,
+    ) -> Result<Self, CommitReceipt> {
+        if verify_png(&commit, decoder, inspector, cancel).is_ok() {
+            Ok(Self { commit, png: true })
+        } else {
+            Err(commit)
+        }
+    }
+}
+
+// Recheck the actual published winner under both pins. Settings alone cannot
+// establish whether a comparison candidate or a near-lossless encode was exact.
+fn verify_png(
+    receipt: &CommitReceipt,
+    decoder: &std::path::Path,
+    inspector: &std::path::Path,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    use crate::{process_runner, verification};
+    use std::time::Duration;
+    let uncertain = || io::Error::other("PNG preservation not proven");
+    if !receipt
+        .source_path()
+        .extension()
+        .is_some_and(|v| v.eq_ignore_ascii_case("png"))
+    {
+        return Err(uncertain());
+    }
+    let (evidence, png) = assess_content(receipt, cancel)?;
+    let content = evidence.content.as_ref().ok_or_else(uncertain)?;
+    let PlainPng {
+        bytes: source,
+        intent,
+    } = png.ok_or_else(uncertain)?;
+    let timeout = Duration::from_secs(60);
+    let path = receipt.destination.as_os_str();
+    let report = process_runner::run_tool(inspector, &["-v".into(), path.into()], cancel, timeout)
+        .map_err(io::Error::other)?;
+    let report = format!("{}\n{}", report.stdout, report.stderr);
+    let output = verification::inspect_jxl_source(&report).map_err(io::Error::other)?;
+    if output.depth != 8
+        || output.has_alpha
+        || output.colorspace != "sRGB"
+        || output.width != content.width
+        || output.height != content.height
+        || verification::unique_field(&report, "Rendering intent") != Some(intent)
+        || !original_protection::protection_reasons(
+            receipt.source_path(),
+            Some(content),
+            &ProtectionSettings {
+                output_bit_depth: OutputBitDepth::Bits(output.depth.into()),
+                keep_invisible: None,
+                alpha_distance: None,
+            },
+        )
+        .is_empty()
+    {
+        return Err(uncertain());
+    }
+    let decoded = process_runner::run_png_verification_binary(
+        decoder,
+        &[
+            path.into(),
+            "-".into(),
+            "--output_format=png".into(),
+            "--bits_per_sample=8".into(),
+            "--num_threads=1".into(),
+        ],
+        cancel,
+        timeout,
+        MAX_PNG_BYTES as usize,
+    )
+    .map_err(io::Error::other)?;
+    crate::png_samples::compare_encoded(
+        &source,
+        &decoded,
+        crate::png_samples::Comparison {
+            exact_color: true,
+            exact_alpha: true,
+            keep_invisible: true,
+        },
+        cancel,
+    )?;
+    evidence.revalidate(cancel)
 }
 
 #[cfg(test)]
@@ -208,6 +396,134 @@ mod tests {
             .unwrap()
             .write_image_data(&[1, 2, 3, 4, 5, 6])
             .unwrap();
+    }
+    #[test]
+    fn png_metadata_and_corrupt_ancillary_crc_stay_protected() {
+        let root = root();
+        let source = root.join("source.png");
+        let cancel = AtomicBool::new(false);
+        let mut e = png::Encoder::new(File::create(&source).unwrap(), 2, 1);
+        e.set_color(png::ColorType::Rgb);
+        e.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        e.add_text_chunk("Note".into(), "Keep me".into()).unwrap();
+        e.write_header().unwrap().write_image_data(&[1, 2, 3, 4, 5, 6]).unwrap();
+        let snapshot = SourceSnapshot::capture(&source, &cancel).unwrap();
+        assert!(png_content(&snapshot, &cancel).is_err());
+        png(&source, true);
+        let mut data = fs::read(&source).unwrap();
+        let tag = data.windows(4).position(|w| w == b"sRGB").unwrap();
+        data[tag + 5] ^= 1;
+        fs::write(&source, data).unwrap();
+        let snapshot = SourceSnapshot::capture(&source, &cancel).unwrap();
+        assert!(png_content(&snapshot, &cancel).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn different_pixels_in_a_valid_jxl_do_not_authorize_removal() {
+        let root = root();
+        let source = root.join("source.png");
+        png(&source, true);
+        let other = root.join("different.png");
+        let mut e = png::Encoder::new(File::create(&other).unwrap(), 2, 1);
+        e.set_color(png::ColorType::Rgb);
+        e.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        e.write_header()
+            .unwrap()
+            .write_image_data(&[1, 2, 3, 4, 5, 7])
+            .unwrap();
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("bin");
+        let cancel = AtomicBool::new(false);
+        let encoded = root.join("different.jxl");
+        crate::process_runner::run_tool(
+            &bin.join("cjxl.exe"),
+            &[
+                other.as_os_str().into(),
+                encoded.as_os_str().into(),
+                "-d".into(),
+                "0".into(),
+            ],
+            &cancel,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let stage = StagedOutput::create(&root, &root.join("journal")).unwrap();
+        stage
+            .write_bounded(&fs::read(encoded).unwrap(), 4096, &cancel)
+            .unwrap();
+        let verified = stage.capture_after_encoding(&cancel).unwrap();
+        let snapshot = SourceSnapshot::capture(&source, &cancel).unwrap();
+        let receipt = commit_png(
+            ConvertedStage::fixture(stage, verified, source.clone(), snapshot),
+            &source,
+            &root.join("output.jxl"),
+            &cancel,
+        )
+        .unwrap();
+        let error = verify_png(
+            &receipt,
+            &bin.join("djxl.exe"),
+            &bin.join("jxlinfo.exe"),
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("samples differ"), "{error}");
+        assert!(source.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn png_recycle_requires_exact_output_and_rechecks_both_identities() {
+        use crate::{
+            original_eligibility::assess_automatic_recycle,
+            pixel_conversion::{convert_png, Tools},
+        };
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("bin");
+        let decoder = bin.join("djxl.exe");
+        let inspector = bin.join("jxlinfo.exe");
+        let cancel = AtomicBool::new(false);
+        for change_source in [false, true] {
+            let root = root();
+            let source = root.join("source.png");
+            png(&source, true);
+            let original = fs::read(&source).unwrap();
+            let output = root.join("output.jxl");
+            let stage = convert_png(
+                &source,
+                &root,
+                &root.join("journal"),
+                Tools {
+                    encoder: &bin.join("cjxl.exe"),
+                    decoder: &decoder,
+                    inspector: &inspector,
+                },
+                &cancel,
+                Duration::from_secs(30),
+            )
+            .unwrap();
+            let commit = commit_png(stage, &source, &output, &cancel).unwrap();
+            let verified = AutomaticReceipt::png(commit, &decoder, &inspector, &cancel).unwrap();
+            let eligibility = assess_automatic_recycle(&verified, false, &cancel)
+                .unwrap()
+                .unwrap();
+            assert_eq!(eligibility.action(), crate::original_move::Action::Recycle);
+            drop(eligibility);
+            fs::write(
+                if change_source { &source } else { &output },
+                b"replacement",
+            )
+            .unwrap();
+            assert!(assess_automatic_recycle(&verified, false, &cancel).is_err());
+            if !change_source {
+                assert_eq!(fs::read(&source).unwrap(), original);
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
     }
     #[test]
     fn valid_png_is_identity_bound_but_output_uncertainty_stays_protected() {

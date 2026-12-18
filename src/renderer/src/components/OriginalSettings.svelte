@@ -48,7 +48,7 @@
           resetDisabled={model.running || !model.ready}
           help={{
             heading: 'Original files',
-            text: 'Move and permanent deletion apply only to JPEG originals independently reconstructed byte-for-byte from the verified JXL. Keep protection enabled; other formats stay in place or use the protected archive setting. Failed or cancelled conversions and inconclusive inspections keep the original. Permanent deletion cannot be undone. Recycle Bin is not available yet.'
+            text: 'Move, Recycle Bin and permanent deletion require protection enabled and either byte-for-byte JPEG reconstruction or an exact pixel and color match for a static 8-bit RGB PNG with explicit sRGB and no extra metadata. Other conversions follow the protected settings when supported. Windows restores recycled files to a staging folder beside the source. Permanent deletion cannot be undone.'
           }}
         >
           {#snippet children(attributes)}<Select
@@ -61,12 +61,18 @@
                 })}
             >
               <option value="keep">Keep original in place</option>
-              <option value="recycle" disabled>Recycle Bin (not available yet)</option>
+              <option value="recycle">Recycle Bin</option>
               <option value="move">Move original to a subfolder</option>
               <option value="delete">Permanently delete original</option>
             </Select>{/snippet}
         </ResponsiveField>
       </SettingsRow>
+      {#if model.settings.originalAction === 'recycle'}
+        <p class="hint">
+          Windows restores files to a .jxl-recycle-… folder beside the original. Check recycle
+          staging records in Recovery if the operation is interrupted.
+        </p>
+      {/if}
       <SettingsRow>
         <div class="checkbox-help">
           <Checkbox
@@ -81,7 +87,7 @@
             />{/if}
         </div>
       </SettingsRow>
-      {#if model.settings.originalAction === 'move' || (model.settings.protectOriginals && model.settings.protectedOriginalAction === 'archive' && model.settings.originalAction !== 'recycle')}
+      {#if model.settings.originalAction === 'move' || (model.settings.protectOriginals && model.settings.protectedOriginalAction === 'archive')}
         <SettingsRow>
           <ResponsiveField
             label="Originals subfolder"
@@ -139,7 +145,7 @@
             resetDisabled={model.running || !model.ready}
             help={{
               heading: 'Protected originals',
-              text: 'Archive creates and verifies a 7-Zip copy, and retains the source original for review. Supported PNG, raster, EXR, IFF, AVIF and JPEG XR conversions can provide archive evidence; other formats stay in place for review. JPEG originals follow the normal original-handling setting. NTFS alternate streams keep originals protected. Protected moves are not available yet.'
+              text: 'Move preserves the original in a subfolder without overwriting existing files. It requires a verified PNG, raster, EXR or IFF conversion with matching source and output identities. Archive verifies a 7-Zip copy and keeps the source. Unsupported conversions stay in place for review.'
             }}
           >
             {#snippet children(attributes)}<Select
@@ -153,7 +159,7 @@
                   })}
               >
                 <option value="keep">Keep in place for review</option>
-                <option value="move" disabled>Move to a subfolder (not available yet)</option>
+                <option value="move">Move to a subfolder</option>
                 <option value="archive">Archive with 7-Zip; retain original</option>
               </Select>{/snippet}
           </ResponsiveField>

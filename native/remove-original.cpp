@@ -354,7 +354,7 @@ int stageOriginal(int argc, wchar_t** argv) {
   if (!stagingSecurity(directory.value, sid, true)) { fwprintf(stderr, L"Cannot seal recycle staging directory."); return 7; }
   // Keep these handles alive until the parent has durably journaled the staged
   // identity and explicitly authorizes recycling. The shell operation runs in
-  // this same process, so a crashed guard cannot leave Electron recycling an
+  // this same process, so a crashed guard cannot leave the application recycling an
   // unguarded pathname. EOF and every command except R preserve the original.
   printf("STAGED\n"); fflush(stdout);
   char finish = 0; DWORD count = 0;

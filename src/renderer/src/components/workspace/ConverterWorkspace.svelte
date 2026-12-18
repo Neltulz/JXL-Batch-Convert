@@ -5,6 +5,7 @@
   import { readActiveTab, saveActiveTab } from '../../lib/preferences/active-tabs';
   import ResizableFileQueue from '../files/ResizableFileQueue.svelte';
   import ResizableLogPanel from '../ResizableLogPanel.svelte';
+  import RecoveryPanel from '../files/RecoveryPanel.svelte';
   import FileQueue from '../FileQueue.svelte';
   import ConversionLog from '../ConversionLog.svelte';
   import EncodingSettings from '../EncodingSettings.svelte';
@@ -48,7 +49,8 @@
       idPrefix="main-settings"
       tabs={[
         { id: 'encoding', label: 'Encoding' },
-        { id: 'output', label: 'Output' }
+        { id: 'output', label: 'Output' },
+        { id: 'recovery', label: 'Recovery' }
       ]}
       bind:value={settingsTab}
       onvaluechange={(value) => saveActiveTab('main', value)}
@@ -81,6 +83,14 @@
       {#if model.ready}<OutputSettings {model} />{:else}<p class="hint" role="status">
           Loading settings…
         </p>{/if}
+    </div>
+    <div
+      role="tabpanel"
+      id="main-settings-recovery-panel"
+      aria-labelledby="main-settings-recovery-tab"
+      hidden={settingsTab !== 'recovery'}
+    >
+      {#if model.ready}<RecoveryPanel {model} />{:else}<p class="hint" role="status">Loading recovery history…</p>{/if}
     </div>
   </div>
 {/snippet}

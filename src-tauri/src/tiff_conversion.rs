@@ -5,34 +5,69 @@ use crate::{
     pixel_conversion::{PngEncoding, Tools},
     source_identity::{SourceIdentity, SourceSnapshot},
     tiff_reference::Reference,
-    verification::{verify_original_eligibility, SourceInfo},
+    verification::{
+        verify_alpha_depth, verify_exact_orientation, verify_high_depth,
+        verify_original_eligibility, SourceInfo,
+    },
 };
 use std::{
-    io::{self, Write},
+    borrow::Cow,
+    ffi::OsString,
+    fs::File,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
-const LIMIT: usize = 16 * 1024 * 1024;
+const PNG_LIMIT: usize = 20 * 1024 * 1024;
 pub(crate) struct TiffStage {
     stage: StagedOutput,
     verified: VerifiedStage,
     source_path: PathBuf,
     snapshot: SourceSnapshot,
-    reference: Reference,
+    depth: u8,
     lossy: bool,
+    pub(crate) has_icc: bool,
+    pub(crate) has_ancillary: bool,
 }
 impl TiffStage {
+    pub(crate) async fn for_publication(self, cancel: &AtomicBool) -> io::Result<Self> {
+        let Self {
+            stage,
+            verified,
+            source_path,
+            snapshot,
+            depth,
+            lossy,
+            has_icc,
+            has_ancillary,
+        } = self;
+        let (stage, verified, snapshot) =
+            crate::publication_phase::Detached::new(stage, verified, snapshot)
+                .resume(cancel)
+                .await?;
+        Ok(Self {
+            stage,
+            verified,
+            source_path,
+            snapshot,
+            depth,
+            lossy,
+            has_icc,
+            has_ancillary,
+        })
+    }
+
     pub(crate) fn into_parts(
         self,
     ) -> (
         (StagedOutput, VerifiedStage, PathBuf, SourceSnapshot),
-        Reference,
+        u8,
         bool,
     ) {
         (
             (self.stage, self.verified, self.source_path, self.snapshot),
-            self.reference,
+            self.depth,
             self.lossy,
         )
     }
@@ -49,7 +84,7 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
 struct Bounded(Vec<u8>);
 impl Write for Bounded {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if data.len() > (20 * 1024 * 1024usize).saturating_sub(self.0.len()) {
+        if data.len() > PNG_LIMIT.saturating_sub(self.0.len()) {
             return Err(invalid("TIFF intermediate exceeds limit"));
         }
         self.0.extend_from_slice(data);
@@ -59,6 +94,74 @@ impl Write for Bounded {
         Ok(())
     }
 }
+
+fn verify_profile(
+    mut scratch: crate::restricted_scratch::RestrictedScratch,
+    expected: &[u8],
+    protected: &[SourceIdentity],
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let path = scratch.path.join("original.icc");
+    let snapshot = SourceSnapshot::capture(&path, cancel)?;
+    let pin = snapshot.pin_read_only(cancel)?;
+    let mut profile = Vec::new();
+    File::open(&path)?
+        .take(expected.len() as u64 + 1)
+        .read_to_end(&mut profile)?;
+    pin.assert_unchanged(cancel)?;
+    drop(pin);
+    scratch.register(&path, &snapshot.identity)?;
+    drop(snapshot);
+    scratch.seal()?;
+    scratch.cleanup(protected)?;
+    if profile != expected {
+        return Err(invalid("TIFF and JPEG XL ICC profiles differ"));
+    }
+    Ok(())
+}
+
+fn verify_report(reference: &Reference, report: &str) -> io::Result<()> {
+    verify_high_depth(report, reference.depth, None).map_err(invalid)?;
+    if !verify_exact_orientation(report, 1) {
+        return Err(invalid("TIFF output orientation differs"));
+    }
+    let extra_channels = format!("Number of extra channels: {}", u8::from(reference.alpha));
+    for (field, expected) in [
+        ("Have animation:", "Have animation: 0"),
+        ("Number of extra channels:", extra_channels.as_str()),
+        ("Number of color channels:", "Number of color channels: 3"),
+    ] {
+        let lines = report
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with(field));
+        if !lines.eq([expected]) {
+            return Err(invalid("TIFF output frame or channel layout differs"));
+        }
+    }
+    verify_alpha_depth(report, reference.depth).map_err(invalid)?;
+    if reference.icc.is_none() {
+        let info = SourceInfo {
+            width: reference.width,
+            height: reference.height,
+            orientation: 1,
+            frames: 1,
+            depth: reference.depth,
+            has_alpha: reference.alpha,
+            alpha_proven_opaque: !reference.alpha,
+            colorspace: "sRGB".into(),
+            profiles: vec![],
+            source_srgb_proven: true,
+        };
+        if !verify_original_eligibility(Some(&info), Some(reference.depth), true, Some(report))
+            .verified
+        {
+            return Err(invalid("TIFF output sRGB metadata verification failed"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn convert(
     source: &Path,
     destination: &Path,
@@ -117,28 +220,34 @@ pub(crate) fn convert(
     }
     let mut png = Bounded(Vec::new());
     {
-        let mut enc = png::Encoder::new(&mut png, reference.width, reference.height);
-        enc.set_color(if reference.alpha {
+        let mut info = png::Info::with_size(reference.width, reference.height);
+        info.color_type = if reference.alpha {
             png::ColorType::Rgba
         } else {
             png::ColorType::Rgb
-        });
-        enc.set_depth(if reference.depth == 16 {
+        };
+        info.bit_depth = if reference.depth == 16 {
             png::BitDepth::Sixteen
         } else {
             png::BitDepth::Eight
-        });
-        enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        };
+        info.icc_profile = reference.icc.as_deref().map(Cow::Borrowed);
+        let mut enc = png::Encoder::with_info(&mut png, info).map_err(io::Error::other)?;
+        if reference.icc.is_none() {
+            enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        }
         enc.write_header()
             .map_err(io::Error::other)?
             .write_image_data(reference.pixels())
             .map_err(io::Error::other)?;
     }
     let intermediate = StagedOutput::create(scratch, journal)?;
-    let mut writer = intermediate.begin_stream(20 * 1024 * 1024, cancel)?;
+    crate::batch_staging::track_unfinished_intermediate(&intermediate)?;
+    let mut writer = intermediate.begin_stream(PNG_LIMIT as u64, cancel)?;
     writer.write_chunk(&png.0, cancel)?;
     writer.finish(cancel)?;
     let verified_input = intermediate.capture_after_encoding(cancel)?;
+    crate::batch_staging::track_file(intermediate.path(), verified_input.identity())?;
     let input_identity = verified_input.identity().clone();
     let input_snapshot = SourceSnapshot::capture(intermediate.path(), cancel)?;
     if input_snapshot.identity != input_identity {
@@ -148,7 +257,7 @@ pub(crate) fn convert(
     let output_dir = destination
         .parent()
         .ok_or_else(|| invalid("Missing output directory"))?;
-    let stage = StagedOutput::create(output_dir, journal)?;
+    let stage = crate::batch_staging::create_jxl(output_dir, journal)?;
     let args = crate::encoder_arguments::encoder_arguments(
         intermediate.path(),
         Path::new("-"),
@@ -169,20 +278,38 @@ pub(crate) fn convert(
     )
     .map_err(io::Error::other)?;
     let verified = stage.capture_after_encoding(cancel)?;
-    let decoded = crate::process_runner::run_tool_binary(
+    let mut decode_args = vec![
+        stage.path().as_os_str().into(),
+        "-".into(),
+        "--output_format=png".into(),
+        format!("--bits_per_sample={}", reference.depth).into(),
+        "--num_threads=1".into(),
+    ];
+    let icc_scratch = if reference.icc.is_some() {
+        let directory = crate::restricted_scratch::RestrictedScratch::create(scratch)?;
+        let mut arg = OsString::from("--orig_icc_out=");
+        arg.push(directory.path.join("original.icc"));
+        decode_args.push(arg);
+        Some(directory)
+    } else {
+        None
+    };
+    let decoded = crate::process_runner::run_png_verification_binary(
         tools.decoder,
-        &[
-            stage.path().as_os_str().into(),
-            "-".into(),
-            "--output_format=png".into(),
-            format!("--bits_per_sample={}", reference.depth).into(),
-            "--num_threads=1".into(),
-        ],
+        &decode_args,
         cancel,
         remaining(deadline)?,
-        LIMIT,
+        PNG_LIMIT,
     )
     .map_err(io::Error::other)?;
+    if let (Some(directory), Some(icc)) = (icc_scratch, &reference.icc) {
+        verify_profile(
+            directory,
+            icc,
+            &[expected.clone(), verified.identity().clone()],
+            cancel,
+        )?;
+    }
     reference.verify_png(&decoded, encoding.encoder().distance == 0.0, cancel)?;
     let report = crate::process_runner::run_tool(
         tools.inspector,
@@ -191,28 +318,7 @@ pub(crate) fn convert(
         remaining(deadline)?,
     )
     .map_err(io::Error::other)?;
-    let info = SourceInfo {
-        width: reference.width,
-        height: reference.height,
-        orientation: 1,
-        frames: 1,
-        depth: reference.depth,
-        has_alpha: reference.alpha,
-        alpha_proven_opaque: !reference.alpha,
-        colorspace: "sRGB".into(),
-        profiles: vec![],
-        source_srgb_proven: true,
-    };
-    if !verify_original_eligibility(
-        Some(&info),
-        Some(reference.depth),
-        true,
-        Some(&format!("{}\n{}", report.stdout, report.stderr)),
-    )
-    .verified
-    {
-        return Err(invalid("TIFF output metadata verification failed"));
-    }
+    verify_report(&reference, &format!("{}\n{}", report.stdout, report.stderr))?;
     verified.assert_unchanged(cancel)?;
     input_pin.assert_unchanged(cancel)?;
     snapshot.assert_unchanged(cancel)?;
@@ -226,8 +332,10 @@ pub(crate) fn convert(
         verified,
         source_path: source.to_owned(),
         snapshot,
-        reference,
+        depth: reference.depth,
         lossy: encoding.encoder().distance > 0.0,
+        has_icc: reference.icc.is_some(),
+        has_ancillary: reference.ancillary,
     })
 }
 #[cfg(test)]
@@ -236,7 +344,7 @@ mod tests {
     use std::fs;
     use tiff::{
         encoder::{colortype, TiffEncoder},
-        tags::ExtraSamples,
+        tags::{ExtraSamples, Tag},
     };
     #[test]
     fn real_tiff_is_verified_in_both_modes_without_changing_source() {
@@ -260,75 +368,101 @@ mod tests {
         let root = std::env::temp_dir().join(format!("tiff-conversion-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         let cancel = AtomicBool::new(false);
-        for depth in [8, 16] {
-            for alpha in [false, true] {
-                let source = root.join(format!("{depth}-{alpha}.tif"));
-                {
-                    let mut file = fs::File::create(&source).unwrap();
-                    let mut t = TiffEncoder::new(&mut file).unwrap();
-                    if depth == 8 {
-                        let mut image = t.new_image::<colortype::RGB8>(2, 1).unwrap();
-                        if alpha {
-                            image
-                                .extra_samples(&[ExtraSamples::UnassociatedAlpha])
-                                .unwrap();
-                        }
+        let icc = fs::read(bin.join("imagemagick/sRGB.icc")).unwrap();
+        for (depth, alpha, profile) in [
+            (8, false, false),
+            (16, true, false),
+            (8, true, true),
+            (16, false, true),
+        ] {
+            let source = root.join(format!("{depth}-{alpha}-{profile}.tif"));
+            {
+                let mut file = fs::File::create(&source).unwrap();
+                let mut t = TiffEncoder::new(&mut file).unwrap();
+                if depth == 8 {
+                    let mut image = t.new_image::<colortype::RGB8>(2, 1).unwrap();
+                    image
+                        .encoder()
+                        .write_tag(Tag::Software, "TIFF fixture")
+                        .unwrap();
+                    if profile {
                         image
-                            .write_data(if alpha {
-                                &[1u8, 20, 30, 80, 40, 50, 60, 220]
-                            } else {
-                                &[1u8, 20, 30, 40, 50, 60]
-                            })
-                            .unwrap();
-                    } else {
-                        let mut image = t.new_image::<colortype::RGB16>(2, 1).unwrap();
-                        if alpha {
-                            image
-                                .extra_samples(&[ExtraSamples::UnassociatedAlpha])
-                                .unwrap();
-                        }
-                        image
-                            .write_data(if alpha {
-                                &[1u16, 2000, 3000, 8000, 4000, 5000, 6000, 60000]
-                            } else {
-                                &[1u16, 2000, 3000, 4000, 5000, 6000]
-                            })
+                            .encoder()
+                            .write_tag(Tag::IccProfile, icc.as_slice())
                             .unwrap();
                     }
-                }
-                let before = fs::read(&source).unwrap();
-                let identity = SourceSnapshot::capture(&source, &cancel).unwrap().identity;
-                for distance in [0.0, 1.0] {
-                    let mut settings = PngEncoding::default().encoder().clone();
-                    settings.distance = distance;
-                    if distance > 0.0 {
-                        settings.math_mode = "vardct".into();
-                        settings.force_vardct = true;
+                    if alpha {
+                        image
+                            .extra_samples(&[ExtraSamples::UnassociatedAlpha])
+                            .unwrap();
                     }
-                    let encoding = PngEncoding::new(settings, 1).unwrap();
-                    let destination = root.join(format!("{depth}-{alpha}-{distance}.jxl"));
-                    let stage = convert(
-                        &source,
-                        &destination,
-                        &root,
-                        &root.join("journal"),
-                        &helper,
-                        &Tools {
-                            encoder: &encoder,
-                            decoder: &decoder,
-                            inspector: &inspector,
-                        },
-                        &identity,
-                        &encoding,
-                        true,
-                        Duration::from_secs(30),
-                        &cancel,
-                    )
-                    .unwrap();
-                    assert!(stage.stage.path().is_file());
-                    drop(stage);
-                    assert_eq!(fs::read(&source).unwrap(), before);
+                    image
+                        .write_data(if alpha {
+                            &[1u8, 20, 30, 80, 40, 50, 60, 220]
+                        } else {
+                            &[1u8, 20, 30, 40, 50, 60]
+                        })
+                        .unwrap();
+                } else {
+                    let mut image = t.new_image::<colortype::RGB16>(2, 1).unwrap();
+                    image
+                        .encoder()
+                        .write_tag(Tag::Software, "TIFF fixture")
+                        .unwrap();
+                    if profile {
+                        image
+                            .encoder()
+                            .write_tag(Tag::IccProfile, icc.as_slice())
+                            .unwrap();
+                    }
+                    if alpha {
+                        image
+                            .extra_samples(&[ExtraSamples::UnassociatedAlpha])
+                            .unwrap();
+                    }
+                    image
+                        .write_data(if alpha {
+                            &[1u16, 2000, 3000, 8000, 4000, 5000, 6000, 60000]
+                        } else {
+                            &[1u16, 2000, 3000, 4000, 5000, 6000]
+                        })
+                        .unwrap();
                 }
+            }
+            let before = fs::read(&source).unwrap();
+            let identity = SourceSnapshot::capture(&source, &cancel).unwrap().identity;
+            for distance in [0.0, 1.0] {
+                let mut settings = PngEncoding::default().encoder().clone();
+                settings.distance = distance;
+                if distance > 0.0 {
+                    settings.math_mode = "vardct".into();
+                    settings.force_vardct = true;
+                }
+                let encoding = PngEncoding::new(settings, 1).unwrap();
+                let destination = root.join(format!("{depth}-{alpha}-{profile}-{distance}.jxl"));
+                let stage = convert(
+                    &source,
+                    &destination,
+                    &root,
+                    &root.join("journal"),
+                    &helper,
+                    &Tools {
+                        encoder: &encoder,
+                        decoder: &decoder,
+                        inspector: &inspector,
+                    },
+                    &identity,
+                    &encoding,
+                    !profile,
+                    Duration::from_secs(30),
+                    &cancel,
+                )
+                .unwrap();
+                assert!(stage.stage.path().is_file());
+                assert_eq!(stage.has_icc, profile);
+                assert!(stage.has_ancillary);
+                drop(stage);
+                assert_eq!(fs::read(&source).unwrap(), before);
             }
         }
         fs::remove_dir_all(root).unwrap();

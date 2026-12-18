@@ -14,19 +14,19 @@ const pages = [
   ['Output folder', { outputMode: 'subfolder', outputDir: '', subfolder: '_JXLBC_Output' }],
   [
     'Original handling',
-    { originalAction: 'move', originalSubfolder: '_JXLBC_Originals', keepOriginalIfNotSmaller: true }
+    { originalAction: 'keep', originalSubfolder: '_JXLBC_Originals', keepOriginalIfNotSmaller: true }
   ],
   [
     'Protected originals',
     {
       protectOriginals: true,
-      protectedOriginalAction: 'archive',
+      protectedOriginalAction: 'keep',
       archivePreset: 'ultra',
       archiveThreads: 2,
       archiveThumbnail: true
     }
   ],
-  ['Moved original filenames', { originalPrefix: '', originalSuffix: ' [original]' }]
+  ['Moved original filenames', { originalPrefix: '', originalSuffix: '' }]
 ] as const;
 
 it.each(pages)('confirms and resets only %s', (page, patch) => {
@@ -41,7 +41,7 @@ it.each(pages)('confirms and resets only %s', (page, patch) => {
     outputMode: 'specific',
     outputDir: 'C:\\out',
     subfolder: 'elsewhere',
-    originalAction: 'keep',
+    originalAction: 'move',
     originalSubfolder: 'old',
     keepOriginalIfNotSmaller: false,
     protectOriginals: false,

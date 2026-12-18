@@ -10,11 +10,18 @@ pub fn result_key(id: &str, result: &serde_json::Value) -> io::Result<String> {
     let bytes = serde_json::to_vec(&(id, result)).map_err(io::Error::other)?;
     Ok(format!("history-hidden-result-{:x}", Sha256::digest(bytes)))
 }
+pub fn original_key(record: impl serde::Serialize) -> io::Result<String> {
+    let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
+    Ok(format!("history-hidden-original-{:x}", Sha256::digest(bytes)))
+}
 pub fn archive_key(id: &str) -> String {
     format!("history-hidden-archive-{id}")
 }
 pub fn is_marker_name(name: &str) -> bool {
-    if let Some(hash) = name.strip_prefix("history-hidden-result-") {
+    if let Some(hash) = name
+        .strip_prefix("history-hidden-result-")
+        .or_else(|| name.strip_prefix("history-hidden-original-"))
+    {
         return hash.len() == 64
             && hash
                 .bytes()

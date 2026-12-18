@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { AppController } from '../../src/renderer/src/lib/controller.svelte';
 import type { OriginalReview } from '../../src/shared/types';
 import { flushSync } from 'svelte';
-import FileQueue from '../../src/renderer/src/components/FileQueue.svelte';
+import RecoveryPanel from '../../src/renderer/src/components/files/RecoveryPanel.svelte';
 import { cleanup, render } from './helpers';
 
 afterEach(async () => {
@@ -148,7 +148,7 @@ it('routes saved and archived Show output buttons through trusted record selecto
       results: [{ name: 'archived.png', status: 'success', outputPath: 'C:\\out\\archived.jxl' }]
     }
   ];
-  const root = render(FileQueue, { model });
+  const root = render(RecoveryPanel, { model });
   for (const label of ['Previous batch results', 'Archived batch records', 'trusted-archive.json'])
     flushSync(() =>
       [...root.querySelectorAll<HTMLElement>('[role="button"]')]
@@ -172,7 +172,7 @@ it('routes saved and archived Show output buttons through trusted record selecto
   });
 });
 
-it('clears each sidebar history section after the main process confirms it', async () => {
+it('clears each recovery history section after the main process confirms it', async () => {
   const clearPreviousResults = vi.fn().mockResolvedValue(undefined);
   const clearArchivedQueues = vi.fn().mockResolvedValue(undefined);
   Object.defineProperty(window, 'desktop', {
@@ -182,7 +182,7 @@ it('clears each sidebar history section after the main process confirms it', asy
   const model = new AppController();
   model.previousResults = [{ name: 'saved.png', status: 'error' }];
   model.archivedQueues = [{ path: 'archive.json', files: [] }];
-  const root = render(FileQueue, { model });
+  const root = render(RecoveryPanel, { model });
   const button = (text: string) =>
     [...root.querySelectorAll('button')].find((item) => item.textContent?.trim() === text)!;
   flushSync(() =>

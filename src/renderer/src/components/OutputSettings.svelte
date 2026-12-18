@@ -16,7 +16,7 @@
   import AutoSizeTextarea from './ui/controls/AutoSizeTextarea.svelte';
   import ResetIcon from './ui/controls/ResetIcon.svelte';
   import { noLagTooltip } from './ui/overlays/no-lag-tooltip';
-  import { iffColorLabel } from '../../../shared/iff-color-label';
+  import { outputFilenamePreview } from '../lib/output-filename-preview';
   let { model }: { model: AppController } = $props();
   let existingOutputOpen = $state(false);
   let activeTab = $state(readActiveTab('output'));
@@ -35,19 +35,13 @@
     { id: 'protected-originals', label: 'Protected originals' },
     { id: 'moved-original-filenames', label: 'Moved original filenames' }
   ];
-  const previewJpegTranscode = $derived(
-    /\.(?:jpe?g|jpe|jfif)$/i.test(
-      model.files.find((file) => file.id === model.selectedId)?.name ?? ''
-    ) &&
-      !model.settings.forceVardct &&
-      model.settings.outputBitDepth === 'auto'
-  );
-  const previewIffColor = $derived(
-    iffColorLabel(
-      model.files.find((file) => file.id === model.selectedId)?.path ?? '',
-      model.settings.iffColor
-    )
-  );
+  const selectedFile = $derived(model.files.find((file) => file.id === model.selectedId) ?? model.files[0]);
+  const previewFilename = $derived(outputFilenamePreview(model.settings, selectedFile));
+  const filenameChoices: { key: 'filenameHdr' | 'filenameMode' | 'filenameBitDepth' | 'filenameColor' | 'filenameProgressive' | 'filenameNoise'; label: string }[] = [
+    { key: 'filenameHdr', label: 'HDR' }, { key: 'filenameMode', label: 'Encoding mode' },
+    { key: 'filenameBitDepth', label: 'Bit depth' }, { key: 'filenameColor', label: 'Color space' },
+    { key: 'filenameProgressive', label: 'Progressive' }, { key: 'filenameNoise', label: 'Photon noise' }
+  ];
   function update(patch: Partial<Settings>): void {
     model.updateSettings({ ...model.settings, ...patch });
   }
@@ -88,31 +82,17 @@
         </div>
         <fieldset disabled={model.running || !model.ready}>
           {#if activeTab === 'output-filenames'}
+            <div class="filename-groups">
             <SettingsGroup
               title="Output filenames"
-              onreset={!pageIsDefault
-                ? () => model.updateSettings(resetOutputPage(model.settings, 'output-filenames'))
-                : undefined}
+              onreset={settingsGroupReset(model.settings, defaults, ['stripFilenameBrackets', 'outputPrefix', 'outputSuffix'], update)}
               resetDisabled={model.running || !model.ready}
-              help={{
-                heading: 'Output filenames',
-                text: 'Detected HDR, source bit depths of 10 bits or more, and the chosen IFF color space are always included in output filenames.'
-              }}
             >
               <SettingsRow>
-                <div class="reset-row">
-                  <Checkbox
-                    label="Append encoding settings to filenames"
-                    checked={model.settings.appendNames}
-                    oncheckedchange={(appendNames) => update({ appendNames })}
-                  />{#if model.settings.appendNames !== defaults.appendNames}<ResetIcon
-                      label="Append encoding settings to filenames"
-                      disabled={model.running || !model.ready}
-                      onreset={() => update({ appendNames: defaults.appendNames })}
-                    />{/if}
-                </div>
+                <Checkbox label="Remove existing bracketed text from input filenames"
+                  checked={model.settings.stripFilenameBrackets}
+                  oncheckedchange={(stripFilenameBrackets) => update({ stripFilenameBrackets })} />
               </SettingsRow>
-
               <SettingsRow>
                 <ResponsiveField
                   label="Output filename prefix"
@@ -146,18 +126,50 @@
                 </ResponsiveField>
               </SettingsRow>
               <SettingsRow>
-                <p class="hint">
-                  Example: {model.settings.outputPrefix}photo{model.settings.outputSuffix}{model
-                    .settings.appendNames
-                    ? previewJpegTranscode
-                      ? ` [JPEG transcode e${model.settings.effort}]`
-                      : ` [d${String(model.settings.distance).replace('.', '-')} e${model.settings.effort}${model.settings.outputBitDepth !== 'auto' ? ` out-${model.settings.outputBitDepth}bit` : ''}${model.settings.progressive ? ' prog' : ''}${model.settings.noise && model.settings.distance > 0 && model.settings.mathMode === 'vardct' ? ` noise${model.settings.noiseIso}` : ''}${previewIffColor ? ` ${previewIffColor}` : ''}]`
-                    : previewIffColor
-                      ? ` [${previewIffColor}]`
-                      : ''}.jxl Detected source properties and JPEG fallback may change the final
-                  name.
-                </p>
+                <p class="hint">Estimated filename: {previewFilename}</p>
               </SettingsRow>
+              {#if selectedFile && /\.(?:jpe?g|jpe|jfif)$/i.test(selectedFile.name) && model.settings.jpegFallback}
+                <SettingsRow><p class="hint">JPEG fallback may change the final name.</p></SettingsRow>
+              {/if}
+            </SettingsGroup>
+            <SettingsGroup
+              title="Filename details"
+              onreset={settingsGroupReset(model.settings, defaults, ['appendNames', 'filenameHdr', 'filenameMode', 'filenameBitDepth', 'filenameColor', 'filenameProgressive', 'filenameNoise'], update)}
+              resetDisabled={model.running || !model.ready}
+              help={{ heading: 'Filename details', text: 'Choose which available encoding and source details appear in output filenames. The final name can change after source inspection or JPEG fallback.' }}
+            >
+              <SettingsRow>
+                <div class="reset-row">
+                  <Checkbox
+                    label="Append encoding settings to filenames"
+                    checked={model.settings.appendNames}
+                    oncheckedchange={(appendNames) => update({ appendNames })}
+                  />{#if model.settings.appendNames !== defaults.appendNames}<ResetIcon
+                      label="Append encoding settings to filenames"
+                      disabled={model.running || !model.ready}
+                      onreset={() => update({ appendNames: defaults.appendNames })}
+                    />{/if}
+                </div>
+              </SettingsRow>
+
+              <SettingsRow>
+                <div class="filename-field">
+                  <span id="filename-details-label">Include details</span>
+                  <div class="filename-options" role="group" aria-labelledby="filename-details-label">
+                    {#each filenameChoices as choice}
+                      <Checkbox label={choice.label} checked={model.settings[choice.key]}
+                        disabled={!model.settings.appendNames}
+                        oncheckedchange={(checked) => update({ [choice.key]: checked })} />
+                    {/each}
+                  </div>
+                </div>
+              </SettingsRow>
+            </SettingsGroup>
+            <SettingsGroup
+              title="Existing output"
+              onreset={settingsGroupReset(model.settings, defaults, ['existingAction'], update)}
+              resetDisabled={model.running || !model.ready}
+            >
               <SettingsRow>
                 <ResponsiveField
                   label="Existing output"
@@ -188,7 +200,7 @@
                             existingAction: event.currentTarget.value as Settings['existingAction']
                           })}
                       >
-                        <option value="overwrite" data-warning>Overwrite</option><option
+                        <option value="overwrite">Overwrite</option><option
                           value="skip"
                         >
                           Skip
@@ -207,6 +219,7 @@
                 </ResponsiveField>
               </SettingsRow>
             </SettingsGroup>
+            </div>
           {:else if activeTab === 'output-folder'}
             <div class="output-folder">
               <SettingsGroup
@@ -378,6 +391,13 @@
 {/if}
 
 <style>
+  .filename-groups { display: grid; gap: 18px; }
+  .filename-field { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); align-items: center; gap: 12px; }
+  .filename-field > span { font-size: 12px; }
+  .filename-options { display: flex; flex-wrap: wrap; gap: 12px 20px; }
+  @container (max-width: 420px) {
+    .filename-field { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  }
   .reset-row {
     display: flex;
     align-items: center;

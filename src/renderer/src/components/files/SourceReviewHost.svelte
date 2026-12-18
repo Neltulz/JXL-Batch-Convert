@@ -49,7 +49,7 @@
           status: 'blocked' as const,
           summary: awaitingCurrentBatch
             ? 'This file is still queued or converting in the current batch. Wait for its result before applying changes.'
-            : 'This file has already finished. Add it again to convert it with different settings.'
+            : 'This file has already finished. Start a new batch to convert it with different settings.'
         }
       : inspection
   );

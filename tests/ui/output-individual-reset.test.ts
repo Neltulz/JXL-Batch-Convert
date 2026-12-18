@@ -123,7 +123,7 @@ it('provides resets for original handling, moved filenames, and the output folde
   model.ready = true;
   model.settings = {
     ...defaultSettings(),
-    originalAction: 'keep',
+    originalAction: 'move',
     keepOriginalIfNotSmaller: false,
     originalPrefix: 'pre',
     originalSuffix: 'post',

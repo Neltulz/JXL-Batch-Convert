@@ -19,6 +19,7 @@ pub struct EncoderCapabilityInfo {
     supported_options: Vec<String>,
 }
 
+#[cfg(test)]
 fn bundled_encoder(root: &Path) -> Result<PathBuf, String> {
     let path = root.join("bin").join("cjxl.exe");
     crate::input_validation::check_path_components(&path)

@@ -4,7 +4,8 @@ import FileQueue from '../../src/renderer/src/components/FileQueue.svelte';
 import { AppController } from '../../src/renderer/src/lib/controller.svelte';
 import {
   virtualOffsets,
-  virtualRange
+  virtualRange,
+  VirtualHeightIndex
 } from '../../src/renderer/src/components/files/virtual-range';
 import { cleanup, render, installPopoverStub } from './helpers';
 import { hideTooltip } from '../../src/renderer/src/components/ui/overlays/no-lag-tooltip';
@@ -12,6 +13,20 @@ import { hideTooltip } from '../../src/renderer/src/components/ui/overlays/no-la
 afterEach(async () => {
   await cleanup();
   Reflect.deleteProperty(window, 'desktop');
+});
+it('updates measured rows and locates positions in a 100,000-file list', () => {
+  const ids = Array.from({ length: 100_000 }, (_, index) => `id-${index}`);
+  const heights = new Map([['id-2', 120], ['id-99998', 150]]);
+  const index = new VirtualHeightIndex(ids, heights, 88, 8);
+  let offsets = virtualOffsets(ids, heights, 88, 8);
+  for (const top of [0, 500, 960_000, 4_800_000, offsets.at(-1)!]) {
+    expect(index.range(top, 600, 4)).toEqual(virtualRange(offsets, top, 600, 4));
+  }
+  index.setHeight(50_000, 201);
+  heights.set('id-50000', 201);
+  offsets = virtualOffsets(ids, heights, 88, 8);
+  expect(index.offset(100_000)).toBe(offsets[100_000]);
+  expect(index.range(offsets[50_000], 600, 4)).toEqual(virtualRange(offsets, offsets[50_000], 600, 4));
 });
 const files = (length: number) =>
   Array.from({ length }, (_, index) => ({
@@ -39,7 +54,7 @@ it('renders only the visible window and preserves positions and selection while 
   });
   const model = new AppController();
   model.ready = true;
-  model.files = files(2487);
+  model.files = files(100_000);
   const root = render(FileQueue, { model });
   const scroll = root.querySelector<HTMLDivElement>('.queue-scroll')!;
   const list = root.querySelector<HTMLUListElement>('.file-cards')!;
@@ -48,7 +63,7 @@ it('renders only the visible window and preserves positions and selection while 
   list.getBoundingClientRect = () => ({ top: -scroll.scrollTop }) as DOMRect;
   flushSync(() => scroll.dispatchEvent(new Event('scroll')));
   expect(list.querySelectorAll('.file-card').length).toBeLessThan(15);
-  expect(list.querySelector('.file-card')?.getAttribute('aria-setsize')).toBe('2487');
+  expect(list.querySelector('.file-card')?.getAttribute('aria-setsize')).toBe('100000');
   flushSync(() => {
     scroll.scrollTop = 960 * 100;
     scroll.dispatchEvent(new Event('scroll'));

@@ -1,7 +1,7 @@
 //! Untrusted, read-only move-journal enumeration for explicit user review.
 //! Records never authorize, resume, or execute an original-file action.
 use crate::{output_commit::journal_io::LockedDirectory, source_identity::SourceIdentity};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{self, Read},
@@ -9,7 +9,7 @@ use std::{
 };
 
 const MAX_RECORD: u64 = 65536;
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UntrustedRecord {
     pub version: u8,

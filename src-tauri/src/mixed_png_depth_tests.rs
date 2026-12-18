@@ -1,7 +1,7 @@
 use super::*;
 use std::{collections::HashMap, fs, sync::atomic::AtomicBool};
 #[test]
-fn mixed_gray_rgb_and_alpha_convert_while_unsupported_png_fails_individually() {
+fn mixed_png_depths_and_text_convert_while_unsupported_metadata_fails_individually() {
     let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -34,6 +34,7 @@ fn mixed_gray_rgb_and_alpha_convert_while_unsupported_png_fails_individually() {
         ),
         ("indexed", png::ColorType::Indexed, png::BitDepth::Eight),
         ("metadata", png::ColorType::Grayscale, png::BitDepth::Eight),
+        ("unknown-chunk", png::ColorType::Rgb, png::BitDepth::Eight),
     ] {
         let path = root.join(format!("{name}.png"));
         let channels = match color {
@@ -69,10 +70,13 @@ fn mixed_gray_rgb_and_alpha_convert_while_unsupported_png_fails_individually() {
                 enc.add_text_chunk("Comment".into(), "review".into())
                     .unwrap();
             }
-            enc.write_header()
-                .unwrap()
-                .write_image_data(&pixels)
-                .unwrap();
+            let mut writer = enc.write_header().unwrap();
+            if name == "unknown-chunk" {
+                writer
+                    .write_chunk(png::chunk::ChunkType(*b"vpAg"), b"private metadata")
+                    .unwrap();
+            }
+            writer.write_image_data(&pixels).unwrap();
         }
         let id = uuid::Uuid::new_v4().to_string();
         originals.insert(id.clone(), fs::read(&path).unwrap());
@@ -86,7 +90,8 @@ fn mixed_gray_rgb_and_alpha_convert_while_unsupported_png_fails_individually() {
         ("keepOriginalIfNotSmaller", json!(false)),
         ("outputMode", json!("original")),
         ("existingAction", json!("rename-new")),
-        ("appendNames", json!(false)),
+        ("appendNames", json!(true)),
+        ("filenameBitDepth", json!(true)),
         ("copyOutputCreationTime", json!(false)),
         ("copyOutputModifiedTime", json!(false)),
         ("distance", json!(1.0)),
@@ -130,37 +135,29 @@ fn mixed_gray_rgb_and_alpha_convert_while_unsupported_png_fails_individually() {
         |_| {},
     )
     .unwrap();
+    let (unsupported_id, supported_ids) = ids.split_last().unwrap();
+    let unsupported_index = supported_ids.len();
+    let saved = QueueCheckpoint::new(checkpoint).read().unwrap().unwrap();
+    for (index, id) in supported_ids.iter().enumerate() {
+        assert!(
+            matches!(
+                report.results.items[index],
+                Some(crate::batch_scheduler::JobResult::Success(_))
+            ),
+            "{:?}",
+            paths[id]
+        );
+        assert_eq!(saved.states[id], QueueState::Succeeded);
+    }
     assert!(matches!(
-        report.results.items[0],
-        Some(crate::batch_scheduler::JobResult::Success(_))
-    ));
-    assert!(matches!(
-        report.results.items[1],
-        Some(crate::batch_scheduler::JobResult::Success(_))
-    ));
-    assert!(matches!(
-        report.results.items[2],
-        Some(crate::batch_scheduler::JobResult::Success(_))
-    ));
-    assert!(matches!(
-        report.results.items[3],
-        Some(crate::batch_scheduler::JobResult::Success(_))
-    ));
-    assert!(matches!(
-        report.results.items[4],
-        Some(crate::batch_scheduler::JobResult::Success(_))
-    ));
-    assert!(matches!(
-        report.results.items[5],
+        report.results.items[unsupported_index],
         Some(crate::batch_scheduler::JobResult::Failure(_))
     ));
-    let saved = QueueCheckpoint::new(checkpoint).read().unwrap().unwrap();
-    assert_eq!(saved.states[&ids[0]], QueueState::Succeeded);
-    assert_eq!(saved.states[&ids[1]], QueueState::Succeeded);
-    assert_eq!(saved.states[&ids[2]], QueueState::Succeeded);
-    assert_eq!(saved.states[&ids[3]], QueueState::Succeeded);
-    assert_eq!(saved.states[&ids[4]], QueueState::Succeeded);
-    assert_eq!(saved.states[&ids[5]], QueueState::Failed);
+    assert_eq!(saved.states[unsupported_id], QueueState::Failed);
+    assert_eq!(
+        saved.results[unsupported_id]["message"],
+        "PNG has unsupported, duplicate or misplaced metadata"
+    );
     let depth_name = saved.results[&ids[1]]["outputPath"].as_str().unwrap();
     assert!(depth_name.contains("[src-16bit]"), "{depth_name}");
     for id in &ids {
@@ -221,7 +218,8 @@ fn untagged_requires_checkpointed_assumption_and_is_labeled() {
         ("keepOriginalIfNotSmaller", json!(false)),
         ("outputMode", json!("original")),
         ("existingAction", json!("rename-new")),
-        ("appendNames", json!(false)),
+        ("appendNames", json!(true)),
+        ("filenameColor", json!(true)),
         ("copyOutputCreationTime", json!(false)),
         ("copyOutputModifiedTime", json!(false)),
         ("distance", json!(0)),
@@ -308,10 +306,10 @@ fn untagged_requires_checkpointed_assumption_and_is_labeled() {
             Some(crate::batch_scheduler::JobResult::Success(_))
         ));
         assert_eq!(saved.results[&ids[1]]["sourceColor"], "sRGB");
-        assert!(!saved.results[&ids[1]]["outputPath"]
+        assert!(saved.results[&ids[1]]["outputPath"]
             .as_str()
             .unwrap()
-            .contains("sRGB-assumed"));
+            .contains("[sRGB]"));
         assert!(matches!(
             report.results.items[2],
             Some(crate::batch_scheduler::JobResult::Failure(_))
@@ -323,7 +321,7 @@ fn untagged_requires_checkpointed_assumption_and_is_labeled() {
     fs::remove_dir_all(root).unwrap();
 }
 #[test]
-fn catalog_supported_unimplemented_formats_fail_per_file_without_blocking_png() {
+fn unsupported_pcx_fails_without_blocking_png_ico_and_jxl() {
     use std::sync::atomic::AtomicBool;
     let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -447,15 +445,9 @@ fn catalog_supported_unimplemented_formats_fail_per_file_without_blocking_png() 
     )
     .unwrap();
     assert!(matches!(
-        report.results.items[0],
-        Some(crate::batch_scheduler::JobResult::Success(_))
+        report.results.items[1],
+        Some(crate::batch_scheduler::JobResult::Failure(_))
     ));
-    for i in 1..ids.len() {
-        assert!(matches!(
-            report.results.items[i],
-            Some(crate::batch_scheduler::JobResult::Failure(_))
-        ));
-    }
     completed.sort();
     assert_eq!(completed, vec![0, 1, 2, 3]);
     let saved = QueueCheckpoint::new(checkpoint.clone())
@@ -465,18 +457,22 @@ fn catalog_supported_unimplemented_formats_fail_per_file_without_blocking_png() 
     assert!(
         crate::queue_recovery::assess(&fs::read(&checkpoint).unwrap(), &HashMap::new()).is_ok()
     );
-    assert_eq!(saved.states[&ids[0]], QueueState::Succeeded);
-    for i in 1..ids.len() {
-        assert_eq!(saved.states[&ids[i]], QueueState::Failed);
-        assert_eq!(saved.results[&ids[i]]["status"], "error");
-        assert_eq!(saved.results[&ids[i]]["originalAction"], "kept");
-        assert!(saved.results[&ids[i]]["message"]
-            .as_str()
-            .unwrap()
-            .contains("not yet supported"));
-        assert!(saved.files[i].get("plannedOutput").is_none());
+    for i in [0, 2, 3] {
+        assert!(matches!(
+            report.results.items[i],
+            Some(crate::batch_scheduler::JobResult::Success(_))
+        ));
+        assert_eq!(saved.states[&ids[i]], QueueState::Succeeded);
+        assert!(Path::new(saved.results[&ids[i]]["outputPath"].as_str().unwrap()).is_file());
     }
-    assert!(Path::new(saved.results[&ids[0]]["outputPath"].as_str().unwrap()).is_file());
+    assert_eq!(saved.states[&ids[1]], QueueState::Failed);
+    assert_eq!(saved.results[&ids[1]]["status"], "error");
+    assert_eq!(saved.results[&ids[1]]["originalAction"], "kept");
+    assert!(saved.results[&ids[1]]["message"]
+        .as_str()
+        .unwrap()
+        .contains("not yet supported"));
+    assert!(saved.files[1].get("plannedOutput").is_none());
     v["outputMode"] = json!("original");
     let adjacent_settings = Settings::parse(v).unwrap();
     let adjacent_checkpoint = root.join("adjacent.json");

@@ -25,8 +25,8 @@ it('mounts all quality controls after settings finish loading', () => {
   });
   const panel = root.querySelector<HTMLElement>('#encoding-settings-quality-panel')!;
   expect(panel).not.toBeNull();
-  expect(panel.querySelectorAll('.settings-group')).toHaveLength(3);
+  expect(panel.querySelectorAll('.settings-group')).toHaveLength(4);
   expect(panel.querySelector('[aria-label="Quality shortcuts"]')).not.toBeNull();
   expect(panel.querySelector('[aria-label="Effort slider"]')).not.toBeNull();
-  expect(panel.querySelectorAll('.settings-row')).toHaveLength(4);
+  expect(panel.querySelectorAll('.settings-row')).toHaveLength(5);
 });

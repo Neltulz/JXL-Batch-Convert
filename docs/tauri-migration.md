@@ -1,14 +1,14 @@
 # Tauri migration status
 
-The Tauri interface permits basic conversion for the formats and settings already implemented. It is not yet at parity: automatic move and permanent delete are limited to verified, byte-reconstructed JPEGs; protected archives retain their sources; Recycle Bin and protected-original moves are unavailable. New settings keep originals. The Electron application remains available under `_OLD_Electron_Version/`. The historical milestones below may describe earlier feature gates.
+The Tauri interface supports common conversion formats, output collision policies, selected advanced encoder options, and guarded original-file actions. Automatic moves, deletion and recycling accept byte-reconstructed JPEGs and plain static 8-bit RGB PNGs with explicit sRGB and no additional metadata. PNGs require matching rendering intent and pixel-for-pixel verification of the published JXL. The source and decoded samples must each fit the 64 MiB inspection limit. Other conversions follow the configured protected policy where supported. Unsupported formats and layouts keep their originals. New settings keep originals. The Electron application remains available under `_OLD_Electron_Version/`. The milestones below are historical and may describe earlier feature gates.
 
-`npm run build:prototype` creates a separately identified, per-user NSIS prototype installer in a fresh `target/prototype-builds/<id>` directory. It uses version 0.2.15, includes bundled tools and licenses, and does not replace an existing installer. The application and its user data remain separate from Electron and from the normal Tauri identifier. JavaScript, Cargo and the Tauri NSIS tool cache are configured to stay in the project. Basic conversion and the limited original-file actions described above are enabled. Installing or operating it has not been interactively tested.
+`npm run build:prototype` creates a separately identified, per-user NSIS prototype installer in a fresh `target/prototype-builds/<id>` directory. It uses the current package version and includes bundled tools and licenses. The application and its user data remain separate from Electron and from the normal Tauri identifier. JavaScript, Cargo and the Tauri NSIS tool cache are configured to stay in the project. Installing or operating it has not been interactively tested.
 
 Prototype builds require a pre-existing trusted NSIS tool tree at `target/tool-cache/NSIS`. To populate it once, run `node scripts/prepare-prototype-nsis.mjs <trusted-NSIS-directory>`; the command refuses to overwrite an existing seed. Each build copies it into its own fresh target, checks every file's SHA-256 against the seed, and prints a tree digest. This verifies copy integrity, not the seed's original provenance. The current local seed was copied from the project-local cache of prototype build `1e956996-2757-4089-8882-f7cfef2a5c9a`, which was previously copied from the existing user-level Tauri NSIS cache; it has not been independently verified against an upstream release digest. The build regenerates the JXR ICC, WebP, HEIC and TIFF helpers and includes the native resources and their licenses.
 
 `experimental-original-actions` is a separate default-off developer feature extending the existing explicitly permissioned `start_batch` command. It permits only the currently supported guarded automatic JPEG move and protected archive policies; other policies fail explicitly. The original-action phase finishes before the batch completion event. Tauri's command sender checks cannot attest that the caller is the main frame, so this feature is not production-ready and the normal UI gate remains closed. Do not enable it in distributed builds pending sender isolation and interactive IPC review.
 
-## Foundations in place
+## Historical foundations
 
 - Copied Svelte renderer and shared types; Tauri adapter and metadata-derived version.
 - Native file-drop authorization and recursive read-only catalog foundation.
@@ -33,7 +33,7 @@ Prototype builds require a pre-existing trusted NSIS tool tree at `target/tool-c
 - Project-local npm and Cargo caches, pinned native tool download configuration, copied native helper sources, and local tool binaries.
 - The private JXR path automatically preserves supported opaque 8-bit SDR embedded RGB ICC profiles. It independently extracts the source profile and compares the decoder-exported original JXL profile byte-for-byte; lossless output also compares decoded pixels. HDR, ambiguous profiles and unsupported layouts remain for review. This path grants no original-action authority and remains behind the conversion gate. `npm run tools:install` builds the separate `jxr-icc.exe` helper.
 
-## Required before enabling the application
+## Historical migration checklist
 
 - Port and validate all settings, catalog operations, metadata, thumbnails, color review and previews, EXR/IFF/JXR/AVIF paths, and supported input formats.
 - Port the complete conversion scheduler, resource limits, process timeouts and cancellation, JPEG fallback, verification, output collision handling, and metadata preservation. Test actual decoded output for each supported path.

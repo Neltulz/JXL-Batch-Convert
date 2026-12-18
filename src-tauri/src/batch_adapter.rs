@@ -49,13 +49,28 @@ struct ApiSummary {
     elapsed_ms: u64,
 }
 #[derive(Clone, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum OriginalActionStatus {
+    Blocked,
+    Kept,
+    Moved,
+    Archived,
+    Recycled,
+    Deleted,
+}
+#[derive(Clone, Serialize)]
 #[serde(
     tag = "type",
     rename_all = "kebab-case",
     rename_all_fields = "camelCase"
 )]
 enum ConversionEvent {
+    Preparing { completed: usize, total: usize },
     Started {
+        total: usize,
+    },
+    Staging {
+        completed: usize,
         total: usize,
     },
     Progress {
@@ -65,6 +80,7 @@ enum ConversionEvent {
     File {
         file_id: String,
         name: String,
+        source_path: PathBuf,
         status: &'static str,
         message: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -79,6 +95,17 @@ enum ConversionEvent {
     Warning {
         name: String,
         message: String,
+    },
+    OriginalActionResult {
+        file_id: String,
+        source_path: PathBuf,
+        status: OriginalActionStatus,
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        destination_path: Option<PathBuf>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        staging_path: Option<PathBuf>,
+        can_move: bool,
     },
     OriginalMoved {
         file_id: String,
@@ -307,7 +334,7 @@ fn validate_batch_settings(settings: &Settings) -> Result<(), String> {
     #[cfg(all(windows, feature = "experimental-original-actions"))]
     {
         crate::original_auto_move::AutomaticMovePolicy::from_settings_allow_archive(settings)
-            .map_err(|_| "Choose Keep, Move or Permanently delete originals with protection enabled, and Keep or Archive protected originals. Recycle and protected moves are not available yet.")?;
+            .map_err(|_| "Enable original protection before choosing automatic original actions.")?;
         let mut normalized =
             serde_json::to_value(settings).map_err(|_| "Invalid batch settings.")?;
         normalized["originalAction"] = "keep".into();
@@ -347,8 +374,34 @@ fn validate_window(window: &WebviewWindow) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(windows)]
+fn preserve_previous_checkpoint(path: &std::path::Path) -> Result<(), String> {
+    let checkpoint = crate::checkpoint::QueueCheckpoint::new(path.to_path_buf());
+    if checkpoint.read().map_err(|_| "The previous batch record could not be read; it was retained for review.")?.is_none() {
+        return Ok(());
+    }
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let identity = crate::source_identity::SourceSnapshot::capture(path, &cancel)
+        .map_err(|_| "The previous batch record could not be safely preserved.")?.identity;
+    let root = path.parent().ok_or("The batch record directory is unavailable.")?;
+    match crate::checkpoint_archive::archive(root, &identity, &cancel) {
+        Ok(crate::checkpoint_archive::ArchiveOutcome::Archived(_)) => Ok(()),
+        Ok(crate::checkpoint_archive::ArchiveOutcome::NeedsReview(_)) => Err("The previous batch record was moved but requires review before starting.".into()),
+        Err(error) => {
+            eprintln!("[JXL] Could not preserve previous batch record: {error}");
+            Err("The previous batch record could not be preserved; review recovery history before starting.".into())
+        }
+    }
+}
 /// Only fixed, non-sensitive explanations may cross the renderer boundary.
 pub(crate) fn safe_unsupported_message(message: &str) -> Option<&str> {
+    if message == "Insufficient free disk space" {
+        return Some("Insufficient free disk space. Free space on the source or output drive, then retry; the original was kept.");
+    }
+    if message == "Insufficient available memory" {
+        return Some("Insufficient available memory. Close other applications or reduce parallel jobs, then retry; the original was kept.");
+    }
     if let Some(extension) = message
         .strip_prefix("The .")
         .and_then(|s| s.strip_suffix(" format is not yet supported for conversion. Original kept."))
@@ -363,7 +416,34 @@ pub(crate) fn safe_unsupported_message(message: &str) -> Option<&str> {
         }
     }
     match message {
-        "JFIF layout or metadata needs review"
+        "The lossless comparison output already exists."
+        | "JXL must be a still sRGB image with supported alpha and orientation"
+        | "JXL dimensions could not be verified"
+        | "JXL precision is unsupported"
+        | "Explicit output depth must match source JXL precision"
+        | "JXL samples exceed verification size limit"
+        | "PNG has unsupported, duplicate or misplaced metadata"
+        | "PNG exceeds the experimental size limit"
+        | "PNG is incomplete"
+        | "JFIF layout or metadata needs review"
+        | "Source changed during conversion; original left untouched"
+        | "Source was replaced during conversion; original left untouched"
+        | "Staged output changed during conversion"
+        | "Staged output was replaced during conversion"
+        | "Output changed before timestamp update"
+        | "Output changed during timestamp update"
+        | "Output changed during timestamp preparation"
+        | "Staged output changed after verification"
+        | "Source changed since batch acceptance; original kept."
+        | "Source could not be read; original kept."
+        | "JXL output must be on the same drive as the source"
+        | "JXL output must be on the same volume as the source"
+        | "Staging requires a local drive"
+        | "Staging requires an absolute local drive path"
+        | "Temporary files could not be cleaned; review the Recovery tab."
+        | "Re-encoded and lossless JPEG XL outputs were both larger than the original; original kept."
+        | "Some JPEG metadata may not be preserved; original kept."
+        | "Review the existing checkpoint first"
         | "Choose an sRGB interpretation before converting JFIF"
         | "Lossy JFIF settings are not supported"
         | "Per-file encoding settings are not supported for this format."
@@ -375,6 +455,12 @@ pub(crate) fn safe_unsupported_message(message: &str) -> Option<&str> {
         | "JPEG transcode requires auto depth, effort 7 and one encoder thread."
         | "WebP currently requires assumed sRGB, distance 0–5, effort 1–9, 8-bit or auto depth and one thread"
         | "TIFF currently requires assumed sRGB, distance 0–5, effort 1–9, 8/16-bit or auto depth and one thread"
+        | "TIFF requires distance 0–5, effort 1–9, 8/16-bit or auto depth and one thread"
+        | "TIFF without an ICC profile requires the sRGB assumption"
+        | "TIFF layout, alpha or metadata needs review"
+        | "TIFF ICC profile is not an RGB image profile"
+        | "Invalid TIFF ICC tag table"
+        | "TIFF and JPEG XL ICC profiles differ"
         | "TGA currently requires assumed sRGB, distance 0–5, effort 1–9, 8-bit or auto depth and one thread"
         | "TGA layout, alpha or metadata needs review"
         | "GIF animation, transparency or metadata needs review"
@@ -401,8 +487,14 @@ fn map_progress(
 ) -> Result<Vec<ConversionEvent>, ()> {
     Ok(match progress.kind {
         ProgressKind::Accepted => vec![],
+        ProgressKind::Scheduler(BatchEvent::Preparing { completed, total }) => {
+            vec![ConversionEvent::Preparing { completed, total }]
+        }
         ProgressKind::Scheduler(BatchEvent::Started { total }) => {
             vec![ConversionEvent::Started { total }]
+        }
+        ProgressKind::Scheduler(BatchEvent::Staging { completed, total }) => {
+            vec![ConversionEvent::Staging { completed, total }]
         }
         ProgressKind::Scheduler(BatchEvent::JobFinished {
             completed, total, ..
@@ -420,6 +512,7 @@ fn map_progress(
             let file = entries.get(index).ok_or(())?;
             let (status, message) = match status {
                 FileStatus::Succeeded => ("success", "Converted."),
+                FileStatus::SucceededPixelLossless => ("success", "Pixel lossless was smaller than or equal to near lossless and was selected."),
                 FileStatus::SucceededFallback => (
                     "success",
                     "Converted using lossless JPEG transcode fallback.",
@@ -438,9 +531,12 @@ fn map_progress(
             vec![ConversionEvent::File {
                 file_id: file.id.clone(),
                 name: file.name.clone(),
+                source_path: file.path.clone(),
                 status,
                 message: if status == "needs-review" {
                     error.unwrap_or_else(|| message.into())
+                } else if status == "skipped" {
+                    error.as_deref().and_then(safe_unsupported_message).unwrap_or(message).into()
                 } else if status == "error" {
                     let unsupported_format = file.path.extension().and_then(|v| v.to_str()).is_some_and(|ext| {
                         crate::input_validation::is_supported(&file.path)
@@ -456,7 +552,7 @@ fn map_progress(
                             .into()
                     }
                 } else {
-                    message.into()
+                    error.as_deref().and_then(safe_unsupported_message).unwrap_or(message).into()
                 },
                 output_path,
                 input_bytes,
@@ -469,18 +565,16 @@ fn map_progress(
             status,
             message,
             destination,
+            can_move,
         } => {
             let entry = entries.get(index).ok_or(())?;
-            let mut events = vec![ConversionEvent::Warning {
-                name: entry.name.clone(),
-                message,
-            }];
+            let mut events = Vec::with_capacity(2);
             if status == "moved" {
-                if let Some(new_path) = destination {
+                if let Some(new_path) = &destination {
                     events.push(ConversionEvent::OriginalMoved {
                         file_id: entry.id.clone(),
                         old_path: entry.path.clone(),
-                        new_path,
+                        new_path: new_path.clone(),
                     });
                 } else {
                     events.push(ConversionEvent::OriginalInvalidated {
@@ -490,6 +584,37 @@ fn map_progress(
             } else if status == "invalidated" || status == "deleted" {
                 events.push(ConversionEvent::OriginalInvalidated {
                     file_id: entry.id.clone(),
+                });
+            }
+            if status != "invalidated" {
+                let message = if status == "moved" && destination.is_none() {
+                    "Original move location is unavailable. Review the recovery records.".into()
+                } else {
+                    message
+                };
+                let review_status = match status {
+                    "review" => OriginalActionStatus::Blocked,
+                    "kept" => OriginalActionStatus::Kept,
+                    "moved" if destination.is_some() => OriginalActionStatus::Moved,
+                    "moved" => OriginalActionStatus::Blocked,
+                    "archived" => OriginalActionStatus::Archived,
+                    "recycled" => OriginalActionStatus::Recycled,
+                    "deleted" => OriginalActionStatus::Deleted,
+                    _ => return Err(()),
+                };
+                let (destination_path, staging_path) = if status == "recycled" {
+                    (None, destination)
+                } else {
+                    (destination, None)
+                };
+                events.push(ConversionEvent::OriginalActionResult {
+                    file_id: entry.id.clone(),
+                    source_path: entry.path.clone(),
+                    status: review_status,
+                    message,
+                    destination_path,
+                    staging_path,
+                    can_move,
                 });
             }
             events
@@ -502,9 +627,13 @@ fn map_progress(
             if let Some(error) = &summary.error {
                 events.push(ConversionEvent::Warning {
                     name: "Batch".into(),
-                    message: safe_unsupported_message(error)
-                        .unwrap_or("Batch could not complete; review diagnostics.")
-                        .into(),
+                    message: if error == "Review the existing checkpoint first" {
+                        "The previous batch record could not be preserved automatically. Review it in the Recovery tab.".into()
+                    } else {
+                        safe_unsupported_message(error)
+                            .unwrap_or("Batch could not complete. See the application console for the backend error.")
+                            .into()
+                    },
                 });
             }
             events.push(ConversionEvent::Finished {
@@ -572,7 +701,9 @@ fn start_experimental(
     if settings["protectOriginals"] == true && settings["protectedOriginalAction"] == "archive" {
         let seven_zip = archive_tool_path(&request)?;
         coordinator.start_automatic_with_archives(request, thumbnails, seven_zip)
-    } else if settings["originalAction"] == "move" || settings["originalAction"] == "delete" {
+    } else if settings["originalAction"] != "keep"
+        || (settings["protectOriginals"] == true && settings["protectedOriginalAction"] == "move")
+    {
         coordinator.start_automatic(request, thumbnails)
     } else {
         coordinator.start(request)
@@ -580,7 +711,7 @@ fn start_experimental(
 }
 
 #[tauri::command]
-pub fn start_batch(
+pub async fn start_batch(
     window: WebviewWindow,
     state: State<'_, BatchAdapter>,
     thumbnails: State<'_, crate::thumbnail_commands::ThumbnailState>,
@@ -602,6 +733,10 @@ pub fn start_batch(
     .map_err(|_| {
         "Another batch, recovery, or original action is active; try again after it finishes."
     })?;
+    #[cfg(windows)]
+    if let Err(error) = crate::output_transaction::cleanup_abandoned(&state.paths.journal, &admission_lease) {
+        eprintln!("[JXL] Abandoned temporary cleanup deferred: {error}");
+    }
     #[cfg(windows)]
     crate::unresolved_output_gate::check(
         state
@@ -631,6 +766,8 @@ pub fn start_batch(
     if active.is_some() {
         return Err("A batch is already active.".into());
     }
+    #[cfg(windows)]
+    preserve_previous_checkpoint(&state.paths.checkpoint)?;
     let batch_request = batch_coordinator::BatchRequest {
         catalog: state.catalog.clone(),
         ids,
@@ -776,6 +913,24 @@ pub fn pause_batch(
 mod tests {
     #[cfg(windows)]
     #[test]
+    fn starting_new_batch_preserves_previous_checkpoint() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("jxl-auto-archive-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("batch-queue.json");
+        let bytes = serde_json::to_vec(&serde_json::json!({"version":1,"settings":crate::settings::Settings::defaults("",4),"files":[],"states":{},"modified":{}})).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        super::preserve_previous_checkpoint(&path).unwrap();
+        assert!(!path.exists());
+        let archive = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(fs::read(archive).unwrap(), bytes);
+        fs::write(&path, b"invalid checkpoint").unwrap();
+        assert!(super::preserve_previous_checkpoint(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"invalid checkpoint");
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
     fn missing_or_corrupt_recovery_registry_only_allows_safe_policies() {
         use super::*;
         let root =
@@ -881,6 +1036,14 @@ mod tests {
         );
     }
     #[test]
+    fn resource_errors_have_safe_actionable_messages() {
+        let disk = super::safe_unsupported_message("Insufficient free disk space").unwrap();
+        assert!(disk.contains("Free space"));
+        assert!(disk.contains("original was kept"));
+        assert!(super::safe_unsupported_message("Insufficient free disk space: secret path").is_none());
+        assert!(super::safe_unsupported_message("Insufficient available memory").unwrap().contains("parallel jobs"));
+    }
+    #[test]
     fn gif_user_messages_are_exactly_whitelisted() {
         for message in [
             "GIF animation, transparency or metadata needs review",
@@ -906,7 +1069,7 @@ mod tests {
         let magick = bin.join("imagemagick/magick.exe");
         let jpeg = root.join("photo.jpg");
         let png = root.join("image.png");
-        let unsupported = root.join("unsupported.ppm");
+        let unsupported = root.join("unsupported.pfm");
         for (path, color) in [(&jpeg, "gradient:red-blue"), (&unsupported, "xc:blue")] {
             crate::process_runner::run_tool(
                 &magick,
@@ -992,8 +1155,8 @@ mod tests {
             .collect();
         assert_eq!(statuses.get("photo.jpg"), Some(&"success"));
         assert_eq!(statuses.get("image.png"), Some(&"success"));
-        assert_eq!(statuses.get("unsupported.ppm"), Some(&"error"));
-        assert!(events.iter().any(|e| matches!(e, ConversionEvent::File { name, message, .. } if name == "unsupported.ppm" && message == "This format is not yet supported. Original kept.")));
+        assert_eq!(statuses.get("unsupported.pfm"), Some(&"error"));
+        assert!(events.iter().any(|e| matches!(e, ConversionEvent::File { name, message, .. } if name == "unsupported.pfm" && message == "This format is not yet supported. Original kept.")));
         assert!(matches!(
             events.last(),
             Some(ConversionEvent::Finished { .. })
@@ -1004,15 +1167,21 @@ mod tests {
     #[cfg(all(windows, feature = "experimental-original-actions"))]
     #[test]
     fn experimental_adapter_reports_move_before_finish_and_rejects_unsupported_policy() {
-        exercise_adapter_original_action(false);
+        exercise_adapter_original_action(false, false);
     }
     #[cfg(all(windows, feature = "experimental-original-actions"))]
     #[test]
-    fn adapter_deletes_only_reconstructed_jpeg_and_invalidates_catalog() {
-        exercise_adapter_original_action(true);
+    fn adapter_deletes_reconstructed_jpeg_and_invalidates_catalog() {
+        exercise_adapter_original_action(true, false);
     }
     #[cfg(all(windows, feature = "experimental-original-actions"))]
-    fn exercise_adapter_original_action(delete: bool) {
+    #[test]
+    fn adapter_moves_and_deletes_plain_verified_png() {
+        exercise_adapter_original_action(false, true);
+        exercise_adapter_original_action(true, true);
+    }
+    #[cfg(all(windows, feature = "experimental-original-actions"))]
+    fn exercise_adapter_original_action(delete: bool, png_input: bool) {
         use super::*;
         use std::{fs, sync::atomic::AtomicBool};
         let root =
@@ -1023,19 +1192,28 @@ mod tests {
             .unwrap()
             .join("bin");
         let magick = bin.join("imagemagick/magick.exe");
-        let source = root.join("source.jpg");
-        crate::process_runner::run_tool(
-            &magick,
-            &[
-                "-size".into(),
-                "8x8".into(),
-                "xc:red".into(),
-                source.as_os_str().into(),
-            ],
-            &AtomicBool::new(false),
-            Duration::from_secs(20),
-        )
-        .unwrap();
+        let name = if png_input { "source.png" } else { "source.jpg" };
+        let source = root.join(name);
+        if png_input {
+            let mut encoder = png::Encoder::new(fs::File::create(&source).unwrap(), 8, 8);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_source_srgb(png::SrgbRenderingIntent::RelativeColorimetric);
+            encoder.write_header().unwrap().write_image_data(&[123; 192]).unwrap();
+        } else {
+            crate::process_runner::run_tool(
+                &magick,
+                &[
+                    "-size".into(),
+                    "8x8".into(),
+                    "xc:red".into(),
+                    source.as_os_str().into(),
+                ],
+                &AtomicBool::new(false),
+                Duration::from_secs(20),
+            )
+            .unwrap();
+        }
         let original = fs::read(&source).unwrap();
         let catalog = Arc::new(DropState::default());
         let intake = crate::drop_intake::build_result(
@@ -1075,6 +1253,10 @@ mod tests {
         v["protectedOriginalAction"] = serde_json::json!("archive");
         assert!(validate_batch_settings(&Settings::parse(v.clone()).unwrap()).is_ok());
         v["originalAction"] = serde_json::json!("recycle");
+        assert!(validate_batch_settings(&Settings::parse(v.clone()).unwrap()).is_ok());
+        v["protectedOriginalAction"] = serde_json::json!("move");
+        assert!(validate_batch_settings(&Settings::parse(v.clone()).unwrap()).is_ok());
+        v["protectOriginals"] = false.into();
         assert!(validate_batch_settings(&Settings::parse(v).unwrap()).is_err());
         let coordinator = Arc::new(BatchCoordinator::default());
         let catalog_after = catalog.clone();
@@ -1099,7 +1281,7 @@ mod tests {
         coordinator.drain(batch).unwrap();
         let entry = FileEntry {
             id,
-            name: "source.jpg".into(),
+            name: name.into(),
             path: source.clone(),
         };
         let events: Vec<_> = receiver
@@ -1114,14 +1296,14 @@ mod tests {
         if delete {
             assert!(catalog_after.resolve_id(&entry.id).is_err());
             assert!(events.iter().any(|e| matches!(e, ConversionEvent::OriginalInvalidated { file_id } if file_id == &entry.id)));
-            assert!(events.iter().any(|e| matches!(e, ConversionEvent::Warning { message, .. } if message.contains("permanently deleted"))));
+            assert!(events.iter().any(|e| matches!(e, ConversionEvent::OriginalActionResult { status: OriginalActionStatus::Deleted, message, .. } if message.contains("permanently deleted"))));
             assert!(root.join("source.jxl").is_file());
             assert!(!root.join("_JXLBC_Originals").exists());
         } else {
-            assert!(events.iter().any(|e| matches!(e, ConversionEvent::Warning { message, .. } if message == "Original moved.")));
-            assert!(events.iter().any(|e| matches!(e, ConversionEvent::OriginalMoved { old_path, new_path, .. } if old_path == &source && new_path.file_name().is_some_and(|name| name == "source.jpg") && new_path.parent().and_then(|p| p.file_name()).is_some_and(|name| name == "_JXLBC_Originals"))));
+            assert!(events.iter().any(|e| matches!(e, ConversionEvent::OriginalActionResult { status: OriginalActionStatus::Moved, message, .. } if message == "Original moved.")));
+            assert!(events.iter().any(|e| matches!(e, ConversionEvent::OriginalMoved { old_path, new_path, .. } if old_path == &source && new_path.file_name().is_some_and(|file| file == name) && new_path.parent().and_then(|p| p.file_name()).is_some_and(|name| name == "_JXLBC_Originals"))));
             assert_eq!(
-                fs::read(root.join("_JXLBC_Originals/source.jpg")).unwrap(),
+                fs::read(root.join("_JXLBC_Originals").join(name)).unwrap(),
                 original
             );
         }
@@ -1144,7 +1326,7 @@ mod tests {
             name: "a.jpg".into(),
             path: PathBuf::from("C:/a.jpg"),
         };
-        let action = |status, destination| batch_coordinator::Progress {
+        let action = |status, destination, can_move| batch_coordinator::Progress {
             batch_id: 1,
             sequence: 0,
             kind: ProgressKind::OriginalAction {
@@ -1152,22 +1334,39 @@ mod tests {
                 status,
                 message: "action".into(),
                 destination,
+                can_move,
             },
         };
         let moved = map_progress(
-            action("moved", Some(PathBuf::from("C:/archive/a.jpg"))),
+            action("moved", Some(PathBuf::from("C:/archive/a.jpg")), false),
             std::slice::from_ref(&entry),
         )
         .unwrap();
-        let json = serde_json::to_value(&moved[1]).unwrap();
+        let json = serde_json::to_value(&moved[0]).unwrap();
         assert_eq!(json["type"], "original-moved");
         assert_eq!(json["oldPath"], "C:/a.jpg");
         assert_eq!(json["newPath"], "C:/archive/a.jpg");
-        let missing = map_progress(action("moved", None), std::slice::from_ref(&entry)).unwrap();
+        let outcome = serde_json::to_value(&moved[1]).unwrap();
+        assert_eq!(outcome["type"], "original-action-result");
+        assert_eq!(outcome["status"], "moved");
+        assert_eq!(outcome["sourcePath"], "C:/a.jpg");
+        assert_eq!(outcome["destinationPath"], "C:/archive/a.jpg");
+        assert_eq!(outcome["canMove"], false);
+        let missing = map_progress(action("moved", None, false), std::slice::from_ref(&entry)).unwrap();
         assert!(matches!(
-            missing[1],
+            missing[0],
             ConversionEvent::OriginalInvalidated { .. }
         ));
+        assert!(matches!(missing[1], ConversionEvent::OriginalActionResult { status: OriginalActionStatus::Blocked, .. }));
+        let recycle = map_progress(
+            action("recycled", Some(PathBuf::from("C:/staging/a.jpg")), false),
+            std::slice::from_ref(&entry),
+        ).unwrap();
+        let outcome = serde_json::to_value(&recycle[0]).unwrap();
+        assert_eq!(outcome["stagingPath"], "C:/staging/a.jpg");
+        assert!(outcome.get("destinationPath").is_none());
+        let retained = map_progress(action("kept", None, true), std::slice::from_ref(&entry)).unwrap();
+        assert!(matches!(retained[0], ConversionEvent::OriginalActionResult { status: OriginalActionStatus::Kept, can_move: true, .. }));
         for (status, expected) in [(FileStatus::SucceededFallback, "Converted using lossless JPEG transcode fallback."), (FileStatus::SucceededFallbackRetained, "Converted using lossless JPEG transcode fallback; temporary retained for recovery.")] {
             let result = batch_coordinator::Progress { batch_id: 1, sequence: 0, kind: ProgressKind::FileResult { index: 0, status, error: None, output_path: None, input_bytes: None, output_bytes: None, review_issue: None } };
             let events = map_progress(result, std::slice::from_ref(&entry)).unwrap();
@@ -1482,6 +1681,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(serde_json::to_value(&events[0]).unwrap()["message"], reason);
+        let resource_events = map_progress(
+            batch_coordinator::Progress {
+                batch_id: 1,
+                sequence: 4,
+                kind: ProgressKind::FileResult {
+                    index: 2,
+                    status: FileStatus::Failed,
+                    error: Some("Insufficient free disk space".into()),
+                    output_path: None,
+                    input_bytes: None,
+                    output_bytes: None,
+                    review_issue: None,
+                },
+            },
+            &entries,
+        )
+        .unwrap();
+        let message = serde_json::to_value(&resource_events[0]).unwrap()["message"]
+            .as_str().unwrap().to_owned();
+        assert!(message.contains("Free space"));
+        assert!(message.contains("original was kept"));
+        let skip_reason = "Re-encoded and lossless JPEG XL outputs were both larger than the original; original kept.";
+        let events = map_progress(batch_coordinator::Progress {
+            batch_id: 1, sequence: 5, kind: ProgressKind::FileResult {
+                index: 2, status: FileStatus::Skipped, error: Some(skip_reason.into()),
+                output_path: None, input_bytes: None, output_bytes: None, review_issue: None,
+            },
+        }, &entries).unwrap();
+        assert_eq!(serde_json::to_value(&events[0]).unwrap()["message"], skip_reason);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]

@@ -32,6 +32,7 @@
     "allow-reveal-saved-output",
     "allow-clear-previous-results",
     "allow-clear-archived-queues",
+    "allow-dismiss-original-reviews",
     "allow-open-settings",
     "allow-open-user-data",
     "allow-bootstrap",

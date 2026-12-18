@@ -2,7 +2,7 @@
 //! This does not authorize publication or any action on the source.
 use crate::{
     process_runner::{run_tool, ToolError},
-    source_identity::{SourceIdentity, SourceSnapshot},
+    source_identity::{same_verified_output, SourceIdentity, SourceSnapshot},
 };
 use std::{
     ffi::OsString,
@@ -40,8 +40,8 @@ pub fn copy_times(
         ));
     }
     source.assert_unchanged(cancel)?;
-    let current = SourceSnapshot::capture(output, cancel)?;
-    if current.identity != *expected {
+    let current = SourceSnapshot::capture_output(output, cancel)?;
+    if !same_verified_output(&current.identity, expected) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Output changed before timestamp update",
@@ -102,7 +102,7 @@ pub fn copy_times(
                 other => io::Error::other(other),
             })
     })?;
-    let after = SourceSnapshot::capture(output, cancel)?;
+    let after = SourceSnapshot::capture_output(output, cancel)?;
     let next = &after.identity;
     if next.device != expected.device
         || next.inode != expected.inode
@@ -124,6 +124,7 @@ mod tests {
     use std::fs;
     #[test]
     fn copies_dates_without_changing_file_bytes() {
+        use std::os::windows::fs::FileTimesExt;
         let helper = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -140,6 +141,11 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let source_snapshot = SourceSnapshot::capture(&source, &cancel).unwrap();
         let output_snapshot = SourceSnapshot::capture(&output, &cancel).unwrap();
+        // Sync clients can change creation/metadata time after stage capture.
+        // Timestamp copying must still verify its identity and content.
+        fs::OpenOptions::new().write(true).open(&output).unwrap().set_times(
+            fs::FileTimes::new().set_created(std::time::UNIX_EPOCH + Duration::from_secs(1_500_000_000))
+        ).unwrap();
         let result = copy_times(
             &source_snapshot,
             &output,

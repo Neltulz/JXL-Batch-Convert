@@ -2,17 +2,21 @@ use super::*;
 use std::{collections::HashMap, fs, time::Duration};
 #[test]
 fn lossy_jfif_is_checkpointed_and_other_jfif_requests_review() {
-    check_mixed_lossy(false, false);
+    check_mixed_lossy(false, false, false);
 }
 #[test]
 fn progressive_jfif_is_checkpointed_and_metadata_still_requires_review() {
-    check_mixed_lossy(true, false);
+    check_mixed_lossy(true, false, false);
 }
 #[test]
 fn oriented_srgb_photo_is_checkpointed_and_ambiguous_metadata_requires_review() {
-    check_mixed_lossy(false, true);
+    check_mixed_lossy(false, true, false);
 }
-fn check_mixed_lossy(progressive: bool, photo: bool) {
+#[test]
+fn supported_jpeg_override_replaces_unsupported_global_effort() {
+    check_mixed_lossy(false, false, true);
+}
+fn check_mixed_lossy(progressive: bool, photo: bool, override_global_effort: bool) {
     let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -72,7 +76,7 @@ fn check_mixed_lossy(progressive: bool, photo: bool) {
     s["copyOutputCreationTime"] = json!(false);
     s["copyOutputModifiedTime"] = json!(false);
     s["distance"] = json!(1.0);
-    s["effort"] = json!(4);
+    s["effort"] = json!(if override_global_effort { 10 } else { 4 });
     s["mathMode"] = json!("vardct");
     s["forceVardct"] = json!(true);
     s["encoderThreads"] = json!(1);
@@ -184,12 +188,17 @@ fn check_mixed_lossy(progressive: bool, photo: bool) {
     assert_eq!(saved.results[&b]["status"], "error");
     assert_eq!(
         saved.results[&b]["message"],
-        "JFIF layout or metadata needs review"
+        if override_global_effort {
+            "Lossy JFIF settings are not supported"
+        } else {
+            "JFIF layout or metadata needs review"
+        }
     );
     assert_eq!(fs::read(&good).unwrap(), before);
     assert_eq!(fs::read(&bad).unwrap(), complex);
     assert!(!bad.with_extension("jxl").exists());
     s["jpegFallback"] = json!(true);
+    s["effort"] = json!(4);
     let fallback_enabled = Settings::parse(s).unwrap();
     let next = root.join("fallback-enabled.json");
     let report = run_resolved(
@@ -199,7 +208,7 @@ fn check_mixed_lossy(progressive: bool, photo: bool) {
                 .cloned()
                 .ok_or_else(|| io::Error::other("unknown"))
         },
-        &[a.clone()],
+        &[a.clone(), b.clone()],
         &fallback_enabled,
         next.clone(),
         &root.join("journal"),
@@ -218,11 +227,15 @@ fn check_mixed_lossy(progressive: bool, photo: bool) {
     ));
     let saved = QueueCheckpoint::new(next).read().unwrap().unwrap();
     assert_eq!(saved.results[&a]["status"], "success");
+    assert_eq!(saved.states[&b], QueueState::Failed);
+    assert_eq!(saved.results[&b]["message"], "JFIF layout or metadata needs review");
+    assert!(saved.results[&b]["outputPath"].is_null());
     assert_eq!(fs::read(&good).unwrap(), before);
     fs::remove_dir_all(root).unwrap();
 }
 #[test]
 fn fallback_is_verified_named_checkpointed_and_does_not_change_originals() {
+    use std::os::windows::fs::FileTimesExt;
     use crate::{
         batch_scheduler::JobResult, checkpointed_batch::Completed, mixed_batch::MixedReceipt,
     };
@@ -242,7 +255,10 @@ fn fallback_is_verified_named_checkpointed_and_does_not_change_originals() {
     {
         return;
     }
-    let root = std::env::temp_dir().join(format!("mixed-fallback-{}", uuid::Uuid::new_v4()));
+    let root = std::env::var_os("JXL_TEST_FIXTURE_PARENT")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("mixed-fallback-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&root).unwrap();
     let cancel = AtomicBool::new(false);
     let timeout = Duration::from_secs(30);
@@ -269,7 +285,7 @@ fn fallback_is_verified_named_checkpointed_and_does_not_change_originals() {
         &magick,
         &[
             "-size".into(),
-            "256x256".into(),
+            "3000x2000".into(),
             "gradient:red-blue".into(),
             "-strip".into(),
             "-quality".into(),
@@ -290,8 +306,28 @@ fn fallback_is_verified_named_checkpointed_and_does_not_change_originals() {
     let originals = [fs::read(&small).unwrap(), fs::read(&big).unwrap()];
     let a = uuid::Uuid::new_v4().to_string();
     let b = uuid::Uuid::new_v4().to_string();
-    let ids = vec![a.clone(), b.clone()];
-    let paths: HashMap<_, _> = [(a.clone(), small.clone()), (b.clone(), big.clone())].into();
+    // Photoshop's APP13 resources must survive conversion byte for byte.
+    let photoshop = root.join("photoshop.jpg");
+    let mut original_photo = originals[1].clone();
+    let resources = b"Photoshop 3.0\0";
+    let mut app13 = vec![0xff, 0xed];
+    app13.extend(((resources.len() + 2) as u16).to_be_bytes());
+    app13.extend(resources);
+    original_photo.splice(2..2, app13);
+    fs::write(&photoshop, &original_photo).unwrap();
+    if std::env::var_os("JXL_TEST_FIXTURE_PARENT").is_some() {
+        // These newly created disposable inputs may still be receiving sync
+        // metadata updates before the batch records their identities.
+        std::thread::sleep(Duration::from_secs(5));
+    }
+    let c = uuid::Uuid::new_v4().to_string();
+    let ids = vec![a.clone(), b.clone(), c.clone()];
+    let paths: HashMap<_, _> = [
+        (a.clone(), small.clone()),
+        (b.clone(), big.clone()),
+        (c.clone(), photoshop.clone()),
+    ]
+    .into();
     let sentinel = root.join("small [JPEG transcode e7].jxl");
     fs::write(&sentinel, b"sentinel").unwrap();
     let mut v = serde_json::to_value(Settings::defaults("", 4)).unwrap();
@@ -339,6 +375,9 @@ fn fallback_is_verified_named_checkpointed_and_does_not_change_originals() {
         decoder: &decoder,
     };
     let checkpoint = root.join("checkpoint.json");
+    let external_journal = std::env::var_os("JXL_TEST_FIXTURE_PARENT")
+        .map(|_| std::env::temp_dir().join(format!("mixed-fallback-journal-{}", uuid::Uuid::new_v4())));
+    let journal = external_journal.clone().unwrap_or_else(|| root.join("journal"));
     let mut results = Vec::new();
     let report = run_resolved_observed(
         |id| {
@@ -351,7 +390,7 @@ fn fallback_is_verified_named_checkpointed_and_does_not_change_originals() {
         &settings,
         &choices,
         checkpoint.clone(),
-        &root.join("journal"),
+        &journal,
         &root,
         &magick,
         &pt,
@@ -359,6 +398,11 @@ fn fallback_is_verified_named_checkpointed_and_does_not_change_originals() {
         &BatchControl::new(),
         &cancel,
         |event| {
+            if let crate::checkpointed_batch::CheckpointNotice::Progress(crate::batch_scheduler::BatchEvent::Started { .. }) = event {
+                fs::OpenOptions::new().write(true).open(&photoshop).unwrap()
+                    .set_times(fs::FileTimes::new().set_created(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_400_000_000)))
+                    .unwrap();
+            }
             if let crate::checkpointed_batch::CheckpointNotice::Result { index, .. } = event {
                 results.push(index)
             }
@@ -389,7 +433,7 @@ fn fallback_is_verified_named_checkpointed_and_does_not_change_originals() {
         )))
     ));
     results.sort();
-    assert_eq!(results, vec![0, 1]);
+    assert_eq!(results, vec![0, 1, 2]);
     let saved = QueueCheckpoint::new(checkpoint.clone())
         .read()
         .unwrap()
@@ -409,6 +453,13 @@ fn fallback_is_verified_named_checkpointed_and_does_not_change_originals() {
     );
     assert_eq!(saved.files[0]["plannedEncoding"]["kind"], "jpeg-transcode");
     assert_eq!(saved.results[&b]["encoding"], "lossy-jfif");
+    // The deliberately malformed Photoshop payload is rejected by the
+    // encoder. A metadata-only filesystem change must not turn that into a
+    // lossless fallback.
+    assert_eq!(saved.results[&c]["status"], "error");
+    assert!(saved.results[&c]["outputPath"].is_null());
+    assert!(saved.results[&c]["encoding"].is_null());
+    assert_eq!(fs::read(&photoshop).unwrap(), original_photo);
     assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
     assert_eq!(fs::read(&small).unwrap(), originals[0]);
     assert_eq!(fs::read(&big).unwrap(), originals[1]);
@@ -417,5 +468,37 @@ fn fallback_is_verified_named_checkpointed_and_does_not_change_originals() {
         .unwrap()
         .filter_map(Result::ok)
         .any(|e| e.file_name().to_string_lossy().ends_with(".tmp.jxl")));
+    crate::retry::retry_locked(&cancel, || fs::remove_dir_all(&root)).unwrap();
+    if let Some(journal) = external_journal { fs::remove_dir_all(journal).unwrap(); }
+}
+
+#[test]
+fn skips_when_both_reencode_and_lossless_transcode_are_larger() {
+    use crate::{batch_scheduler::JobResult, checkpointed_batch::Completed, mixed_batch::MixedReceipt};
+    let bin = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("bin");
+    let magick = bin.join("imagemagick/magick.exe");
+    let encoder = bin.join("cjxl.exe");
+    let decoder = bin.join("djxl.exe");
+    let inspector = bin.join("jxlinfo.exe");
+    let root = std::env::temp_dir().join(format!("jxl-fallback-skip-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let source = root.join("source.jpg");
+    let cancel = AtomicBool::new(false);
+    crate::process_runner::run_tool(&magick, &["-seed".into(), "42".into(), "-size".into(), "32x32".into(), "plasma:fractal".into(), "-strip".into(), "-quality".into(), "5".into(), source.as_os_str().into()], &cancel, Duration::from_secs(30)).unwrap();
+    let original = fs::read(&source).unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut raw = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+    for (key, value) in [("originalAction",json!("keep")), ("protectedOriginalAction",json!("keep")), ("outputMode",json!("original")), ("existingAction",json!("rename-new")), ("distance",json!(0.1)), ("effort",json!(4)), ("mathMode",json!("vardct")), ("forceVardct",json!(true)), ("encoderThreads",json!(1)), ("jpegFallback",json!(true)), ("assumeUntaggedSrgb",json!(true))] { raw[key] = value; }
+    let settings = Settings::parse(raw).unwrap();
+    let checkpoint = root.join("checkpoint.json");
+    let tools = Tools { encoder:&encoder, decoder:&decoder, inspector:&inspector };
+    let jpeg_tools = JpegTools { encoder:&encoder, decoder:&decoder };
+    let report = run_resolved(|_| Ok(source.clone()), &[id.clone()], &settings, checkpoint.clone(), &root.join("journal"), &root, &magick, &tools, &jpeg_tools, &BatchControl::new(), &cancel, |_| {}).unwrap();
+    assert!(matches!(&report.results.items[0], Some(JobResult::Success(Completed::Skipped(MixedReceipt::JpegFallback(None))))));
+    let saved = QueueCheckpoint::new(checkpoint).read().unwrap().unwrap();
+    assert_eq!(saved.states[&id], QueueState::Skipped);
+    assert!(saved.results[&id]["message"].as_str().unwrap().contains("both larger"));
+    assert_eq!(fs::read(&source).unwrap(), original);
+    assert!(!fs::read_dir(&root).unwrap().filter_map(Result::ok).any(|entry| entry.path().extension().is_some_and(|ext| ext == "jxl")));
     fs::remove_dir_all(root).unwrap();
 }

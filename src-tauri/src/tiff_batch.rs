@@ -1,4 +1,4 @@
-//! Private sRGB TIFF job. Original actions are never authorized.
+//! Private TIFF job for verified RGB samples and color.
 use crate::{
     batch_scheduler::BatchControl,
     checkpointed_batch::Outcome,
@@ -42,7 +42,7 @@ pub fn review(job: TiffJob, message: &str) -> Outcome<MixedReceipt, io::Error> {
         record: json!({"name":name,"status":"error","message":message}),
     }
 }
-pub fn execute(
+pub async fn execute(
     job: TiffJob,
     control: &BatchControl,
     cancel: &AtomicBool,
@@ -60,7 +60,7 @@ pub fn execute(
         .and_then(|s| s.to_str())
         .unwrap_or("source")
         .to_owned();
-    match job.destination.try_exists() {
+    match crate::output_collision::should_skip(&job.destination) {
         Ok(true) => {
             return Outcome::Skipped {
                 value: MixedReceipt::Tiff(None),
@@ -75,7 +75,7 @@ pub fn execute(
         }
         Ok(false) => (),
     }
-    let result = (|| {
+    let result = async {
         if control.is_cancelled() || cancel.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -116,18 +116,24 @@ pub fn execute(
             tools,
             &job.expected_identity,
             encoding,
-            true,
+            encoding.assumes_untagged_srgb(),
             timeout,
             cancel,
         )?;
-        crate::output_commit::commit_tiff(
+        let has_icc = converted.has_icc;
+        let has_ancillary = converted.has_ancillary;
+        drop(_reservation);
+        let converted = converted.for_publication(cancel).await?;
+        let receipt = crate::output_commit::commit_tiff(
             converted,
             &job.source,
             &job.destination,
             cancel,
             timestamps,
-        )
-    })();
+        )?;
+        Ok((receipt, has_icc, has_ancillary))
+    }
+    .await;
     if result
         .as_ref()
         .err()
@@ -146,11 +152,21 @@ pub fn execute(
         )));
     }
     match result {
-        Ok(receipt) => {
+        Ok((receipt, has_icc, has_ancillary)) => {
             let depth = receipt.depth;
+            let source_color = if has_icc {
+                "Embedded ICC"
+            } else {
+                "sRGB (assumed)"
+            };
+            let message = if has_ancillary {
+                "TIFF descriptive metadata remains in the retained original"
+            } else {
+                "Original retained for review"
+            };
             Outcome::Success {
                 value: MixedReceipt::Tiff(Some(receipt)),
-                record: json!({"name":name,"status":"success","outputPath":job.destination,"encoding":if encoding.encoder().distance == 0.0 {"pixel-lossless"} else {"lossy-pixels"},"distance":encoding.encoder().distance,"effort":encoding.encoder().effort,"sourceColor":"sRGB (assumed)","outputBitDepth":depth,"message":"Original retained for review"}),
+                record: json!({"name":name,"status":"success","outputPath":job.destination,"encoding":if encoding.encoder().distance == 0.0 {"pixel-lossless"} else {"lossy-pixels"},"distance":encoding.encoder().distance,"effort":encoding.encoder().effort,"sourceColor":source_color,"outputBitDepth":depth,"message":message}),
             }
         }
         Err(error)

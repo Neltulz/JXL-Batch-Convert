@@ -47,6 +47,30 @@ impl OutputBitDepth {
     fn is_auto(&self) -> bool {
         matches!(self, Self::Auto)
     }
+
+    pub(crate) fn resolve(&self, source_depth: u8) -> u8 {
+        match self {
+            Self::Auto => source_depth,
+            Self::Bits(bits) => *bits,
+        }
+    }
+}
+
+impl EncoderSettings {
+    pub(crate) fn needs_jpeg_pixel_encoding(&self) -> bool {
+        self.force_vardct || !self.output_bit_depth.is_auto()
+    }
+
+    pub(crate) fn has_transparency_overrides(&self) -> bool {
+        self.alpha_distance != 0.0 || !self.keep_invisible
+    }
+
+    pub(crate) fn has_advanced_pixel_options(&self) -> bool {
+        self.progressive
+            || self.faster_decoding != 0
+            || self.has_transparency_overrides()
+            || self.buffering != "auto"
+    }
 }
 
 pub fn encoder_arguments(
@@ -79,13 +103,15 @@ pub fn encoder_arguments(
         if settings.faster_decoding != 0 {
             args.push(format!("--faster_decoding={}", settings.faster_decoding));
         }
-        if settings.alpha_distance != 0.0 {
-            args.push(format!("--alpha_distance={}", settings.alpha_distance));
+        if !jpeg {
+            if settings.alpha_distance != 0.0 {
+                args.push(format!("--alpha_distance={}", settings.alpha_distance));
+            }
+            args.push(format!(
+                "--keep_invisible={}",
+                u8::from(settings.keep_invisible)
+            ));
         }
-        args.push(format!(
-            "--keep_invisible={}",
-            u8::from(settings.keep_invisible)
-        ));
         if settings.progressive && settings.group_order != "auto" {
             args.push(format!(
                 "--group_order={}",

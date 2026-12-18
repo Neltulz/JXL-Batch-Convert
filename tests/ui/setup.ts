@@ -1,8 +1,8 @@
 import { afterEach, vi } from 'vitest';
 
 vi.mock('@tauri-apps/api/webview', async () => {
-  const { listen } = await import('./native-drop');
-  return { getCurrentWebview: () => ({ onDragDropEvent: listen }) };
+  const { listen, listenAuthorizedDrop } = await import('./native-drop');
+  return { getCurrentWebview: () => ({ onDragDropEvent: listen, listen: listenAuthorizedDrop }) };
 });
 
 afterEach(() => {

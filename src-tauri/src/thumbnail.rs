@@ -16,6 +16,17 @@ pub enum RasterFormat {
     Bmp,
     Gif,
     Ppm,
+    Avif,
+    Heic,
+    Jxl,
+    Tga,
+    Psd,
+    Psb,
+    Jp2,
+    Pnm,
+    Pam,
+    Ico,
+    Dds,
 }
 
 impl RasterFormat {
@@ -28,6 +39,17 @@ impl RasterFormat {
             Self::Bmp => "BMP",
             Self::Gif => "GIF",
             Self::Ppm => "PPM",
+            Self::Avif => "AVIF",
+            Self::Heic => "HEIC",
+            Self::Jxl => "JXL",
+            Self::Tga => "TGA",
+            Self::Psd => "PSD",
+            Self::Psb => "PSB",
+            Self::Jp2 => "JP2",
+            Self::Pnm => "PNM",
+            Self::Pam => "PAM",
+            Self::Ico => "ICO",
+            Self::Dds => "DDS",
         }
     }
 }
@@ -90,43 +112,57 @@ fn render_with_runner(
             "Invalid preview request",
         ));
     }
-    let source_snapshot = crate::source_identity::SourceSnapshot::capture(source, cancel)?;
     #[cfg(windows)]
-    let pin = source_snapshot.pin_read_only(cancel)?;
+    let directory = crate::output_commit::journal_io::LockedDirectory::open(
+        source.parent().ok_or_else(|| invalid("Preview source has no parent"))?,
+    )?;
+    #[cfg(windows)]
+    let pin = directory.read_locked(source)?;
+    #[cfg(windows)]
+    let before = pin.metadata()?;
+    #[cfg(not(windows))]
+    let source_snapshot = crate::source_identity::SourceSnapshot::capture(source, cancel)?;
     let mut input = OsString::from(format!("{}:", format.coder()));
     input.push(source.as_os_str());
     input.push("[0]");
-    let args: Vec<OsString> = [
+    let mut args: Vec<OsString> = [
         "-limit", "thread", "1", "-limit", "memory", "128MiB", "-limit", "map", "256MiB", "-limit",
         "disk", "0", "-limit", "time", "30",
     ]
     .into_iter()
     .map(OsString::from)
-    .chain(std::iter::once(input))
-    .chain(
-        ["-auto-orient", "-colorspace", "sRGB", "-resize"]
-            .into_iter()
-            .map(OsString::from),
-    )
-    .chain(std::iter::once(OsString::from(format!(
-        "{max_dimension}x{max_dimension}>"
-    ))))
-    .chain(
-        [
-            "-strip",
-            "-define",
-            "png:include-chunk=sRGB",
-            "-depth",
-            "8",
-            "PNG32:-",
-        ]
-        .into_iter()
-        .map(OsString::from),
-    )
     .collect();
+    // Decode JPEGs near preview size instead of allocating a full-resolution
+    // pixel cache; large photos otherwise exceed the bounded preview budget.
+    if matches!(format, RasterFormat::Jpeg) {
+        args.push("-define".into());
+        args.push(format!("jpeg:size={}x{}", max_dimension * 2, max_dimension * 2).into());
+    }
+    args.extend(
+        std::iter::once(input)
+            .chain(
+                ["-auto-orient", "-colorspace", "sRGB", "-resize"]
+                    .into_iter()
+                    .map(OsString::from),
+            )
+            .chain(std::iter::once(OsString::from(format!(
+                "{max_dimension}x{max_dimension}>"
+            ))))
+            .chain(
+                ["-strip", "-define", "png:include-chunk=sRGB", "-depth", "8", "PNG32:-"]
+                    .into_iter()
+                    .map(OsString::from),
+            ),
+    );
     let png = runner(executable, &args, max_bytes, timeout, cancel)?;
     #[cfg(windows)]
-    pin.assert_unchanged(cancel)?;
+    {
+        let after = pin.metadata()?;
+        if before.len() != after.len() || before.modified()? != after.modified()? {
+            return Err(invalid("Preview source changed while reading"));
+        }
+    }
+    #[cfg(not(windows))]
     source_snapshot.assert_unchanged(cancel)?;
     validate_png(png, max_dimension)
 }

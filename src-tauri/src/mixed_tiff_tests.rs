@@ -28,11 +28,22 @@ fn mixed_tiff_continues_after_unsupported_image_and_preserves_originals() {
         ],
     )
     .unwrap();
-    use tiff::encoder::{colortype, TiffEncoder};
+    use tiff::{
+        encoder::{colortype, TiffEncoder},
+        tags::Tag,
+    };
     let mut writer = TiffEncoder::new(fs::File::create(&good).unwrap()).unwrap();
-    writer
-        .write_image::<colortype::RGB8>(2, 1, &[255, 0, 0, 0, 128, 0])
+    let mut image = writer.new_image::<colortype::RGB8>(2, 1).unwrap();
+    let icc = fs::read(bin.join("imagemagick/sRGB.icc")).unwrap();
+    image
+        .encoder()
+        .write_tag(Tag::IccProfile, icc.as_slice())
         .unwrap();
+    image
+        .encoder()
+        .write_tag(Tag::Software, "TIFF fixture")
+        .unwrap();
+    image.write_data(&[255, 0, 0, 0, 128, 0]).unwrap();
     drop(writer);
     let mut writer = TiffEncoder::new(fs::File::create(&transparent).unwrap()).unwrap();
     writer
@@ -138,6 +149,11 @@ fn mixed_tiff_continues_after_unsupported_image_and_preserves_originals() {
             .is_ok()
     );
     assert_eq!(checkpoint.results[&ids[1]]["status"], "success");
+    assert_eq!(checkpoint.results[&ids[1]]["sourceColor"], "Embedded ICC");
+    assert_eq!(
+        checkpoint.results[&ids[1]]["message"],
+        "TIFF descriptive metadata remains in the retained original"
+    );
     assert_eq!(checkpoint.results[&ids[2]]["status"], "success");
     assert_eq!(checkpoint.results[&ids[3]]["status"], "success");
     assert_eq!(checkpoint.results[&ids[3]]["encoding"], "lossy-pixels");
@@ -147,6 +163,9 @@ fn mixed_tiff_continues_after_unsupported_image_and_preserves_originals() {
     let sixteen = PathBuf::from(checkpoint.results[&ids[3]]["outputPath"].as_str().unwrap());
     assert!(output.is_file());
     assert_ne!(output, occupied);
+    let name = output.file_name().unwrap().to_string_lossy();
+    assert!(name.contains("[ICC]"));
+    assert!(!name.contains("sRGB-assumed"));
     assert_eq!(fs::read(occupied).unwrap(), b"existing output");
     assert!(sixteen.is_file());
     assert!(sixteen

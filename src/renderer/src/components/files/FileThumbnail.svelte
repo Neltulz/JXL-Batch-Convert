@@ -7,12 +7,14 @@
     fileId,
     format,
     refreshPreview,
-    onvisible
+    onvisible,
+    onpreview
   }: {
     fileId: string;
     format: string;
     refreshPreview?: ThumbnailPreview | null;
     onvisible?: () => void;
+    onpreview?: (preview: ThumbnailPreview) => void;
   } = $props();
   let host: HTMLSpanElement;
   let source = $state<string | null>(null);
@@ -29,10 +31,11 @@
     let alive = true;
     let requested = false;
     async function load(): Promise<void> {
-      if (requested) return;
+      if (requested || validThumbnail(refreshPreview)) return;
       requested = true;
       const started = generation;
       const result = await requestThumbnail(fileId);
+      if (result) onpreview?.(result);
       if (alive && started === generation) {
         source = result?.dataUrl ?? null;
         failed = !source;
@@ -108,7 +111,7 @@
     display: block;
     width: 100%;
     height: 100%;
-    object-fit: cover;
+    object-fit: contain;
     background-color: color-mix(in srgb, var(--text) 22%, var(--bg));
     background-image: conic-gradient(
       color-mix(in srgb, var(--text) 38%, var(--bg)) 25%,

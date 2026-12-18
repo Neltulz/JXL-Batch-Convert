@@ -1,6 +1,6 @@
 # JXL Batch Convert
 
-The root project is the in-progress Tauri 2, Svelte 5, TypeScript and Rust migration. Basic conversion is available for supported inputs, but it is **not yet a complete replacement**: some formats and settings are unsupported. Automatic move and permanent delete are limited to verified, byte-reconstructed JPEGs. Protected archive creation retains the source; Recycle Bin and protected-original moves are not yet available. New settings keep originals. Use the Electron version for features not yet ported.
+The root project is the Tauri 2, Svelte 5, TypeScript and Rust migration. It converts many common image formats and supports output collision policies, advanced encoding options, and verified original-file actions. Format layouts and available options still vary: unsupported inputs are reported and their originals are kept. Automatic moves, recycling and deletion support byte-reconstructed JPEGs and static 8-bit RGB PNGs with explicit sRGB, no extra metadata, and a verified match for every pixel and the rendering intent. PNG inspection is limited to 64 MiB each for encoded and decoded data. Other formats and uncertain results follow the protected settings where supported. New settings keep originals. The Electron version remains available for features not yet ported.
 
 The working Electron application and its development launchers are preserved in [_OLD_Electron_Version](_OLD_Electron_Version/README.md). On Windows, `_OLD_Electron_Version/Run-JXL.cmd` starts that version.
 

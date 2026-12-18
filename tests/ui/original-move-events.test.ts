@@ -30,3 +30,15 @@ it('retains selection while discarding identity-bound EXR review after a move', 
   expect(model.files[0].colorInterpretation).toBeUndefined();
   expect(model.files[0].relativeDirectory).toBe('');
 });
+
+it('records archive success while keeping the retained original in the queue', () => {
+  const model = new AppController();
+  const source = 'C:\\images\\a.png';
+  const archive = 'C:\\archives\\a.7z';
+  model.files = [{ id: 'one', path: source, name: 'a.png', directory: 'C:\\images', extension: '.png', size: 100 }];
+  model.handleConversion({ type: 'file', fileId: 'one', name: 'a.png', status: 'success', message: 'Converted.', outputPath: 'C:\\images\\a.jxl' });
+  model.handleConversion({ type: 'original-action-result', fileId: 'one', sourcePath: source, status: 'archived', message: 'Archive verified; original retained for review.', destinationPath: archive, canMove: false });
+  expect(model.files.map((file) => file.path)).toEqual([source]);
+  expect(model.results.one).toMatchObject({ status: 'success', original: { status: 'archived', destinationPath: archive } });
+  expect(model.sessionOriginalReviews.one.canMove).toBe(false);
+});

@@ -77,7 +77,12 @@ pub enum JobResult<R, E> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchEvent {
+    Preparing { completed: usize, total: usize },
     Started {
+        total: usize,
+    },
+    Staging {
+        completed: usize,
         total: usize,
     },
     JobStarted {

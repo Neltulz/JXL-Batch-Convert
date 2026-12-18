@@ -130,7 +130,7 @@ fn run_with_probe<
             control,
             checkpoint,
             |job, control| {
-                execute_job(
+                crate::publication_phase::single(execute_job(
                     job,
                     control,
                     &child_cancel,
@@ -141,7 +141,7 @@ fn run_with_probe<
                     &failure,
                     None,
                     None,
-                )
+                ))
             },
             event,
         )
@@ -316,9 +316,10 @@ mod tests {
             .starts_with("jxl-jpeg-")));
         assert_eq!(fs::read(&source).unwrap(), original);
         assert!(root.join("source.jxl").is_file());
+        let receipt = crate::original_protection_evidence::AutomaticReceipt::from(receipt);
         let destination = root.join("moved.jpg");
         assert!(
-            crate::original_eligibility::assess_automatic_reconstructed_jpeg(
+            crate::original_eligibility::assess_automatic_verified(
                 &receipt,
                 &destination,
                 false,
@@ -328,7 +329,7 @@ mod tests {
             .unwrap()
             .is_none()
         );
-        let auto = crate::original_eligibility::assess_automatic_reconstructed_jpeg(
+        let auto = crate::original_eligibility::assess_automatic_verified(
             &receipt,
             &destination,
             true,
@@ -340,7 +341,7 @@ mod tests {
         assert_eq!(auto.approved_destination(), Some(destination.as_path()));
         assert!(auto.protection_reasons().is_empty());
         drop(auto);
-        let kept = crate::original_eligibility::assess_automatic_reconstructed_jpeg(
+        let kept = crate::original_eligibility::assess_automatic_verified(
             &receipt,
             &destination,
             true,
@@ -350,7 +351,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             kept.is_none(),
-            receipt.commit.output_identity().size >= receipt.commit.source_identity().size
+            receipt.commit().output_identity().size >= receipt.commit().source_identity().size
         );
         drop(kept);
         let saved = checkpoint.read().unwrap().unwrap();
@@ -431,7 +432,7 @@ mod tests {
             );
             let (tx, _rx) = std::sync::mpsc::channel();
             let final_destination = root.join("_JXLBC_Originals").join("moved.jpg");
-            let deferred = crate::original_auto_move::DeferredJpegMove {
+            let deferred = crate::original_auto_move::DeferredOriginalAction {
                 delete: false,
                 file_id,
                 receipt,
@@ -464,7 +465,7 @@ mod tests {
     }
 }
 
-pub(crate) fn execute_job(
+pub(crate) async fn execute_job(
     job: JpegJob,
     control: &BatchControl,
     child_cancel: &AtomicBool,
@@ -482,7 +483,7 @@ pub(crate) fn execute_job(
         .and_then(|n| n.to_str())
         .unwrap_or("source")
         .to_owned();
-    let result = (|| {
+    let result = async {
         if control.is_cancelled() || child_cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -556,9 +557,11 @@ pub(crate) fn execute_job(
         if control.is_cancelled() || child_cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
-                "Batch cancelled; stage retained",
+                "Batch cancelled",
             ));
         }
+        drop(_reservation);
+        let converted = converted.for_publication(child_cancel).await?;
         let commit = commit_png_with_policy(
             converted,
             &job.source,
@@ -568,7 +571,7 @@ pub(crate) fn execute_job(
             timestamps,
         )?;
         Ok(JpegReceipt { commit })
-    })();
+    }.await;
     if result
         .as_ref()
         .err()

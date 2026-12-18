@@ -6,6 +6,7 @@ import { defaultSettings } from '../../src/shared/settings';
 import { cleanup, render } from './helpers';
 
 vi.mock('@tauri-apps/api/app', () => ({ getVersion: vi.fn(async () => '0.2.15') }));
+vi.mock('../../src/renderer/src/lib/migration-status', () => ({ backendMigrationComplete: false }));
 afterEach(async () => {
   await cleanup();
   Reflect.deleteProperty(window, 'desktop');

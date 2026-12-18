@@ -1,9 +1,8 @@
 //! Private, read-only original-action eligibility. No mutation or IPC.
-//! A receipt establishes verified publication, not pixel losslessness; current
-//! protection inspection is not yet identity-bound, so every file remains
-//! protected and needs a separate per-file, per-action approval. A future UI
-//! must produce approvals only from an explicit user decision; no recovery
-//! record or persisted flag is an approval. Windows read pins do not exclude
+//! General commit receipts support configured protected moves. Automatic
+//! deletion and recycling additionally require reconstruction or exact PNG preservation.
+//! Manual actions need separate per-file approval. Recovery records never
+//! authorize an action. Windows read pins do not exclude
 //! pre-existing writable memory mappings. This object itself never grants a
 //! filesystem operation and cannot be substituted for the move transaction.
 //! Classifying a file as unprotected later requires independently inspected
@@ -152,11 +151,10 @@ impl Eligibility {
     }
 }
 
-/// An explicitly configured, deferred move for a JPEG whose original bytes
-/// were independently reconstructed. This is not a general conversion proof.
+/// An explicitly configured, deferred move for an independently verified original. This is not a general conversion proof.
 #[cfg(windows)]
-pub fn assess_automatic_reconstructed_jpeg(
-    jpeg: &crate::jpeg_batch::JpegReceipt,
+pub fn assess_automatic_verified(
+    verified: &crate::original_protection_evidence::AutomaticReceipt,
     destination: &std::path::Path,
     enabled: bool,
     keep_if_not_smaller: bool,
@@ -165,7 +163,18 @@ pub fn assess_automatic_reconstructed_jpeg(
     if !enabled {
         return Ok(None);
     }
-    let receipt = jpeg.commit();
+    assess_protected_move(verified.commit(), destination, keep_if_not_smaller, cancel)
+}
+
+/// Only a non-overwriting move is available with general publication evidence.
+/// Removal actions require the stronger automatic receipt.
+#[cfg(windows)]
+pub(crate) fn assess_protected_move(
+    receipt: &CommitReceipt,
+    destination: &std::path::Path,
+    keep_if_not_smaller: bool,
+    cancel: &AtomicBool,
+) -> io::Result<Option<Eligibility>> {
     if !destination.is_absolute()
         || destination == receipt.source_path()
         || destination == receipt.destination
@@ -209,17 +218,36 @@ pub fn assess_automatic_reconstructed_jpeg(
 }
 
 #[cfg(windows)]
-pub fn assess_automatic_reconstructed_jpeg_delete(
-    jpeg: &crate::jpeg_batch::JpegReceipt,
+pub fn assess_automatic_recycle(
+    verified: &crate::original_protection_evidence::AutomaticReceipt,
+    keep_if_not_smaller: bool,
+    cancel: &AtomicBool,
+) -> io::Result<Option<Eligibility>> {
+    let parent = verified
+        .commit()
+        .source_path()
+        .parent()
+        .ok_or_else(|| io::Error::other("Source folder unavailable"))?;
+    let mut eligibility =
+        assess_automatic_verified(verified, parent, true, keep_if_not_smaller, cancel)?;
+    if let Some(value) = eligibility.as_mut() {
+        value.action = Action::Recycle;
+    }
+    Ok(eligibility)
+}
+
+#[cfg(windows)]
+pub fn assess_automatic_verified_delete(
+    verified: &crate::original_protection_evidence::AutomaticReceipt,
     unused_move_destination: &std::path::Path,
     enabled: bool,
     keep_if_not_smaller: bool,
     cancel: &AtomicBool,
 ) -> io::Result<Option<Eligibility>> {
-    // Share the reconstructed-byte, identity, single-link and single-stream
-    // checks with moves. Only the typed JPEG receipt can reach this path.
-    let mut eligibility = assess_automatic_reconstructed_jpeg(
-        jpeg,
+    // Share the preservation, identity, single-link and single-stream
+    // checks with moves. Only the typed automatic receipt can reach this path.
+    let mut eligibility = assess_automatic_verified(
+        verified,
         unused_move_destination,
         enabled,
         keep_if_not_smaller,

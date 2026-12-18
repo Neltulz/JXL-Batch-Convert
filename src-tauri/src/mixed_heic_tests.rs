@@ -139,19 +139,6 @@ fn mixed_heic_continues_after_unsupported_image_and_preserves_originals() {
             .unwrap()
     );
     assert!(!root.join("alpha.jxl").exists());
-    let scratch: Vec<_> = fs::read_dir(&root)
-        .unwrap()
-        .map(|v| v.unwrap().path())
-        .filter(|p| {
-            p.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("jxl-archive-create-")
-        })
-        .collect();
-    assert_eq!(scratch.len(), 1);
-    assert!(scratch
-        .iter()
-        .all(|p| fs::read_dir(p).unwrap().count() == 0));
+    super::assert_batch_scratch_removed(&root);
     fs::remove_dir_all(root).unwrap();
 }

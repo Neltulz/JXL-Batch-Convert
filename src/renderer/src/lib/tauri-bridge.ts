@@ -23,6 +23,11 @@ function subscribe<T>(name: string, listener: (value: T) => void): () => void {
   };
 }
 
+async function applyZoom(percent: number): Promise<void> {
+  try { await getCurrentWebview().setZoom(percent / 100); }
+  catch { window.dispatchEvent(new CustomEvent('jxl-zoom-error')); }
+}
+
 export function installTauriBridge(): void {
   const appWindow = getCurrentWindow();
   const api: DesktopApi = {
@@ -31,7 +36,7 @@ export function installTauriBridge(): void {
     bootstrap: async () => {
       const initial =
         await invoke<Awaited<ReturnType<DesktopApi["bootstrap"]>>>("bootstrap");
-      await getCurrentWebview().setZoom(initial.settings.zoomPercent / 100);
+      await applyZoom(initial.settings.zoomPercent);
       return initial;
     },
     copyDiagnostics: (request) => invoke("copy_diagnostics", { request }),
@@ -39,7 +44,7 @@ export function installTauriBridge(): void {
       const saved = await invoke<
         Awaited<ReturnType<DesktopApi["saveSettings"]>>
       >("save_settings", { settings });
-      await getCurrentWebview().setZoom(saved.zoomPercent / 100);
+      await applyZoom(saved.zoomPercent);
       return saved;
     },
     resetSettings: async () => {
@@ -47,7 +52,7 @@ export function installTauriBridge(): void {
         await invoke<Awaited<ReturnType<DesktopApi["resetSettings"]>>>(
           "reset_settings",
         );
-      await getCurrentWebview().setZoom(saved.zoomPercent / 100);
+      await applyZoom(saved.zoomPercent);
       return saved;
     },
     importSettings: () => invoke("import_settings"),
@@ -81,7 +86,9 @@ export function installTauriBridge(): void {
     loadQueue: () => invoke("load_queue"),
     dismissOriginalReviews: (ids) =>
       invoke("dismiss_original_reviews", { ids }),
-    retryOriginal: (id) => invoke("retry_original", { id }),
+    retryOriginal: async () => {
+      throw new Error('Retrying a recorded original-file action is unavailable. A verified session review can offer a new move.');
+    },
     reviewOriginal: (id, action) => invoke("review_original", { id, action }),
     recoverQueue: (includeInterrupted, excludeIds) =>
       invoke("recover_queue", { includeInterrupted, excludeIds }),

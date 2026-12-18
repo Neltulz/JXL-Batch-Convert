@@ -55,3 +55,29 @@ it('ignores invalid saved tab values and handles unavailable storage', () => {
   expect(readActiveTab('main')).toBe('encoding');
   expect(() => saveActiveTab('output', 'output-folder')).not.toThrow();
 });
+
+it('keeps batch history in a dedicated Recovery tab outside the input queue', () => {
+  vi.stubGlobal('ResizeObserver', class {
+    observe() {}
+    disconnect() {}
+  });
+  const model = new AppController();
+  model.ready = true;
+  model.recoveryEntries = [{
+    id: 'pending', path: 'waiting.png', state: 'pending',
+    disposition: 'pendingNeedsApproval', reviewIssue: null
+  }];
+  model.archivedQueues = [{ path: 'archive.json', files: [] }];
+  model.previousResults = [{ name: 'saved.png', status: 'error' }];
+  const root = render(ConverterWorkspace, { model });
+  const queue = root.querySelector('[aria-label="Input file queue"]');
+  expect(queue).toBeTruthy();
+  flushSync(() => root.querySelector<HTMLButtonElement>('#main-settings-recovery-tab')!.click());
+  const panel = root.querySelector<HTMLElement>('#main-settings-recovery-panel')!;
+  expect(panel.hidden).toBe(false);
+  expect(readActiveTab('main')).toBe('recovery');
+  for (const label of ['Recovery details', 'Archived batch records', 'Previous batch results']) {
+    expect(panel.textContent).toContain(label);
+    expect(queue!.textContent).not.toContain(label);
+  }
+});

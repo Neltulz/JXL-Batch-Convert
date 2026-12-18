@@ -1,10 +1,10 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { createSortable } from '@dnd-kit/svelte/sortable';
-  import type { FileDetails, InputFile, Settings } from '../../../../shared/types';
+  import type { FileDetails, InputFile, Settings, ThumbnailPreview } from '../../../../shared/types';
   import { bytes } from '../../lib/format';
   import { fileDetailsTooltip } from '../../lib/file-details';
-  import { fileWarnings, fileWarningTooltip } from '../../lib/file-warnings';
+  import { fileWarnings, fileWarningTooltip, isConvertibleFormat } from '../../lib/file-warnings';
   import IconButton from '../ui/controls/IconButton.svelte';
   import Button from '../ui/controls/Button.svelte';
   import Badge from '../ui/feedback/Badge.svelte';
@@ -22,7 +22,9 @@
     onreview,
     position,
     total,
-    onmeasure
+    onmeasure,
+    cachedPreview,
+    onpreview
   }: {
     file: InputFile;
     status?: string;
@@ -35,6 +37,8 @@
     position?: number;
     total?: number;
     onmeasure?: (node: HTMLLIElement) => () => void;
+    cachedPreview?: ThumbnailPreview;
+    onpreview?: (preview: ThumbnailPreview) => void;
   } = $props();
   const sortable = createSortable({
     get id() { return file.id; },
@@ -53,7 +57,9 @@
   let requested = false;
   let alive = true;
   let hoverTimer: ReturnType<typeof setTimeout> | undefined;
-  const tooltip = $derived(fileDetailsTooltip(file, details, loading));
+  const tooltip = $derived(
+    fileDetailsTooltip(file, cachedPreview ? { metadata: {}, ...details, preview: details?.preview ?? cachedPreview } : details, loading)
+  );
   const warnings = $derived(fileWarnings(file, details?.metadata, settings));
   const needsReview = $derived(
     details?.reviewIssue === 'iff-unknown-color'
@@ -71,7 +77,9 @@
           : false
   );
   const displayStatus = $derived(
-    status === 'reviewed'
+    status === 'Queued' && !isConvertibleFormat(file.extension)
+      ? 'Not supported'
+      : status === 'reviewed'
       ? 'Ready to retry'
       : status === 'needs-review' || (status === 'Queued' && needsReview)
         ? 'Needs review'
@@ -81,7 +89,7 @@
     if (requested) return;
     requested = true;
     if (!loading) void loadMetadata();
-    if (!previewLoading) void loadPreview();
+    if (!previewLoading && !details?.preview && !cachedPreview) void loadPreview();
   }
   async function loadMetadata(): Promise<void> {
     const id = file.id;
@@ -116,7 +124,7 @@
     clearTimeout(hoverTimer);
   });
   const tone = $derived(
-    displayStatus === 'Needs review'
+    displayStatus === 'Needs review' || displayStatus === 'Not supported'
       ? 'warning'
       : status === 'success'
         ? 'success'
@@ -166,7 +174,11 @@
     <FileThumbnail
       fileId={file.id}
       {format}
-      refreshPreview={details?.preview}
+      refreshPreview={details?.preview ?? cachedPreview}
+      onpreview={(preview) => {
+        onpreview?.(preview);
+        if (alive) details = { metadata: {}, ...details, preview };
+      }}
       onvisible={() => {
         if (!loading) void loadMetadata();
       }}

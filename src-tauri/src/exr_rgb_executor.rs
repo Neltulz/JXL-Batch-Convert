@@ -21,19 +21,18 @@ pub(crate) struct RgbConvertedStage {
     verified: VerifiedStage,
     source: PathBuf,
     snapshot: SourceSnapshot,
-    prepared: exr_rgb_pipeline::PreparedRgb,
+
 }
 impl RgbConvertedStage {
     pub(crate) fn into_parts(
         self,
-    ) -> (
-        (StagedOutput, VerifiedStage, PathBuf, SourceSnapshot),
-        exr_rgb_pipeline::PreparedRgb,
-    ) {
-        (
-            (self.stage, self.verified, self.source, self.snapshot),
-            self.prepared,
-        )
+    ) -> (StagedOutput, VerifiedStage, PathBuf, SourceSnapshot) {
+        (self.stage, self.verified, self.source, self.snapshot)
+    }
+    async fn for_publication(self, cancel: &AtomicBool) -> io::Result<Self> {
+        let Self { stage, verified, source, snapshot } = self;
+        let (stage, verified, snapshot) = crate::publication_phase::Detached::new(stage, verified, snapshot).resume(cancel).await?;
+        Ok(Self {stage, verified, source, snapshot})
     }
 }
 pub struct Tools<'a> {
@@ -74,7 +73,7 @@ pub fn convert(
         cancel,
         || live_probe(&paths, reserves),
         |child_cancel| {
-            convert_inner(
+            crate::publication_phase::single(convert_inner(
                 source,
                 destination,
                 scratch,
@@ -86,12 +85,13 @@ pub fn convert(
                 timeout,
                 child_cancel,
                 None,
-            )
+                None,
+            ))
         },
     )
 }
 
-pub(crate) fn convert_inner(
+pub(crate) async fn convert_inner(
     source: &Path,
     destination: &Path,
     scratch: &Path,
@@ -103,6 +103,7 @@ pub(crate) fn convert_inner(
     timeout: Duration,
     cancel: &AtomicBool,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
+    source_guard: Option<(SourceSnapshot, crate::source_identity::ReadPin)>,
 ) -> io::Result<crate::output_commit::CommitReceipt> {
     let stage = prepare_encoded(
         source,
@@ -117,6 +118,8 @@ pub(crate) fn convert_inner(
         cancel,
         None,
     )?;
+    drop(source_guard);
+    let stage = stage.for_publication(cancel).await?;
     crate::output_commit::commit_exr_rgb(stage, source, destination, cancel, timestamps)
 }
 #[derive(Clone, Copy, Debug)]
@@ -154,7 +157,7 @@ impl LossyExrEncoding {
         self.effort
     }
 }
-pub(crate) fn convert_inner_lossy(
+pub(crate) async fn convert_inner_lossy(
     source: &Path,
     destination: &Path,
     scratch: &Path,
@@ -167,6 +170,7 @@ pub(crate) fn convert_inner_lossy(
     cancel: &AtomicBool,
     encoding: LossyExrEncoding,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
+    source_guard: Option<(SourceSnapshot, crate::source_identity::ReadPin)>,
 ) -> io::Result<crate::output_commit::LossyExrReceipt> {
     let stage = prepare_encoded(
         source,
@@ -181,6 +185,8 @@ pub(crate) fn convert_inner_lossy(
         cancel,
         Some(encoding),
     )?;
+    drop(source_guard);
+    let stage = stage.for_publication(cancel).await?;
     crate::output_commit::commit_lossy_exr(stage, source, destination, cancel, timestamps)
 }
 fn prepare_encoded(
@@ -243,7 +249,7 @@ fn prepare_encoded(
         ));
     }
     snapshot.assert_unchanged(cancel)?;
-    let stage = StagedOutput::create(destination_dir, journal)?;
+    let stage = crate::batch_staging::create_jxl(destination_dir, journal)?;
     let encoded = crate::process_runner::run_tool_binary(
         tools.encoder,
         &[
@@ -294,7 +300,6 @@ fn prepare_encoded(
         verified,
         source: source.to_owned(),
         snapshot,
-        prepared,
     };
     Ok(capability)
 }
@@ -463,7 +468,7 @@ mod tests {
         .unwrap();
         let before = fs::read(&source).unwrap();
         let run = || {
-            convert_inner_lossy(
+            crate::publication_phase::single(convert_inner_lossy(
                 &source,
                 &dest,
                 &root,
@@ -490,7 +495,8 @@ mod tests {
                     modified: true,
                     timeout,
                 }),
-            )
+                None,
+            ))
         };
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(run().is_err());

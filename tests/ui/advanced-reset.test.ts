@@ -11,8 +11,8 @@ it('shows individual reset controls for changed advanced settings and restores e
   const settings = {
     ...defaultSettings(),
     mathMode: 'modular' as const,
-    iffColor: 'srgb' as const,
-    exrAssumeSrgb: true,
+    iffColor: 'unknown' as const,
+    exrAssumeSrgb: false,
     assumeUntaggedSrgb: false,
     forceVardct: true,
     jpegFallback: false,
@@ -36,8 +36,8 @@ it('shows individual reset controls for changed advanced settings and restores e
   });
   for (const [label, expected] of [
     ['Encoding mode', { mathMode: 'vardct' }],
-    ['IFF source color', { iffColor: 'unknown' }],
-    ['Untagged EXR color', { exrAssumeSrgb: false }],
+    ['IFF source color', { iffColor: 'srgb' }],
+    ['Untagged EXR color', { exrAssumeSrgb: true }],
     ['Assume untagged images are sRGB', { assumeUntaggedSrgb: true }],
     ['JPEG handling', { forceVardct: true, jpegFallback: true }],
     ['Progressive rendering', { progressive: false }],
@@ -46,7 +46,7 @@ it('shows individual reset controls for changed advanced settings and restores e
     ['Encoder input buffering', { buffering: 'auto' }],
     ['Alpha distance (0–25)', { alphaDistance: 0 }],
     ['Preserve RGB beneath fully transparent pixels', { keepInvisible: true }],
-    ['ISO', { noiseIso: 10 }]
+    ['ISO', { noiseIso: 100 }]
   ] as const) {
     const button = root.querySelector<HTMLButtonElement>(
       `[aria-label="Reset ${label} to default"]`

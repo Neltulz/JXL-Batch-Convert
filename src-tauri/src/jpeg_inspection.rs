@@ -25,6 +25,7 @@ pub fn inspect(path: &Path) -> io::Result<JpegEvidence> {
     inspect_with_progressive(path, false)
 }
 
+#[cfg(test)]
 pub fn inspect_for_lossy(path: &Path) -> io::Result<JpegEvidence> {
     inspect_with_progressive(path, true)
 }

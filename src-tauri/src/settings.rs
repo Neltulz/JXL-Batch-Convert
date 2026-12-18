@@ -18,16 +18,16 @@ impl Settings {
     pub fn defaults(encoder: &str, logical_threads: usize) -> Self {
         let mut value: Value = serde_json::from_str(r#"{
             "zoomPercent":100,"logPanelWidth":400,"fileQueueHeight":220,"fileQueueWidth":360,
-            "cjxlPath":"","preset":"default","outputBitDepth":"auto","exrAssumeSrgb":false,
-            "assumeUntaggedSrgb":true,"iffColor":"unknown","distance":1,"showQuality":false,
+            "cjxlPath":"","preset":"default","outputBitDepth":"auto","exrAssumeSrgb":true,
+            "assumeUntaggedSrgb":true,"iffColor":"srgb","distance":1,"showQuality":false,
             "effort":7,"maxJobs":2,"encoderThreads":"auto",
             "manualEncoderThreads":2,"encoderTimeoutMinutes":120,"minFreeDiskMiB":256,
             "minFreeMemoryMiB":512,"estimatedJobMemoryMiB":512,"mathMode":"vardct",
             "forceVardct":true,"progressive":false,"fasterDecoding":0,"alphaDistance":0,
-            "keepInvisible":true,"groupOrder":"auto","buffering":"auto","noise":false,"noiseIso":10,
-            "jpegFallback":true,"appendNames":true,"outputPrefix":"","outputSuffix":"",
+            "keepInvisible":true,"groupOrder":"auto","buffering":"auto","noise":false,"noiseIso":100,
+            "jpegFallback":true,"compareNearLossless":true,"appendNames":true,"filenameHdr":true,"filenameMode":true,"filenameBitDepth":true,"filenameColor":true,"filenameProgressive":true,"filenameNoise":true,"stripFilenameBrackets":true,"outputPrefix":"","outputSuffix":"",
             "copyOutputCreationTime":true,"copyOutputModifiedTime":true,"originalPrefix":"",
-            "originalSuffix":" [original]","originalAction":"keep","originalSubfolder":"_JXLBC_Originals",
+            "originalSuffix":"","originalAction":"keep","originalSubfolder":"_JXLBC_Originals",
             "protectOriginals":true,"protectedOriginalAction":"keep","protectedUseConfiguredSubfolder":true,
             "protectedOriginalDestination":"configured","protectedCustomSubfolder":"_JXLBC_Originals",
             "archivePreset":"ultra","archiveThreads":2,"archiveThumbnail":true,"keepOriginalIfNotSmaller":true,
@@ -41,7 +41,22 @@ impl Settings {
 
     /// Accept only the complete current schema. Older settings require an explicit
     /// migration; missing fields never silently acquire potentially unsafe defaults.
-    pub fn parse(value: Value) -> Result<Self, String> {
+    pub fn parse(mut value: Value) -> Result<Self, String> {
+        // Older saved settings lack these presentation-only preferences.
+        if let Some(object) = value.as_object_mut() {
+            for key in ["filenameHdr", "filenameMode", "filenameBitDepth", "filenameColor", "filenameProgressive", "filenameNoise", "stripFilenameBrackets", "compareNearLossless"] {
+                object.entry(key).or_insert(Value::Bool(true));
+            }
+        }
+        if let Some(object) = value.as_object_mut() {
+            if object.get("preset").and_then(Value::as_str) == Some("screenshot") {
+                let is_lossless = object.get("distance").and_then(Value::as_f64) == Some(0.0)
+                    && object.get("effort").and_then(Value::as_u64) == Some(7)
+                    && object.get("mathMode").and_then(Value::as_str) == Some("modular")
+                    && object.get("noise").and_then(Value::as_bool) == Some(false);
+                object.insert("preset".into(), Value::String(if is_lossless { "lossless" } else { "custom" }.into()));
+            }
+        }
         let object = value.as_object().ok_or("Settings must be an object")?;
         let defaults = Self::defaults("", 4);
         if object.len() != defaults.0.len() || object.keys().any(|k| !defaults.0.contains_key(k)) {
@@ -94,7 +109,6 @@ impl Settings {
                 &[
                     "default",
                     "middle",
-                    "screenshot",
                     "lossless",
                     "near-lossless",
                     "custom",
@@ -453,6 +467,30 @@ mod tests {
         assert_eq!(settings.0["protectedOriginalAction"], "keep");
         assert!(Settings::parse(serde_json::to_value(settings).unwrap()).is_ok());
         assert_eq!(Settings::defaults("", 1).0["maxJobs"], 1);
+    }
+    #[test]
+    fn old_settings_gain_filename_preferences_without_resetting_other_fields() {
+        let mut value = serde_json::to_value(Settings::defaults("cjxl.exe", 4)).unwrap();
+        value["distance"] = serde_json::json!(1.5);
+        for key in ["filenameHdr", "filenameMode", "filenameBitDepth", "filenameColor", "filenameProgressive", "filenameNoise", "stripFilenameBrackets", "compareNearLossless"] {
+            value.as_object_mut().unwrap().remove(key);
+        }
+        let result = serde_json::to_value(Settings::parse(value).unwrap()).unwrap();
+        assert_eq!(result["distance"], 1.5);
+        assert_eq!(result["filenameColor"], true);
+    }
+    #[test]
+    fn retired_screenshot_preset_keeps_saved_encoding_settings() {
+        let mut value = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+        value["preset"] = serde_json::json!("screenshot");
+        value["distance"] = serde_json::json!(0);
+        value["mathMode"] = serde_json::json!("modular");
+        let parsed = serde_json::to_value(Settings::parse(value.clone()).unwrap()).unwrap();
+        assert_eq!(parsed["preset"], "lossless");
+        value["effort"] = serde_json::json!(5);
+        let parsed = serde_json::to_value(Settings::parse(value).unwrap()).unwrap();
+        assert_eq!(parsed["preset"], "custom");
+        assert_eq!(parsed["effort"], 5);
     }
     #[test]
     fn rejects_unknown_invalid_and_reserved_names() {

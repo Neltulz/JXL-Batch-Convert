@@ -32,8 +32,8 @@ it.each([
   [
     'Advanced Encoding',
     {
-      exrAssumeSrgb: false,
-      iffColor: 'unknown',
+      exrAssumeSrgb: true,
+      iffColor: 'srgb',
       mathMode: 'vardct',
       forceVardct: true,
       progressive: false,
@@ -43,7 +43,7 @@ it.each([
       groupOrder: 'auto',
       buffering: 'auto',
       noise: false,
-      noiseIso: 10,
+      noiseIso: 100,
       jpegFallback: true
     }
   ],
@@ -64,8 +64,8 @@ it.each([
     effort: 10,
     outputBitDepth: 8 as const,
     showQuality: true,
-    exrAssumeSrgb: true,
-    iffColor: 'srgb' as const,
+    exrAssumeSrgb: false,
+    iffColor: 'unknown' as const,
     maxJobs: 3,
     encoderThreads: 1,
     manualEncoderThreads: 1,

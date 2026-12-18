@@ -4,7 +4,7 @@
   import { readActiveTab, saveActiveTab } from '../lib/preferences/active-tabs';
   import { resetEncodingPage, type EncodingPage } from '../../../shared/encoding-settings';
   const defaults = defaultSettings();
-  import { Button, Select } from './ui/controls';
+  import { Button, Checkbox, Select } from './ui/controls';
   import { ResponsiveField } from './ui/layout';
   import SettingsGroup from './ui/layout/SettingsGroup.svelte';
   import SettingsRow from './ui/layout/SettingsRow.svelte';
@@ -57,11 +57,18 @@
   const noAlphaInputs = $derived(
     files.length > 0 &&
       files.every(
-        (file) => /\.(?:jpe?g|jpe|jfif)$/i.test(file.name) || file.alphaChannel === 'none'
+        (file) => !/\.(?:png|jxl)$/i.test(file.name) || file.alphaChannel === 'none'
       )
   );
   const onlyJpegTranscode = $derived(
     onlyJpegInputs && !settings.forceVardct && settings.outputBitDepth === 'auto'
+  );
+  const noPerformanceInputs = $derived(
+    files.length > 0 && files.every((file) =>
+      !/\.(?:png|jxl|tiff?)$/i.test(file.name) &&
+      !(/\.(?:jpe?g|jpe|jfif)$/i.test(file.name) && settings.distance > 0 &&
+        (settings.forceVardct || settings.outputBitDepth !== 'auto'))
+    )
   );
   function unsupported(option: string): boolean {
     return (
@@ -69,23 +76,23 @@
       !capabilities.supportedOptions.includes(option)
     );
   }
+  const encoderOptions = {
+    progressive: '--progressive',
+    groupOrder: '--group_order',
+    fasterDecoding: '--faster_decoding',
+    alphaDistance: '--alpha_distance',
+    keepInvisible: '--keep_invisible',
+    buffering: '--buffering',
+    noise: '--photon_noise_iso',
+    outputBitDepth: '--override_bitdepth'
+  } as const;
   const unsupportedConfigured = $derived(
-    (unsupported('--faster_decoding') && settings.fasterDecoding !== defaults.fasterDecoding) ||
-      (unsupported('--alpha_distance') && settings.alphaDistance !== defaults.alphaDistance) ||
-      (unsupported('--group_order') && settings.groupOrder !== defaults.groupOrder) ||
-      (unsupported('--buffering') && settings.buffering !== defaults.buffering)
+    (Object.keys(encoderOptions) as (keyof typeof encoderOptions)[]).filter(
+      (key) => settings[key] !== defaults[key] && unsupported(encoderOptions[key])
+    )
   );
   function resetUnsupported(): void {
-    update({
-      fasterDecoding: unsupported('--faster_decoding')
-        ? defaults.fasterDecoding
-        : settings.fasterDecoding,
-      alphaDistance: unsupported('--alpha_distance')
-        ? defaults.alphaDistance
-        : settings.alphaDistance,
-      groupOrder: unsupported('--group_order') ? defaults.groupOrder : settings.groupOrder,
-      buffering: unsupported('--buffering') ? defaults.buffering : settings.buffering
-    });
+    update(Object.fromEntries(unsupportedConfigured.map((key) => [key, defaults[key]])));
   }
   function update(patch: Partial<Settings>): void {
     onchange({ ...settings, ...patch, preset: 'custom' });
@@ -149,9 +156,9 @@
           {#if capabilityError}<p class="hint" role="alert">
               Encoder option check failed: {capabilityError} Options will be checked again before encoding.
             </p>{/if}
-          {#if unsupportedConfigured && !onlyJpegTranscode}
+          {#if unsupportedConfigured.length > 0}
             <p class="hint">
-              The selected encoder does not support some configured advanced options.
+              The selected encoder does not support some configured options.
             </p>
             <Button onclick={resetUnsupported}>Reset unsupported options</Button>
           {/if}
@@ -162,7 +169,7 @@
             </p>
           {/if}
           {#if settings.outputBitDepth !== 'auto'}
-            <p class="hint">Explicit output depth requires JPEG pixel re-encoding.</p>
+              <p class="hint">Explicit output depth uses JPEG pixel re-encoding with no lossless fallback.</p>
           {/if}
           {#if activeSection === 'quality'}
             <div class="quality-settings">
@@ -216,7 +223,7 @@
                     resetDisabled={disabled}
                     help={{
                       heading: 'Output bit depth',
-                      text: 'Auto keeps decoded precision, including supported high-bit-depth and floating-point images. Lower settings can cause banding; higher settings cannot restore detail. Bit depth does not convert HDR to SDR. Choosing a depth re-encodes JPEG pixels and disables JPEG fallback. Alpha keeps its decoded precision.',
+                      text: 'Auto keeps decoded precision. PNG and supported lossy JPEG re-encoding accept all listed depths. Other formats have their own precision limits. Lower settings can cause banding; higher settings cannot restore detail. Alpha keeps its decoded precision.',
                       footer: 'Recommended: Auto.',
                       tone: 'positive'
                     }}
@@ -234,14 +241,12 @@
                                 : (Number(event.currentTarget.value) as 8 | 10 | 12 | 16)
                           })}
                       >
-                        <option value="auto">Auto (preserve precision)</option><option value="8">
-                          8-bit
-                        </option>
-                        <option value="10">10-bit</option><option value="12">12-bit</option><option
-                          value="16"
-                        >
-                          16-bit
-                        </option>
+                        <option value="auto">Auto (preserve precision)</option>
+                        {#each [8, 10, 12, 16] as depth}
+                          <option value={String(depth)} disabled={unsupported('--override_bitdepth')}>
+                            {depth}-bit
+                          </option>
+                        {/each}
                       </Select>{/snippet}
                   </ResponsiveField>
                 </SettingsRow>
@@ -254,6 +259,10 @@
                   onchange={(distance) => update({ distance })}
                 />
               </div>
+              <SettingsGroup title="Near-lossless comparison" help={{ heading: 'Compare lossless output', text: 'Encode both versions and keep the smaller one. This requires more time. Currently available for PNG and JXL sources.', footer: 'Recommended: on.', tone: 'positive' }}>
+                <SettingsRow><Checkbox label="Use pixel lossless if it is no larger" checked={settings.compareNearLossless}
+                  disabled={disabled} oncheckedchange={(compareNearLossless) => onchange({ ...settings, compareNearLossless })} /></SettingsRow>
+              </SettingsGroup>
               <SettingsGroup
                 title="Encoding effort"
                 onreset={settings.effort !== defaults.effort
@@ -262,7 +271,7 @@
                 resetDisabled={disabled}
               >
                 <SettingsRow>
-                  <SliderField
+                  {#key settings.preset}<SliderField
                     horizontal
                     label="Effort"
                     quietInput
@@ -292,7 +301,7 @@
                           }
                         : undefined}
                     onvaluechange={(effort) => update({ effort })}
-                  />
+                  />{/key}
                 </SettingsRow>
               </SettingsGroup>
             </div>
@@ -303,6 +312,7 @@
               {settings}
               {onlyJpegTranscode}
               {noAlphaInputs}
+              {noPerformanceInputs}
               {unsupported}
               {update}
               {updateNumber}

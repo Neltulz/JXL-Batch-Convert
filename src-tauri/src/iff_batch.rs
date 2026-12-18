@@ -19,7 +19,7 @@ use std::{
 
 /// Execute only a reviewed, identity-bound straight-alpha RGBA16 choice.
 #[cfg(windows)]
-pub fn execute_rgba16(
+pub async fn execute_rgba16(
     job: IffReviewJob,
     alpha: &crate::per_file_settings::IffAlpha,
     color: Option<&crate::per_file_settings::Color>,
@@ -55,7 +55,7 @@ pub fn execute_rgba16(
         .and_then(|v| v.to_str())
         .unwrap_or("source")
         .to_owned();
-    let result = (|| {
+    let result = async {
         if control.is_cancelled() || cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -107,6 +107,9 @@ pub fn execute_rgba16(
             timeout.min(Duration::from_secs(600)),
         )?;
         _pin.assert_unchanged(cancel)?;
+        drop(_reservation);
+        drop((_pin, source));
+        let verified = verified.for_publication(cancel).await?;
         crate::output_commit::commit_iff_rgba16_with_times(
             verified,
             &job.source,
@@ -114,7 +117,7 @@ pub fn execute_rgba16(
             cancel,
             timestamps,
         )
-    })();
+    }.await;
     if result
         .as_ref()
         .err()
@@ -174,7 +177,7 @@ pub fn review(
     }
 }
 #[cfg(windows)]
-pub fn execute(
+pub async fn execute(
     job: IffReviewJob,
     control: &BatchControl,
     cancel: &AtomicBool,
@@ -191,7 +194,7 @@ pub fn execute(
         .and_then(|v| v.to_str())
         .unwrap_or("source")
         .to_owned();
-    match job.destination.try_exists() {
+    match crate::output_collision::should_skip(&job.destination) {
         Ok(true) => {
             return Outcome::Skipped {
                 value: MixedReceipt::Iff(None),
@@ -206,7 +209,7 @@ pub fn execute(
         }
         Ok(false) => (),
     };
-    let result = (|| {
+    let result = async {
         if control.is_cancelled() || cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -234,8 +237,9 @@ pub fn execute(
             timeout,
             cancel,
             timestamps,
-        )
-    })();
+            Some((source, _pin)),
+        ).await
+    }.await;
     if result
         .as_ref()
         .err()
@@ -275,7 +279,7 @@ pub fn execute(
     }
 }
 #[cfg(not(windows))]
-pub fn execute(
+pub async fn execute(
     job: IffReviewJob,
     _: &BatchControl,
     _: &AtomicBool,

@@ -65,6 +65,130 @@ mod tests {
     }
 
     #[test]
+    fn publication_waits_for_all_preparations_and_reports_original_indices() {
+        let (_dir, store, items) = fixture(9);
+        let ids: Vec<_> = items.iter().map(|(id, _)| id.clone()).collect();
+        let staged = AtomicUsize::new(0);
+        let mut observed = Vec::new();
+        let mut progress = Vec::new();
+        let result = run_phased_observed(
+            items,
+            2,
+            &BatchControl::new(),
+            &store,
+            |index, _| {
+                let saved = store.read().unwrap().unwrap();
+                assert_eq!(saved.states[&ids[index]], QueueState::Active);
+                assert!(!saved.states.values().any(|s| *s == QueueState::Succeeded));
+                staged.fetch_add(1, Ordering::SeqCst);
+                match index {
+                    1 => Err(Outcome::Skipped {
+                        value: index,
+                        record: json!({"name":"source","status":"skipped"}),
+                    }),
+                    3 => Err(Outcome::Failure {
+                        error: (),
+                        record: json!({"name":"source","status":"error"}),
+                    }),
+                    _ => Ok(index),
+                }
+            },
+            |id, index, _| {
+                assert_eq!(staged.load(Ordering::SeqCst), 9);
+                assert_eq!(id, ids[index]);
+                assert_eq!(
+                    store.read().unwrap().unwrap().states[id],
+                    QueueState::Active
+                );
+                Outcome::Success {
+                    value: index,
+                    record: json!({"name":"source","status":"success"}),
+                }
+            },
+            |notice| match notice {
+                CheckpointNotice::Result { index, .. } => {
+                    assert!(store
+                        .read()
+                        .unwrap()
+                        .unwrap()
+                        .results
+                        .contains_key(&ids[index]));
+                    observed.push(index);
+                }
+                CheckpointNotice::Progress(event) => progress.push(event),
+            },
+        )
+        .unwrap();
+        assert!(!result.cancelled);
+        observed.sort();
+        assert_eq!(observed, (0..9).collect::<Vec<_>>());
+        let preparations: Vec<_> = progress
+            .iter()
+            .filter_map(|e| match e {
+                BatchEvent::Staging {
+                    completed,
+                    total: 9,
+                } => Some(*completed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(preparations, (1..=9).collect::<Vec<_>>());
+        assert_eq!(progress.len(), 20);
+        assert_eq!(progress[0], BatchEvent::Started { total: 9 });
+        assert_eq!(
+            progress[19],
+            BatchEvent::Finished {
+                total: 9,
+                completed: 9,
+                cancelled: false
+            }
+        );
+        for (index, item) in result.items.into_iter().enumerate() {
+            match index {
+                1 => assert!(matches!(
+                    item,
+                    Some(JobResult::Success(Completed::Skipped(1)))
+                )),
+                3 => assert!(matches!(
+                    item,
+                    Some(JobResult::Failure(BatchError::Work(())))
+                )),
+                _ => assert!(
+                    matches!(item,Some(JobResult::Success(Completed::Success(i))) if i==index)
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_after_staging_keeps_claimed_jobs_active_and_unpublished() {
+        let (_dir, store, items) = fixture(4);
+        let result = run_phased_observed(
+            items,
+            1,
+            &BatchControl::new(),
+            &store,
+            |index, control| {
+                if index == 3 {
+                    control.cancel();
+                }
+                Ok(index)
+            },
+            |_, _, _| -> Outcome<(), ()> { panic!("cancelled batch must not publish") },
+            |_| {},
+        )
+        .unwrap();
+        assert!(result.cancelled);
+        assert!(result
+            .items
+            .iter()
+            .all(|item| matches!(item, Some(JobResult::Cancelled))));
+        let saved = store.read().unwrap().unwrap();
+        assert!(saved.results.is_empty());
+        assert!(saved.states.values().all(|s| *s == QueueState::Active));
+    }
+
+    #[test]
     fn concurrent_jobs_persist_before_work_and_before_finished_events() {
         let (_dir, store, items) = fixture(20);
         let ids: Vec<_> = items.iter().map(|(id, _)| id.clone()).collect();
@@ -294,37 +418,7 @@ where
             if control.is_cancelled() {
                 return WorkOutcome::Cancelled;
             }
-            let (state, record, outcome) = match work(item, control) {
-                Outcome::Success { value, record } => (
-                    QueueState::Succeeded,
-                    record,
-                    WorkOutcome::Success(Completed::Success(value)),
-                ),
-                Outcome::Skipped { value, record } => (
-                    QueueState::Skipped,
-                    record,
-                    WorkOutcome::Success(Completed::Skipped(value)),
-                ),
-                Outcome::Failure { error, record } => {
-                    let outcome =
-                        if record.get("status").and_then(Value::as_str) == Some("needs-review") {
-                            BatchError::Review {
-                                error,
-                                record: record.clone(),
-                            }
-                        } else {
-                            BatchError::Work(error)
-                        };
-                    (QueueState::Failed, record, WorkOutcome::Failure(outcome))
-                }
-                Outcome::Fatal(error) => return WorkOutcome::Fatal(BatchError::Work(error)),
-                Outcome::Cancelled => return WorkOutcome::Cancelled,
-            };
-            if let Err(error) = checkpoint.record_result(&id, record, state) {
-                control.cancel();
-                return WorkOutcome::Fatal(BatchError::Checkpoint(error));
-            }
-            outcome
+            persist(checkpoint, &id, control, work(item, control))
         },
         |notice| match notice {
             batch_scheduler::SchedulerNotice::Progress(next)
@@ -338,4 +432,184 @@ where
             }
         },
     )
+}
+
+fn persist<R, E>(
+    checkpoint: &QueueCheckpoint,
+    id: &str,
+    control: &BatchControl,
+    result: Outcome<R, E>,
+) -> WorkOutcome<Completed<R>, BatchError<E>> {
+    let (state, record, outcome) = match result {
+        Outcome::Success { value, record } => (
+            QueueState::Succeeded,
+            record,
+            WorkOutcome::Success(Completed::Success(value)),
+        ),
+        Outcome::Skipped { value, record } => (
+            QueueState::Skipped,
+            record,
+            WorkOutcome::Success(Completed::Skipped(value)),
+        ),
+        Outcome::Failure { error, record } => {
+            let outcome = if record.get("status").and_then(Value::as_str) == Some("needs-review") {
+                BatchError::Review {
+                    error,
+                    record: record.clone(),
+                }
+            } else {
+                BatchError::Work(error)
+            };
+            (QueueState::Failed, record, WorkOutcome::Failure(outcome))
+        }
+        Outcome::Fatal(error) => return WorkOutcome::Fatal(BatchError::Work(error)),
+        Outcome::Cancelled => return WorkOutcome::Cancelled,
+    };
+    if let Err(error) = checkpoint.record_result(id, record, state) {
+        control.cancel();
+        return WorkOutcome::Fatal(BatchError::Checkpoint(error));
+    }
+    outcome
+}
+
+/// Stage with bounded concurrency, drain every worker, then publish the staged
+/// values. Stages remain Active throughout the gap. A prepare error is a skip,
+/// file failure, cancellation or fatal error, never a successful publication.
+/// Both passes share one progress stream and the original input indices.
+pub(crate) fn run_phased_observed<T, P, R, E, F, H, G>(
+    items: Vec<(String, T)>,
+    max_workers: usize,
+    control: &BatchControl,
+    checkpoint: &QueueCheckpoint,
+    prepare: F,
+    publish: H,
+    mut observer: G,
+) -> Result<BatchResults<Completed<R>, BatchError<E>>, &'static str>
+where
+    T: Send,
+    P: Send,
+    R: Send,
+    E: Send,
+    F: Fn(T, &BatchControl) -> Result<P, Outcome<R, E>> + Sync,
+    H: Fn(&str, P, &BatchControl) -> Outcome<R, E> + Sync,
+    G: for<'a> FnMut(CheckpointNotice<'a, R, E>),
+{
+    use batch_scheduler::{JobResult, SchedulerNotice};
+    let total = items.len();
+    if max_workers == 0 {
+        return Err("A batch requires at least one worker");
+    }
+    observer(CheckpointNotice::Progress(BatchEvent::Started { total }));
+    let mut completed = 0;
+    let mut notify = |observer: &mut G, index, result: &JobResult<Completed<R>, BatchError<E>>| {
+        observer(CheckpointNotice::Result { index, result });
+        completed += 1;
+        observer(CheckpointNotice::Progress(BatchEvent::JobFinished {
+            index,
+            completed,
+            total,
+        }));
+    };
+    let staged = batch_scheduler::run_observed(
+        items,
+        max_workers,
+        control,
+        |(id, item), control| {
+            if let Err(error) = checkpoint.set_state(&id, QueueState::Active) {
+                return WorkOutcome::Fatal(BatchError::Checkpoint(error));
+            }
+            if control.is_cancelled() {
+                return WorkOutcome::Cancelled;
+            }
+            let early = match prepare(item, control) {
+                Ok(value) => return WorkOutcome::Success(Ok((id, value))),
+                Err(Outcome::Success { .. }) => {
+                    return WorkOutcome::Fatal(BatchError::Checkpoint(io::Error::other(
+                        "Cannot record success before publication",
+                    )))
+                }
+                Err(early) => early,
+            };
+            match persist(checkpoint, &id, control, early) {
+                WorkOutcome::Success(value) => WorkOutcome::Success(Err(JobResult::Success(value))),
+                WorkOutcome::Failure(error) => WorkOutcome::Success(Err(JobResult::Failure(error))),
+                WorkOutcome::Fatal(error) => WorkOutcome::Fatal(error),
+                WorkOutcome::Cancelled => WorkOutcome::Cancelled,
+            }
+        },
+        |notice| {
+            if let SchedulerNotice::Result {
+                index,
+                result: JobResult::Success(Err(result)),
+            } = notice
+            {
+                notify(&mut observer, index, result);
+            } else if let SchedulerNotice::Progress(BatchEvent::JobFinished {
+                completed,
+                total,
+                ..
+            }) = notice
+            {
+                observer(CheckpointNotice::Progress(BatchEvent::Staging {
+                    completed,
+                    total,
+                }));
+            }
+        },
+    )?;
+    let mut results = Vec::with_capacity(total);
+    let mut indices = Vec::new();
+    let mut ready = Vec::new();
+    for (index, item) in staged.items.into_iter().enumerate() {
+        let terminal = match item {
+            None => {
+                results.push(None);
+                continue;
+            }
+            Some(JobResult::Success(Ok(stage))) => {
+                indices.push(index);
+                ready.push(stage);
+                results.push(None);
+                continue;
+            }
+            Some(JobResult::Success(Err(result))) => {
+                results.push(Some(result));
+                continue;
+            }
+            Some(JobResult::Failure(error)) => JobResult::Failure(error),
+            Some(JobResult::Fatal(error)) => JobResult::Fatal(error),
+            Some(JobResult::Cancelled) => JobResult::Cancelled,
+            Some(JobResult::Panicked) => JobResult::Panicked,
+        };
+        notify(&mut observer, index, &terminal);
+        results.push(Some(terminal));
+    }
+    let published = batch_scheduler::run_observed(
+        ready,
+        max_workers,
+        control,
+        |(id, value), control| persist(checkpoint, &id, control, publish(&id, value, control)),
+        |notice| {
+            if let SchedulerNotice::Result { index, result } = notice {
+                notify(&mut observer, indices[index], result)
+            }
+        },
+    )?;
+    for (index, item) in indices.into_iter().zip(published.items) {
+        if item.is_none() {
+            // Preparation was claimed, but cancellation prevented publication.
+            notify(&mut observer, index, &JobResult::Cancelled);
+        }
+        results[index] = Some(item.unwrap_or(JobResult::Cancelled));
+    }
+    let cancelled = control.is_cancelled();
+    observer(CheckpointNotice::Progress(BatchEvent::Finished {
+        completed,
+        total,
+        cancelled,
+    }));
+    Ok(BatchResults {
+        items: results,
+        cancelled,
+    })
 }

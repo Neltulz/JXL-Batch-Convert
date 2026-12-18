@@ -24,6 +24,15 @@ if ($Check) {
     exit 0
 }
 
+# Refuse an already-running server: Tauri could otherwise connect to an older
+# checkout on the same dev URL. Vite itself also uses strictPort.
+$probe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 1420)
+try { $probe.Start() }
+catch { throw 'Port 1420 is already in use. Close the other development server and try again.' }
+finally { $probe.Stop() }
+$version = (Get-Content -LiteralPath (Join-Path $projectDir 'package.json') -Raw | ConvertFrom-Json).version
+Write-Host "Starting JXL Batch Convert $version from $projectDir"
+
 Push-Location -LiteralPath $projectDir
 try {
     & node (Join-Path $projectDir 'scripts\tauri.mjs') dev

@@ -15,6 +15,7 @@
     settings,
     onlyJpegTranscode,
     noAlphaInputs,
+    noPerformanceInputs = false,
     unsupported,
     update,
     updateNumber
@@ -24,6 +25,7 @@
     onopenchange?: (open: boolean) => void;
     onlyJpegTranscode: boolean;
     noAlphaInputs: boolean;
+    noPerformanceInputs?: boolean;
     unsupported: (option: string) => boolean;
     update: (patch: Partial<Settings>) => void;
     updateNumber: (
@@ -32,6 +34,7 @@
     ) => void;
   } = $props();
   const defaults = defaultSettings();
+  const performanceDisabled = $derived(onlyJpegTranscode || noPerformanceInputs);
   function jpegMode(value: Settings): 'transcode' | 'fallback' | 'encode' {
     return !value.forceVardct && value.outputBitDepth === 'auto'
       ? 'transcode'
@@ -197,11 +200,12 @@
       update
     )}
   >
+    <p class="hint">Available for PNG, supported JXL and TIFF, and lossy JPEG re-encoding.</p>
     <SettingsRow>
       <div class="help-row">
         <Checkbox
           label="Progressive rendering"
-          disabled={onlyJpegTranscode}
+          disabled={performanceDisabled || unsupported('--progressive')}
           checked={settings.progressive}
           oncheckedchange={(progressive) => update({ progressive })}
         /><NoLagTooltipTrigger
@@ -228,7 +232,7 @@
           {#snippet children(attributes)}<Select
               {...attributes}
               fitOptions
-              disabled={onlyJpegTranscode || !settings.progressive || unsupported('--group_order')}
+              disabled={performanceDisabled || unsupported('--progressive') || unsupported('--group_order')}
               value={settings.groupOrder}
               onchange={(event) =>
                 update({ groupOrder: event.currentTarget.value as Settings['groupOrder'] })}
@@ -246,7 +250,7 @@
         showLabelReset
         label="Faster decoding (0–4)"
         help={advancedHelp.faster}
-        disabled={onlyJpegTranscode || unsupported('--faster_decoding')}
+        disabled={performanceDisabled || unsupported('--faster_decoding')}
         min={0}
         max={4}
         step={1}
@@ -267,7 +271,7 @@
         {#snippet children(attributes)}<Select
             {...attributes}
             fitOptions
-            disabled={onlyJpegTranscode || unsupported('--buffering')}
+            disabled={performanceDisabled || unsupported('--buffering')}
             value={settings.buffering}
             onchange={(event) =>
               update({ buffering: event.currentTarget.value as Settings['buffering'] })}
@@ -285,6 +289,7 @@
     title="Transparency"
     onreset={settingsGroupReset(settings, defaults, ['alphaDistance', 'keepInvisible'], update)}
   >
+    <p class="hint">Available for PNG and supported JXL re-encoding.</p>
     <SettingsRow>
       <SliderField
         horizontal
@@ -329,7 +334,7 @@
       <div class="noise">
         <Checkbox
           label="Photon noise synthesis"
-          disabled={onlyJpegTranscode || settings.mathMode === 'modular' || settings.distance === 0}
+          disabled={!settings.noise && (onlyJpegTranscode || settings.mathMode !== 'vardct' || settings.distance <= 0 || unsupported('--photon_noise_iso'))}
           checked={settings.noise}
           oncheckedchange={(noise) => update({ noise })}
         />
@@ -344,6 +349,19 @@
       </div>
     </SettingsRow>
     {#if settings.noise}<SettingsRow>
+        <ResponsiveField label="Noise strength" help={advancedHelp.iso} helpLabel="About noise strength">
+          {#snippet children(attributes)}<Select {...attributes} fitOptions
+            value={['100', '400', '800', '1600', '3200'].includes(String(settings.noiseIso)) ? String(settings.noiseIso) : 'custom'}
+            onchange={(event) => { if (event.currentTarget.value !== 'custom') update({ noiseIso: Number(event.currentTarget.value) }); }}>
+            <option value="100">Subtle · ISO 100</option>
+            <option value="400">Light · ISO 400</option>
+            <option value="800">Moderate · ISO 800</option>
+            <option value="1600">Strong · ISO 1600</option>
+            <option value="3200">Very strong · ISO 3200</option>
+            <option value="custom">Custom</option>
+          </Select>{/snippet}
+        </ResponsiveField>
+      </SettingsRow><SettingsRow>
         <ResponsiveField
           label="ISO"
           help={advancedHelp.iso}
@@ -355,7 +373,7 @@
         >
           {#snippet children(attributes)}<NumberInput
               {...attributes}
-              min={0}
+              min={1}
               max={100000}
               disabled={onlyJpegTranscode || !settings.noise}
               value={settings.noiseIso}

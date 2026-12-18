@@ -7,9 +7,9 @@ export const settingsSchema = z
     fileQueueHeight: z.number().int().min(140).max(10000).default(220),
     fileQueueWidth: z.number().int().min(280).max(10000).default(360),
     cjxlPath: z.string().max(32767),
-    exrAssumeSrgb: z.boolean().default(false),
+    exrAssumeSrgb: z.boolean().default(true),
     assumeUntaggedSrgb: z.boolean().default(true),
-    iffColor: z.enum(['unknown', 'srgb', 'linear-srgb', 'acescg']).default('unknown'),
+    iffColor: z.enum(['unknown', 'srgb', 'linear-srgb', 'acescg']).default('srgb'),
     outputBitDepth: z
       .union([z.literal('auto'), z.literal(8), z.literal(10), z.literal(12), z.literal(16)])
       .default('auto'),
@@ -35,7 +35,16 @@ export const settingsSchema = z
     noise: z.boolean(),
     noiseIso: z.number().finite().min(0).max(100000),
     jpegFallback: z.boolean(),
+    compareNearLossless: z.boolean().default(true),
     appendNames: z.boolean(),
+    filenameHdr: z.boolean().default(true),
+    filenameMode: z.boolean().default(true),
+    filenameBitDepth: z.boolean().default(true),
+    filenameColor: z.boolean().default(true),
+    filenameProgressive: z.boolean().default(true),
+    filenameNoise: z.boolean().default(true),
+    stripFilenameBrackets: z.boolean().default(true),
+
     copyOutputCreationTime: z.boolean().default(true),
     copyOutputModifiedTime: z.boolean().default(true),
     outputPrefix: z
@@ -57,7 +66,7 @@ export const settingsSchema = z
       .string()
       .max(100)
       .regex(/^[^<>:"/\\|?*\x00-\x1f]*$/)
-      .default(' [original]'),
+      .default(''),
     originalAction: z.enum(['keep', 'recycle', 'move', 'delete']).default('keep'),
     originalSubfolder: z
       .string()

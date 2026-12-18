@@ -1,11 +1,12 @@
-//! Windows-only, no-clobber publication of an app-owned staged output.
+//! Windows-only, identity-checked publication of an app-owned staged output.
 //!
 //! This operation does not authorize any original-file action. The caller must
 //! independently verify the image and persist recovery records before invoking
-//! it. It supports only same-directory publication on a local drive and fails
+//! it. It supports local same-directory publication and explicitly bound
+//! same-volume JXL stages. It fails
 //! closed if a path or file cannot be held exclusively. The caller must drop
 //! `VerifiedStage`'s read handle before calling; its captured identity remains
-//! necessary. No cleanup or overwrite is performed here.
+//! necessary. Only a planned JXL commit may displace an existing file.
 
 use crate::{output_transaction::StagedOutput, source_identity::SourceIdentity};
 use std::{io, path::Path, sync::atomic::AtomicBool};
@@ -32,6 +33,7 @@ pub(crate) fn publish_for_retry(
         cancel,
         ".jxl",
         &mut rejected_collision,
+        None,
     ) {
         Ok(()) => Ok(()),
         Err(_) if rejected_collision => Err(PublishFailure::Collision),
@@ -58,7 +60,15 @@ pub fn publish_no_clobber(
     destination: &Path,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
-    windows::publish(stage, expected, destination, cancel, ".jxl", &mut false)
+    windows::publish(
+        stage,
+        expected,
+        destination,
+        cancel,
+        ".jxl",
+        &mut false,
+        None,
+    )
 }
 
 #[cfg(windows)]
@@ -68,7 +78,15 @@ pub fn publish_archive_no_clobber(
     destination: &Path,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
-    windows::publish(stage, expected, destination, cancel, ".7z", &mut false)
+    windows::publish(
+        stage,
+        expected,
+        destination,
+        cancel,
+        ".7z",
+        &mut false,
+        None,
+    )
 }
 #[cfg(not(windows))]
 pub fn publish_archive_no_clobber(
@@ -83,8 +101,32 @@ pub fn publish_archive_no_clobber(
     ))
 }
 
+#[cfg(not(windows))]
+pub(crate) use publish_no_clobber as publish_planned;
+
+#[cfg(windows)]
+pub(crate) fn publish_planned(
+    stage: &StagedOutput,
+    expected: &SourceIdentity,
+    destination: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let job = crate::output_collision::current();
+    let replacement = job.as_ref().and_then(|j| j.get(destination));
+    windows::publish(
+        stage,
+        expected,
+        destination,
+        cancel,
+        ".jxl",
+        &mut false,
+        replacement,
+    )
+}
+
 #[cfg(windows)]
 mod windows {
+    mod replacement;
     use super::*;
     use crate::source_identity::fingerprint;
     use std::{
@@ -220,6 +262,7 @@ mod windows {
         cancel: &AtomicBool,
         suffix: &str,
         rejected_collision: &mut bool,
+        replacement: Option<&crate::output_collision::Replacement>,
     ) -> io::Result<()> {
         if cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(
@@ -231,9 +274,7 @@ mod windows {
         let parent = destination
             .parent()
             .ok_or_else(|| invalid("Destination has no directory"))?;
-        if source.parent() != Some(parent) {
-            return Err(invalid("Stage and destination must share a directory"));
-        }
+        let bound_directories = stage.lock_publication_directories(parent, suffix)?;
         if normalized(source)? == normalized(destination)? {
             return Err(invalid("Stage and destination must have different names"));
         }
@@ -243,14 +284,12 @@ mod windows {
                 .ok_or_else(|| invalid("Missing destination name"))?,
             suffix,
         )?;
-        let paths = local_components(parent)?;
-        let mut directories = Vec::with_capacity(paths.len());
-        for path in paths {
-            directories.push(open_locked_directory(&path)?);
+        let mut directories = Vec::new();
+        if bound_directories.is_none() {
+            for path in local_components(parent)? {
+                directories.push(open_locked_directory(&path)?);
+            }
         }
-        let _directory = directories
-            .last()
-            .ok_or_else(|| invalid("Missing destination directory"))?;
         // A zero share mask prevents replacement or mutation after this open.
         // It also ensures no writer/read handle, including VerifiedStage, remains.
         let file = OpenOptions::new()
@@ -263,7 +302,7 @@ mod windows {
             return Err(invalid("Stage path changed"));
         }
         let actual = fingerprint(&file, cancel)?;
-        if &actual != expected {
+        if !crate::source_identity::same_verified_output(&actual, expected) {
             return Err(invalid("Staged output changed after verification"));
         }
         file.sync_all()?;
@@ -273,6 +312,41 @@ mod windows {
                 "Publication cancelled",
             ));
         }
+        let old = replacement
+            .map(|plan| replacement::displace(destination, plan, cancel))
+            .transpose()?;
+        let result = if cancel.load(Ordering::Relaxed) {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Publication cancelled",
+            ))
+        } else {
+            rename_no_replace(&file, destination)
+        };
+        if let Err(error) = result {
+            if let Some(old) = old {
+                old.restore(destination)?;
+            }
+            *rejected_collision = error.kind() == io::ErrorKind::AlreadyExists;
+            return Err(error);
+        }
+        // The rename has committed. On any subsequent error, report uncertainty
+        // and leave the new name and original untouched for explicit review.
+        let actual_after = fingerprint(&file, &AtomicBool::new(false))?;
+        if !crate::source_identity::same_verified_output(expected, &actual_after)
+            || normalized(&final_path(&file)?)? != normalized(destination)?
+        {
+            return Err(io::Error::other(
+                "Published output could not be reverified; retain originals and review",
+            ));
+        }
+        if let Some(old) = old {
+            old.finish()?;
+        }
+        Ok(())
+    }
+
+    fn rename_no_replace(file: &File, destination: &Path) -> io::Result<()> {
         // FILE_RENAME_INFO is a variable-length C structure; u64 allocation
         // provides the structure's required pointer alignment on Windows.
         let destination_absolute = format!(
@@ -301,22 +375,8 @@ mod windows {
                 bytes as u32,
             ) == 0
             {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::AlreadyExists {
-                    *rejected_collision = true;
-                }
-                return Err(error);
+                return Err(io::Error::last_os_error());
             }
-        }
-        // The rename has committed. On any subsequent error, report uncertainty
-        // and leave the new name and original untouched for explicit review.
-        let actual_after = fingerprint(&file, &AtomicBool::new(false))?;
-        if !crate::source_identity::same_verified_output(expected, &actual_after)
-            || normalized(&final_path(&file)?)? != normalized(destination)?
-        {
-            return Err(io::Error::other(
-                "Published output could not be reverified; retain originals and review",
-            ));
         }
         Ok(())
     }

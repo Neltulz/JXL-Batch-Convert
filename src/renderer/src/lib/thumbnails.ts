@@ -15,12 +15,29 @@ export function validThumbnail(
     preview.height <= 192
   );
 }
-export async function requestThumbnail(fileId: string): Promise<ThumbnailPreview | null> {
+const pendingThumbnails = new Map<string, Promise<ThumbnailPreview | null>>();
+
+export function requestThumbnail(fileId: string): Promise<ThumbnailPreview | null> {
+  const pending = pendingThumbnails.get(fileId);
+  if (pending) return pending;
+  const request = loadThumbnail(fileId);
+  pendingThumbnails.set(fileId, request);
+  void request.then(() => {
+    if (pendingThumbnails.get(fileId) === request) pendingThumbnails.delete(fileId);
+  });
+  return request;
+}
+
+async function loadThumbnail(fileId: string): Promise<ThumbnailPreview | null> {
   try {
     const preview = await window.desktop.getThumbnail(fileId);
-    if (!validThumbnail(preview)) return null;
+    if (!validThumbnail(preview)) {
+      if (preview) console.warn('[JXL] Thumbnail response was invalid.', fileId);
+      return null;
+    }
     return preview;
-  } catch {
+  } catch (error) {
+    console.warn('[JXL] Thumbnail could not be generated.', fileId, error);
     return null;
   }
 }

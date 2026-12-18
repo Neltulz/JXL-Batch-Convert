@@ -86,14 +86,17 @@ fn retry_disappeared(mut scan: impl FnMut() -> io::Result<u64>) -> io::Result<u6
 pub fn acquire(root: &Path) -> io::Result<Admission> {
     let parent = LockedDirectory::open(root)?;
     let path = root.join(".jxl-preview-cache");
-    match fs::create_dir(&path) {
-        Ok(()) => (),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+    let created = match fs::create_dir(&path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
         Err(e) => return Err(e),
-    }
+    };
     // The trusted parent and the direct child stay identity-pinned for the
     // entire admission. Reparse points are rejected by LockedDirectory.
     let directory = LockedDirectory::open(&path)?;
+    if created {
+        crate::batch_staging::track_directory(&path, &directory)?;
+    }
     let lock_path: PathBuf = path.join(".iff-preview.lock");
     let lock = match OpenOptions::new()
         .read(true)
@@ -103,7 +106,11 @@ pub fn acquire(root: &Path) -> io::Result<Admission> {
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&lock_path)
     {
-        Ok(file) => file,
+        Ok(file) => {
+            let identity = crate::source_identity::fingerprint(&file, &std::sync::atomic::AtomicBool::new(false))?;
+            crate::batch_staging::track_file(&lock_path, &identity)?;
+            file
+        },
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => OpenOptions::new()
             .read(true)
             .share_mode(0)

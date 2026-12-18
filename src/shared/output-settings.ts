@@ -16,6 +16,13 @@ export function resetOutputPage(settings: Settings, page: OutputPage): Settings 
       return {
         ...settings,
         appendNames: defaults.appendNames,
+        filenameHdr: defaults.filenameHdr,
+        filenameMode: defaults.filenameMode,
+        filenameBitDepth: defaults.filenameBitDepth,
+        filenameColor: defaults.filenameColor,
+        filenameProgressive: defaults.filenameProgressive,
+        filenameNoise: defaults.filenameNoise,
+        stripFilenameBrackets: defaults.stripFilenameBrackets,
         outputPrefix: defaults.outputPrefix,
         outputSuffix: defaults.outputSuffix,
         existingAction: defaults.existingAction

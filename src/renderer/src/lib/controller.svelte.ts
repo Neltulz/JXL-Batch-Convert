@@ -1,3 +1,4 @@
+import { readClearSuccessful, saveClearSuccessful } from './preferences/clear-successful';
 import { defaultSettings } from '../../../shared/settings';
 import { cacheLogPanelWidth, readLogPanelWidth } from './preferences/log-panel';
 import type {
@@ -48,9 +49,12 @@ export class AppController {
   cancelling = $state(false);
   paused = $state(false);
   completed = $state(0);
+  staged = $state(0);
+  staging = $state(false);
   total = $state(0);
   summary = $state<BatchSummary | null>(null);
   originalReviews = $state<OriginalReview[]>([]);
+  sessionOriginalReviews = $state<Record<string, { review: OriginalReview; canMove: boolean }>>({});
   originalReviewOpen = $state(true);
   originalReviewBusy = $state(false);
   archivedQueues = $state<ArchivedQueue[]>([]);
@@ -60,6 +64,11 @@ export class AppController {
   recycleReviews = $state<RecycleReview[]>([]);
   error = $state('');
   scanning = $state(false);
+  clearSuccessful = $state(readClearSuccessful());
+  setClearSuccessful(value: boolean): void {
+    this.clearSuccessful = value;
+    saveClearSuccessful(value);
+  }
   recoverableQueue = $state<{
     pending: number;
     uncertain: number;
@@ -86,10 +95,12 @@ export class AppController {
       return await action();
     } catch (error) {
       this.error = error instanceof Error ? error.message : typeof error === 'string' && error.trim() ? error : 'Operation failed.';
+      console.error('[JXL] Operation failed:', error);
       return undefined;
     }
   }
   async initialize(): Promise<void> {
+    console.info('[JXL] Loading application state');
     await this.perform(async () => {
       const initial = await window.desktop.bootstrap();
       this.settings = {
@@ -106,6 +117,7 @@ export class AppController {
       this.recoverableQueue = initial.recoverableQueue ?? null;
       this.error = initial.info.warning ?? '';
       this.ready = true;
+      console.info('[JXL] Application ready');
       void this.refreshEncoderCapabilities();
     });
   }
@@ -176,6 +188,7 @@ export class AppController {
     if (next !== undefined) this.setZoom(next);
   }
   private async intake(action: () => Promise<IntakeResult>): Promise<void> {
+    if (this.scanning || this.running) return;
     this.scanning = true;
     try {
       await this.perform(async () => {
@@ -401,23 +414,49 @@ export class AppController {
     });
   }
   async start(failedOnly = false): Promise<void> {
+    if (this.scanning || this.running || this.originalReviewBusy) return;
+    const s = this.settings;
+    if (!['skip', 'rename-new', 'overwrite', 'rename-old'].includes(s.existingAction)) {
+      this.error = 'The saved output collision setting is unsupported. Choose a collision action before starting.';
+      return;
+    }
     const candidates = failedOnly
       ? this.files.filter((file) =>
           ['error', 'needs-review', 'reviewed'].includes(this.statuses[file.id])
         )
-      : this.remainingFiles;
+      : this.startableFiles;
     const files = candidates.filter((file) => this.results[file.id]?.reviewIssue !== 'output-uncertain');
     if (this.running) return;
     if (!files.length) {
       if (candidates.length) this.error = 'Inspect uncertain outputs and their retained journal before retrying.';
       return;
     }
+    if (s.preset === 'near-lossless' && s.compareNearLossless && files.some((file) => !/\.(?:png|jxl)$/i.test(file.path))) {
+      this.error = 'Comparing near lossless and lossless currently supports PNG and JXL inputs. Turn off the comparison for other formats.';
+      return;
+    }
+    if (s.noise && (s.mathMode !== 'vardct' || s.distance <= 0 || s.noiseIso <= 0)) {
+      this.error = 'Photon noise needs VarDCT, a distance above 0, and an ISO above 0.';
+      return;
+    }
+    if (s.noise && files.some((file) => !/\.(?:png|jpe?g|jpe|jfif)$/i.test(file.path))) {
+      this.error = 'Photon noise is currently supported for PNG and JPEG input only. Disable it or remove other formats.';
+      return;
+    }
     this.error = '';
+    this.sessionOriginalReviews = {};
     this.summary = null;
     this.completed = 0;
+    this.staged = 0;
+    this.staging = true;
     this.total = files.length;
     this.running = true;
     this.cancelling = false;
+    this.addLog('info', `Preparing batch: saving settings and checking ${files.length} files.`);
+    if (s.preset === 'near-lossless' && s.compareNearLossless) this.addLog('info', 'Each file will be encoded twice; the smaller near-lossless or pixel-lossless result will be kept.');
+    if (files.some((file) => /\.png$/i.test(file.path))) {
+      this.addLog('warning', 'PNG text and resolution metadata may not be preserved in the JXL. Protected-original settings apply.');
+    }
     try {
       await this.saveQueue;
       await window.desktop.startBatch({
@@ -427,8 +466,15 @@ export class AppController {
       });
     } catch (error) {
       this.running = false;
-      this.error = error instanceof Error ? error.message : 'Could not start conversion.';
+      this.error = error instanceof Error ? error.message : typeof error === 'string' && error.trim() ? error : 'Could not start conversion.';
+      this.addLog('error', `Batch could not start: ${this.error}`);
     }
+  }
+  get startableFiles(): InputFile[] {
+    const remaining = this.remainingFiles;
+    return remaining.length ? remaining : this.files.filter(
+      (file) => this.results[file.id]?.reviewIssue !== 'output-uncertain'
+    );
   }
   get remainingFiles(): InputFile[] {
     return this.files.filter(
@@ -530,7 +576,11 @@ export class AppController {
   }
   async cancel(): Promise<void> {
     this.cancelling = true;
-    await this.perform(() => window.desktop.cancelBatch());
+    try { await window.desktop.cancelBatch(); }
+    catch (error) {
+      this.cancelling = false;
+      this.error = error instanceof Error ? error.message : typeof error === 'string' && error.trim() ? error : 'Could not stop conversion.';
+    }
   }
   async togglePause(): Promise<void> {
     await this.perform(() => window.desktop.setBatchPaused(!this.paused));
@@ -551,6 +601,14 @@ export class AppController {
       this.originalReviewBusy = false;
     }
   }
+  dismissSessionOriginalReview(id: string): void {
+    delete this.sessionOriginalReviews[id];
+  }
+  async dismissAllOriginalReviews(): Promise<void> {
+    if (this.originalReviewBusy) return;
+    await this.dismissOriginalReviews(this.originalReviews.map((entry) => entry.id));
+    this.sessionOriginalReviews = {};
+  }
   async retryOriginal(id: string): Promise<void> {
     await this.perform(async () => {
       const updated = await window.desktop.retryOriginal(id);
@@ -564,13 +622,25 @@ export class AppController {
     id: string,
     action: 'move' | 'archive' | 'recycle' | 'delete'
   ): Promise<void> {
-    await this.perform(async () => {
-      const updated = await window.desktop.reviewOriginal(id, action);
-      this.originalReviews = this.originalReviews.map((entry) =>
-        entry.id === id ? updated : entry
-      );
-      this.applyOriginalLocation(updated);
-    });
+    if (this.running || this.originalReviewBusy) return;
+    this.originalReviewBusy = true;
+    try {
+      await this.perform(async () => {
+        const updated = await window.desktop.reviewOriginal(id, action);
+        if (this.sessionOriginalReviews[id]) {
+          this.sessionOriginalReviews[id] = { review: updated, canMove: false };
+          const result = this.results[updated.fileId];
+          if (result) this.results[updated.fileId] = { ...result, original: updated };
+        } else {
+          this.originalReviews = this.originalReviews.map((entry) =>
+            entry.id === id ? updated : entry
+          );
+          this.applyOriginalLocation(updated);
+        }
+      });
+    } finally {
+      this.originalReviewBusy = false;
+    }
   }
   private applyOriginalLocation(review: OriginalReview): void {
     const updated = (result: ConversionResult): ConversionResult =>
@@ -733,6 +803,11 @@ export class AppController {
       delete file.exrSelection;
       return;
     }
+    if (event.type === 'preparing') {
+      this.addLog('info', event.completed === 0
+        ? `Checking source files and planning output paths (${event.total} files).`
+        : `Checked ${event.completed} of ${event.total} source files.`);
+    }
     if (event.type === 'started') {
       this.total = event.total;
       this.addLog('info', `Started batch: ${event.total} files.`);
@@ -753,7 +828,7 @@ export class AppController {
         };
       this.addLog(
         event.status,
-        `${event.name}: ${event.message}${event.outputPath && (event.status === 'success' || event.reviewIssue === 'output-uncertain') ? `\n${event.outputPath}` : ''}`
+        `${event.name}: ${event.message}${event.sourcePath ? `\nSource: ${event.sourcePath}` : ''}${event.outputPath ? `\nOutput: ${event.outputPath}` : ''}`
       );
       if (event.original) {
         this.addLog(
@@ -773,16 +848,45 @@ export class AppController {
         ).values()
       ];
     }
+    if (event.type === 'original-action-result') {
+      const result = this.results[event.fileId];
+      this.addLog(event.status === 'blocked' ? 'warning' : 'info', `${result?.name ?? event.sourcePath}: ${event.message}`);
+      if (result?.status !== 'success' || !result.outputPath) return;
+      const review: OriginalReview = {
+        id: event.fileId,
+        fileId: event.fileId,
+        sourcePath: event.sourcePath,
+        outputPath: result.outputPath,
+        destinationPath: event.destinationPath,
+        stagingPath: event.stagingPath,
+        status: event.status,
+        message: event.message,
+        reasons: []
+      };
+      this.results[event.fileId] = { ...result, original: review };
+      this.sessionOriginalReviews[event.fileId] = { review, canMove: event.canMove };
+      this.originalReviewOpen = true;
+    }
     if (event.type === 'progress') {
       this.completed = event.completed;
       this.total = event.total;
     }
+    if (event.type === 'staging') {
+      this.staged = event.completed;
+      this.total = event.total;
+      this.staging = event.completed < event.total;
+    }
     if (event.type === 'pause-state') this.paused = event.paused;
     if (event.type === 'finished') {
       this.running = false;
+      this.staging = false;
       this.cancelling = false;
       this.paused = false;
       this.summary = event.summary;
+      if (this.clearSuccessful) {
+        this.files = this.files.filter((file) => this.statuses[file.id] !== 'success');
+        if (!this.files.some((file) => file.id === this.selectedId)) this.selectedId = '';
+      }
       void window.desktop
         .bootstrap()
         .then((initial) => {

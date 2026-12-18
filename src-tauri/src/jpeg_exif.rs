@@ -15,6 +15,16 @@ fn invalid() -> io::Error {
     )
 }
 pub fn inspect(app1: &[u8]) -> io::Result<ExifOrientation> {
+    inspect_inner(app1, false)
+}
+
+/// Allow additional EXIF directories only when the caller retains the source
+/// and verifies the complete EXIF payload on the converted output.
+pub(crate) fn inspect_with_retained_source(app1: &[u8]) -> io::Result<ExifOrientation> {
+    inspect_inner(app1, true)
+}
+
+fn inspect_inner(app1: &[u8], allow_chained: bool) -> io::Result<ExifOrientation> {
     if app1.len() > 65533 || !app1.starts_with(b"Exif\0\0") {
         return Err(invalid());
     }
@@ -63,11 +73,16 @@ pub fn inspect(app1: &[u8]) -> io::Result<ExifOrientation> {
     let next = entries
         .checked_add(count.checked_mul(12).ok_or_else(invalid)?)
         .ok_or_else(invalid)?;
-    if read32(next)? != 0 {
+    let next_ifd = read32(next)? as usize;
+    let chained = next_ifd != 0;
+    if chained && !allow_chained {
+        return Err(invalid());
+    }
+    if chained && (next_ifd < 8 || next_ifd >= t.len()) {
         return Err(invalid());
     }
     let mut orientation = None;
-    let mut orientation_only = true;
+    let mut orientation_only = !chained;
     let mut normalized = t.to_vec();
     for index in 0..count {
         let entry = entries + index * 12;

@@ -15,8 +15,10 @@
   import ElectronHistoryPreview from './components/files/ElectronHistoryPreview.svelte';
   import { backendMigrationComplete } from './lib/migration-status';
   onMount(() => {
+    const zoomError = () => { model.error = 'The saved zoom could not be applied. Other settings are available.'; };
+    window.addEventListener('jxl-zoom-error', zoomError);
     void getVersion().then((version) => { model.info = { ...model.info, version }; }).catch(() => {});
-    if (!backendMigrationComplete) { if (!model.ready) void model.initializeReadOnly(); return; }
+    if (!backendMigrationComplete) { if (!model.ready) void model.initializeReadOnly(); return () => window.removeEventListener('jxl-zoom-error', zoomError); }
     const conversionEvents = createConversionEventBatcher((event) => model.handleConversion(event));
     const unsubscribe = window.desktop.onConversion((event) => conversionEvents.push(event));
     void initializeAppModel();
@@ -29,6 +31,7 @@
       unsubscribe();
       conversionEvents.dispose();
       unbindZoom();
+      window.removeEventListener('jxl-zoom-error', zoomError);
     };
   });
   $effect(() => {
@@ -79,7 +82,9 @@
               ? 'Stopping active jobs…'
               : model.paused
                 ? 'Paused after active jobs finish'
-                : `Converting ${model.completed} / ${model.total}`
+                : model.staging
+                  ? `Converting ${model.staged} / ${model.total}`
+                  : `Moving outputs ${model.completed} / ${model.total}`
             : 'Ready'}
       </span><small use:noLagTooltip={model.settings.cjxlPath}>
         JPEG XL · high-bit-depth HDR support
@@ -100,7 +105,7 @@
       {/if}
     </div>
     {#if model.running}<div class="conversion-progress">
-        <ProgressBar value={model.completed} max={model.total} label="Conversion progress" />
+        <ProgressBar value={model.staging ? model.staged : model.completed} max={model.total} label={model.staging ? 'Conversion progress' : 'Output publication progress'} />
       </div>
       <Button disabled={model.cancelling} onclick={() => model.togglePause()}>
         {model.paused ? 'Resume' : 'Pause after active jobs'}
@@ -116,10 +121,10 @@
     {:else}<Button
         variant="primary"
         class="start-conversion"
-        disabled={!model.ready || !model.remainingFiles.length || !model.info.encoderExists}
+        disabled={!model.ready || model.scanning || model.originalReviewBusy || !model.startableFiles.length || !model.info.encoderExists}
         onclick={() => model.start()}
       >
-        Start conversion <span>({model.remainingFiles.length} files)</span>
+        Start conversion <span>({model.startableFiles.length} files)</span>
       </Button>{/if}
   </footer>
 </div>

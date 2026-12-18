@@ -14,6 +14,10 @@ use std::{
 // This is naming evidence only. The independently isolated TIFF decoder later
 // validates every tag and checks the same identity before any publication.
 pub(crate) fn tiff_source_depth(path: &Path) -> Option<u8> {
+    tiff_naming_properties(path).map(|(depth, _)| depth)
+}
+
+fn tiff_naming_properties(path: &Path) -> Option<(u8, bool)> {
     let mut f = std::fs::File::open(path).ok()?;
     let mut h = [0u8; 8];
     f.read_exact(&mut h).ok()?;
@@ -43,28 +47,32 @@ pub(crate) fn tiff_source_depth(path: &Path) -> Option<u8> {
     if count > 256 {
         return None;
     }
+    let mut bits = None;
+    let mut has_icc = false;
     for _ in 0..count {
         let mut e = [0; 12];
         f.read_exact(&mut e).ok()?;
-        if u16v(&e[..2]) != 258 {
-            continue;
+        match u16v(&e[..2]) {
+            258 => {
+                let samples = u32v(&e[4..8]) as usize;
+                if bits.is_some() || u16v(&e[2..4]) != 3 || !(3..=4).contains(&samples) {
+                    return None;
+                }
+                bits = Some((u32v(&e[8..12]), samples));
+            }
+            34675 => has_icc = true,
+            _ => (),
         }
-        let count = u32v(&e[4..8]);
-        if u16v(&e[2..4]) != 3 || !(3..=4).contains(&count) {
-            return None;
-        }
-        f.seek(SeekFrom::Start(u32v(&e[8..12]) as u64)).ok()?;
-        let mut data = [0u8; 8];
-        f.read_exact(&mut data[..count as usize * 2]).ok()?;
-        let depth = u16v(&data[..2]);
-        if !matches!(depth, 8 | 16)
-            || (0..count as usize).any(|i| u16v(&data[i * 2..i * 2 + 2]) != depth)
-        {
-            return None;
-        }
-        return Some(depth as u8);
     }
-    None
+    let (offset, samples) = bits?;
+    f.seek(SeekFrom::Start(offset as u64)).ok()?;
+    let mut data = [0u8; 8];
+    f.read_exact(&mut data[..samples * 2]).ok()?;
+    let depth = u16v(&data[..2]);
+    if !matches!(depth, 8 | 16) || data[..samples * 2].chunks_exact(2).any(|sample| u16v(sample) != depth) {
+        return None;
+    }
+    Some((depth as u8, has_icc))
 }
 
 fn png_source_depth(path: &Path) -> Option<u8> {
@@ -85,42 +93,27 @@ fn png_source_depth(path: &Path) -> Option<u8> {
 
 /// Only classify simple PNGs whose color metadata is absent; full validation
 /// and source identity checks are repeated before any publication.
-fn png_is_untagged(path: &Path) -> bool {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
+fn png_color_label(path: &Path, assume: bool) -> Option<&'static str> {
+    let mut file = std::fs::File::open(path).ok()?;
     let mut signature = [0u8; 8];
-    if file.read_exact(&mut signature).is_err() || &signature != b"\x89PNG\r\n\x1a\n" {
-        return false;
-    }
-    for _ in 0..8 {
+    file.read_exact(&mut signature).ok()?;
+    if &signature != b"\x89PNG\r\n\x1a\n" { return None; }
+    let mut srgb = false;
+    for _ in 0..64 {
         let mut header = [0u8; 8];
-        if file.read_exact(&mut header).is_err() {
-            return false;
+        file.read_exact(&mut header).ok()?;
+        let len = u32::from_be_bytes(header[..4].try_into().ok()?) as u64;
+        match &header[4..] {
+            b"IDAT" => return if srgb { Some("sRGB") } else if assume { Some("sRGB-assumed") } else { None },
+            b"sRGB" if len == 1 && !srgb => srgb = true,
+            b"IHDR" if len == 13 => (), b"PLTE" if len <= 768 => (),
+            b"tRNS" if len <= 256 => (), b"pHYs" if len == 9 => (),
+            b"tEXt" | b"zTXt" | b"iTXt" if len <= 64 * 1024 * 1024 => (),
+            _ => return None,
         }
-        let len = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
-        let name = &header[4..];
-        if name == b"IDAT" {
-            return true;
-        }
-        if name == b"sRGB" {
-            return false;
-        }
-        let allowed = match name {
-            b"IHDR" => len == 13,
-            b"PLTE" => len <= 768,
-            b"tRNS" => len <= 256,
-            _ => false,
-        };
-        if !allowed {
-            return false;
-        }
-        let mut bytes = vec![0u8; len + 4];
-        if file.read_exact(&mut bytes).is_err() {
-            return false;
-        }
+        file.seek(SeekFrom::Current(i64::try_from(len + 4).ok()?)).ok()?;
     }
-    false
+    None
 }
 
 pub fn base(
@@ -235,7 +228,7 @@ pub(crate) fn base_with_review_and_avif_depth(
             effort: per_file.and_then(|o| o.effort),
             output_bit_depth: if straight {
                 Some(Some(16))
-            } else if matches!(extension.as_str(), "tga" | "bmp" | "gif")
+            } else if matches!(extension.as_str(), "tga" | "icb" | "vda" | "vst" | "bmp" | "gif")
                 && override_depth.is_none()
                 && v["outputBitDepth"] == "auto"
             {
@@ -263,6 +256,13 @@ pub(crate) fn base_with_review_and_avif_depth(
         prefix: string("outputPrefix")?,
         suffix: string("outputSuffix")?,
         append_names: boolval("appendNames")?,
+        filename_hdr: boolval("filenameHdr")?,
+        filename_mode: boolval("filenameMode")?,
+        filename_bit_depth: boolval("filenameBitDepth")?,
+        filename_color: boolval("filenameColor")?,
+        filename_progressive: boolval("filenameProgressive")?,
+        filename_noise: boolval("filenameNoise")?,
+        strip_filename_brackets: boolval("stripFilenameBrackets")?,
         output_bit_depth: depth(&v["outputBitDepth"])?,
         distance: v["distance"]
             .as_f64()
@@ -273,6 +273,7 @@ pub(crate) fn base_with_review_and_avif_depth(
             .ok_or_else(|| io::Error::other("Invalid effort"))?,
         force_vardct: boolval("forceVardct")?,
         progressive: boolval("progressive")?,
+        preserves_transparency: boolval("keepInvisible")? && v["alphaDistance"].as_f64() == Some(0.0),
         noise: boolval("noise")?,
         noise_iso: v["noiseIso"]
             .as_f64()
@@ -297,6 +298,8 @@ pub(crate) fn base_with_review_and_avif_depth(
                 Some(16)
             } else if extension == "exr" {
                 None
+            } else if crate::still_format::coder(&extension).is_some() {
+                None // Decoder determines precision after output planning.
             } else if extension == "png" {
                 png_source_depth(source)
             } else if extension == "avif" {
@@ -311,20 +314,31 @@ pub(crate) fn base_with_review_and_avif_depth(
     )
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let mut labels = Vec::new();
-    if extension == "png" && v["assumeUntaggedSrgb"] == true && png_is_untagged(source) {
+    if settings.append_names && settings.filename_color && extension == "png" {
+        if let Some(label) = png_color_label(source, v["assumeUntaggedSrgb"] == true) {
+            labels.push(label);
+        }
+    }
+    if settings.append_names && settings.filename_color && matches!(extension.as_str(), "tga" | "icb" | "vda" | "vst" | "bmp" | "gif") && v["assumeUntaggedSrgb"] == true {
         labels.push("sRGB-assumed");
     }
-    if matches!(extension.as_str(), "tga" | "bmp" | "gif") && v["assumeUntaggedSrgb"] == true {
-        labels.push("sRGB-assumed");
+    if settings.append_names && settings.filename_color && matches!(extension.as_str(), "tif" | "tiff") {
+        match tiff_naming_properties(source) {
+            Some((_, true)) => labels.push("ICC"),
+            Some((_, false)) if v["assumeUntaggedSrgb"] == true => labels.push("sRGB-assumed"),
+            _ => (),
+        }
     }
-    if matches!(extension.as_str(), "tif" | "tiff") && v["assumeUntaggedSrgb"] == true {
-        labels.push("sRGB-assumed");
-    }
-    if extension == "exr"
+    if settings.append_names && settings.filename_color && extension == "exr"
         && (matches!(color, Some(Color::LinearSrgb))
             || color.is_none() && v["exrAssumeSrgb"] == true)
     {
         labels.push("LsRGB");
+    }
+    if settings.append_names && settings.filename_color
+        && matches!(extension.as_str(), "jpg" | "jpeg" | "jpe" | "jfif")
+        && settings.force_vardct && v["assumeUntaggedSrgb"] == true {
+        labels.push("sRGB-assumed");
     }
     if straight {
         labels.push("alpha-straight");
@@ -345,6 +359,22 @@ pub(crate) fn base_with_review_and_avif_depth(
     }
     Ok(output)
 }
+/// Plan the independently encoded pixel-lossless candidate.
+pub(crate) fn pixel_lossless_base(source: &Path, global: &Settings, per_file: Option<&EncodingOverride>, relative: &Path) -> io::Result<PathBuf> {
+    let mut value = serde_json::to_value(global).map_err(io::Error::other)?;
+    value["distance"] = 0.into(); value["mathMode"] = "modular".into(); value["noise"] = false.into();
+    value["outputBitDepth"] = "auto".into();
+    value["alphaDistance"] = 0.into();
+    value["keepInvisible"] = true.into();
+    let actual = Settings::parse(value).map_err(io::Error::other)?;
+    let mut override_value = per_file.cloned();
+    if let Some(override_value) = override_value.as_mut() {
+        override_value.distance = Some(0.0);
+        override_value.output_bit_depth = None;
+    }
+    base_with_relative(source, &actual, override_value.as_ref(), relative)
+}
+
 /// Build the filename for the actual cjxl lossless-JPEG transcode settings.
 /// The encoder path uses its default effort 7, independent of pixel settings.
 pub(crate) fn jpeg_fallback_base(

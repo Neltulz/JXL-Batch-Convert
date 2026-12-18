@@ -1,6 +1,6 @@
 //! Isolated, bounded TIFF sample decoder. No source mutations or IPC.
-//! Only simple unprofiled single-page classic TIFF RGB with an explicit sRGB
-//! assumption; unassociated alpha is supported. Parent enforces a process cap.
+//! Single-page classic TIFF RGB with unassociated alpha and optional RGB ICC.
+//! The parent enforces a process cap and verifies the output independently.
 use std::{
     collections::HashSet,
     env,
@@ -15,10 +15,27 @@ use tiff::{
 };
 const MAX_FILE: u64 = 64 * 1024 * 1024;
 const MAX_PIXELS: usize = 16 * 1024 * 1024;
+const MAX_TAG_BYTES: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct Tags<'a> {
+    icc: Option<&'a [u8]>,
+    ancillary: bool,
+}
+
+struct Image<'a> {
+    width: u32,
+    height: u32,
+    depth: u8,
+    alpha: bool,
+    pixels: Vec<u8>,
+    tags: Tags<'a>,
+}
+
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Unsupported or invalid TIFF")
 }
-fn validate_ifd(data: &[u8]) -> io::Result<()> {
+fn validate_ifd(data: &[u8]) -> io::Result<Tags<'_>> {
     if data.len() < 8 {
         return Err(invalid());
     }
@@ -70,6 +87,8 @@ fn validate_ifd(data: &[u8]) -> io::Result<()> {
         return Err(invalid());
     }
     let mut seen = HashSet::new();
+    let mut tags = Tags::default();
+    let mut has_non_srgb_chromaticities = false;
     for i in 0..count {
         let p = first + i * 12;
         let tag = u16at(p)?;
@@ -77,10 +96,13 @@ fn validate_ifd(data: &[u8]) -> io::Result<()> {
         let n = u32at(p + 4)? as usize;
         if !matches!(
             tag,
-            256 | 257
+            254 | 255
+                | 256
+                | 257
                 | 258
                 | 259
                 | 262
+                | 266
                 | 273
                 | 274
                 | 277
@@ -90,9 +112,13 @@ fn validate_ifd(data: &[u8]) -> io::Result<()> {
                 | 283
                 | 284
                 | 296
+                | 297
                 | 317
+                | 318
+                | 319
                 | 338
                 | 339
+                | 270..=272 | 285 | 305 | 306 | 315 | 316 | 33432 | 700 | 34675
         ) || !seen.insert(tag)
         {
             return Err(invalid());
@@ -106,22 +132,72 @@ fn validate_ifd(data: &[u8]) -> io::Result<()> {
         };
         let size = n
             .checked_mul(unit)
-            .filter(|x| *x <= 1024 * 1024)
+            .filter(|x| (1..=MAX_TAG_BYTES).contains(x))
             .ok_or_else(invalid)?;
-        if size > 4 {
-            let off = u32at(p + 8)? as usize;
-            if off < 8 || off.checked_add(size).filter(|x| *x <= data.len()).is_none() {
+        let value_at = if size > 4 {
+            let value_at = u32at(p + 8)? as usize;
+            if value_at < 8 {
                 return Err(invalid());
             }
+            value_at
+        } else {
+            p + 8
+        };
+        let value = data
+            .get(value_at..value_at.checked_add(size).ok_or_else(invalid)?)
+            .ok_or_else(invalid)?;
+        match tag {
+            // Full-resolution primary image only. SubIFDs and any second IFD
+            // are rejected separately.
+            254 if ty != 4 || n != 1 || u32at(value_at)? != 0 => return Err(invalid()),
+            255 if ty != 3 || n != 1 || u16at(value_at)? != 1 => return Err(invalid()),
+            266 if ty != 3 || n != 1 || u16at(value_at)? != 1 => return Err(invalid()),
+            297 if ty != 3 || n != 2 || u16at(value_at)? != 0 || u16at(value_at + 2)? != 1 => {
+                return Err(invalid());
+            }
+            318 | 319 => {
+                let standard: &[f64] = if tag == 318 {
+                    &[0.3127, 0.3290]
+                } else {
+                    &[0.64, 0.33, 0.30, 0.60, 0.15, 0.06]
+                };
+                if ty != 5 || n != standard.len() {
+                    return Err(invalid());
+                }
+                for (i, expected) in standard.iter().enumerate() {
+                    let numerator = u32at(value_at + i * 8)?;
+                    let denominator = u32at(value_at + i * 8 + 4)?;
+                    if denominator == 0 || numerator > denominator {
+                        return Err(invalid());
+                    }
+                    has_non_srgb_chromaticities |=
+                        (f64::from(numerator) / f64::from(denominator) - expected).abs() > 0.0001;
+                }
+            }
+            270..=272 | 285 | 305 | 306 | 315 | 316 | 33432 if ty == 2 => tags.ancillary = true,
+            700 if matches!(ty, 1 | 7) => tags.ancillary = true,
+            270..=272 | 285 | 305 | 306 | 315 | 316 | 33432 | 700 => return Err(invalid()),
+            34675 if matches!(ty, 1 | 7) && size >= 132 => tags.icc = Some(value),
+            34675 => return Err(invalid()),
+            _ => (),
         }
     }
-    Ok(())
+    if tags.icc.is_none() && has_non_srgb_chromaticities {
+        return Err(invalid());
+    }
+    Ok(tags)
 }
-fn decode(data: &[u8]) -> io::Result<(u32, u32, u8, bool, Vec<u8>)> {
-    validate_ifd(data)?;
+fn decode(data: &[u8], assume_srgb: bool) -> io::Result<Image<'_>> {
+    let tags = validate_ifd(data)?;
+    if tags.icc.is_none() && !assume_srgb {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "TIFF without an ICC profile requires the sRGB assumption",
+        ));
+    }
     let mut limits = Limits::default();
     limits.decoding_buffer_size = MAX_PIXELS;
-    limits.ifd_value_size = 1024 * 1024;
+    limits.ifd_value_size = MAX_TAG_BYTES;
     limits.intermediate_buffer_size = 64 * 1024 * 1024;
     let mut decoder = Decoder::new(Cursor::new(data))
         .map_err(|_| invalid())?
@@ -187,13 +263,27 @@ fn decode(data: &[u8]) -> io::Result<(u32, u32, u8, bool, Vec<u8>)> {
     if bytes.len() != size {
         return Err(invalid());
     }
-    Ok((width, height, depth, alpha, bytes))
+    Ok(Image {
+        width,
+        height,
+        depth,
+        alpha,
+        pixels: bytes,
+        tags,
+    })
 }
 fn run() -> io::Result<()> {
     let args: Vec<_> = env::args_os().collect();
-    if args.len() != 3 || args[2] != "--assume-srgb" || !Path::new(&args[1]).is_absolute() {
+    if args.len() != 3 || !Path::new(&args[1]).is_absolute() {
         return Err(invalid());
     }
+    let assume_srgb = if args[2] == "--assume-srgb" {
+        true
+    } else if args[2] == "--require-icc" {
+        false
+    } else {
+        return Err(invalid());
+    };
     let file = File::open(&args[1])?;
     if file.metadata()?.len() > MAX_FILE {
         return Err(invalid());
@@ -203,14 +293,29 @@ fn run() -> io::Result<()> {
     if data.len() as u64 > MAX_FILE {
         return Err(invalid());
     }
-    let (width, height, depth, alpha, pixels) = decode(&data)?;
-    io::stdout().lock().write_all(&pixels)?;
-    eprintln!("{{\"width\":{width},\"height\":{height},\"depth\":{depth},\"alpha\":{alpha}}}");
+    let Image {
+        width,
+        height,
+        depth,
+        alpha,
+        pixels,
+        tags,
+    } = decode(&data, assume_srgb)?;
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(&pixels)?;
+    let profile = tags.icc.unwrap_or_default();
+    stdout.write_all(profile)?;
+    let (profile_bytes, ancillary) = (profile.len(), tags.ancillary);
+    eprintln!("{{\"width\":{width},\"height\":{height},\"depth\":{depth},\"alpha\":{alpha},\"profile_bytes\":{profile_bytes},\"ancillary\":{ancillary}}}");
     Ok(())
 }
 fn main() {
-    if run().is_err() {
-        eprintln!("Unsupported or invalid TIFF");
+    if let Err(error) = run() {
+        if error.kind() == io::ErrorKind::InvalidInput {
+            eprintln!("TIFF without an ICC profile requires the sRGB assumption");
+        } else {
+            eprintln!("Unsupported or invalid TIFF");
+        }
         std::process::exit(1);
     }
 }
@@ -227,6 +332,7 @@ mod tests {
         orientation: Option<u16>,
         profile: bool,
         pages: bool,
+        ancillary: bool,
     ) -> Vec<u8> {
         let mut data = Vec::new();
         {
@@ -243,6 +349,12 @@ mod tests {
                     image
                         .encoder()
                         .write_tag(Tag::IccProfile, &[1u8, 2, 3][..])
+                        .unwrap();
+                }
+                if ancillary {
+                    image
+                        .encoder()
+                        .write_tag(Tag::Software, "TIFF fixture")
                         .unwrap();
                 }
                 let pixels: Vec<u8> = if alpha.is_some() {
@@ -276,9 +388,12 @@ mod tests {
     fn decodes_exact_rgb_and_straight_rgba_samples_in_both_depths() {
         for depth in [8, 16] {
             for alpha in [None, Some(ExtraSamples::UnassociatedAlpha)] {
-                let bytes = fixture(depth, alpha, None, false, false);
-                let (w, h, d, a, pixels) = decode(&bytes).unwrap();
-                assert_eq!((w, h, d, a), (2, 1, depth, alpha.is_some()));
+                let bytes = fixture(depth, alpha, None, false, false, false);
+                let image = decode(&bytes, true).unwrap();
+                assert_eq!(
+                    (image.width, image.height, image.depth, image.alpha),
+                    (2, 1, depth, alpha.is_some())
+                );
                 let expected = if depth == 8 {
                     if alpha.is_some() {
                         vec![10, 20, 30, 40, 50, 60, 70, 80]
@@ -293,25 +408,35 @@ mod tests {
                     };
                     words.into_iter().flat_map(u16::to_be_bytes).collect()
                 };
-                assert_eq!(pixels, expected);
+                assert_eq!(image.pixels, expected);
             }
         }
     }
     #[test]
-    fn rejects_associated_alpha_orientation_profiles_pages_and_corruption() {
-        assert!(decode(&fixture(
-            8,
-            Some(ExtraSamples::AssociatedAlpha),
-            None,
-            false,
-            false
-        ))
+    fn accepts_descriptive_metadata_and_requires_color_evidence() {
+        let data = fixture(8, None, None, false, false, true);
+        assert!(decode(&data, true).unwrap().tags.ancillary);
+        assert!(decode(&data, false).is_err());
+    }
+    #[test]
+    fn rejects_associated_alpha_orientation_invalid_profiles_pages_and_corruption() {
+        assert!(decode(
+            &fixture(
+                8,
+                Some(ExtraSamples::AssociatedAlpha),
+                None,
+                false,
+                false,
+                false,
+            ),
+            true
+        )
         .is_err());
-        assert!(decode(&fixture(8, None, Some(6), false, false)).is_err());
-        assert!(decode(&fixture(8, None, None, true, false)).is_err());
-        assert!(decode(&fixture(8, None, None, false, true)).is_err());
-        let mut invalid = fixture(8, None, None, false, false);
+        assert!(decode(&fixture(8, None, Some(6), false, false, false), true).is_err());
+        assert!(decode(&fixture(8, None, None, true, false, false), true).is_err());
+        assert!(decode(&fixture(8, None, None, false, true, true), true).is_err());
+        let mut invalid = fixture(8, None, None, false, false, false);
         invalid.truncate(invalid.len() / 2);
-        assert!(decode(&invalid).is_err());
+        assert!(decode(&invalid, true).is_err());
     }
 }

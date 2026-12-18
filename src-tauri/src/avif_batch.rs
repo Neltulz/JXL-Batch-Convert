@@ -26,7 +26,7 @@ pub struct AvifJob {
     pub decoder: PathBuf,
     pub planned_source_depth: Option<u8>,
 }
-pub fn execute(
+pub async fn execute(
     job: AvifJob,
     control: &BatchControl,
     cancel: &AtomicBool,
@@ -44,7 +44,7 @@ pub fn execute(
         .and_then(|s| s.to_str())
         .unwrap_or("source")
         .to_owned();
-    match job.destination.try_exists() {
+    match crate::output_collision::should_skip(&job.destination) {
         Ok(true) => {
             return Outcome::Skipped {
                 value: None,
@@ -74,7 +74,7 @@ pub fn execute(
         timeout,
         cancel,
         timestamps,
-    );
+    ).await;
     if result
         .as_ref()
         .err()

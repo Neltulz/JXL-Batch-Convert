@@ -406,6 +406,8 @@ mod tests {
         let id = value["files"][0]["id"].as_str().unwrap();
         let mut settings =
             serde_json::to_value(crate::settings::Settings::defaults("", 4)).unwrap();
+        settings["protectedOriginalAction"] = "archive".into();
+        settings["protectOriginals"] = true.into();
         settings["archiveThumbnail"] = false.into();
         let tool = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -497,6 +499,7 @@ mod tests {
         let id = value["files"][0]["id"].as_str().unwrap();
         let mut settings =
             serde_json::to_value(crate::settings::Settings::defaults("", 4)).unwrap();
+        settings["protectedOriginalAction"] = "archive".into();
         settings["archiveThumbnail"] = false.into();
         settings["archivePreset"] = "fast".into();
         settings["archiveThreads"] = 1.into();

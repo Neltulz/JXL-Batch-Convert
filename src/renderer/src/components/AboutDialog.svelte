@@ -8,7 +8,7 @@
 
 <Dialog open title={`${info.title} v${info.version}`} bind:element={dialog} {onclose}>
   <p>By Neil V. Moore</p>
-  <p>JPEG XL conversion using libjxl.<br />Built with Electron, Svelte, and TypeScript.</p>
+  <p>JPEG XL conversion using libjxl.<br />Built with Tauri, Rust, Svelte, and TypeScript.</p>
   {#snippet footer()}<Button onclick={() => dialog?.close()}>Close</Button>{/snippet}
 </Dialog>
 

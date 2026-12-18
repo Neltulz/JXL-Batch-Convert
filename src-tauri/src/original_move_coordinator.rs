@@ -123,6 +123,82 @@ impl MoveRuntime {
     pub fn delete_review_inventory(&self) -> io::Result<Vec<crate::delete_review::DeleteReview>> {
         crate::delete_review::enumerate(&self.journal)
     }
+    pub async fn move_protected(
+        &self,
+        file_id: &str,
+        receipt: &CommitReceipt,
+        policy: &crate::original_auto_move::AutomaticMovePolicy,
+        cancel: &AtomicBool,
+        notice: &Sender<MoveNotice>,
+    ) -> io::Result<Option<PathBuf>> {
+        let destination = policy.protected_destination(receipt.source_path())?;
+        let Some(eligibility) = crate::original_eligibility::assess_protected_move(
+            receipt,
+            &destination,
+            policy.keep_if_not_smaller,
+            cancel,
+        )?
+        else {
+            return Ok(None);
+        };
+        let _folders =
+            crate::original_auto_move::prepare_subfolder(receipt.source_path(), &destination)?;
+        // Avoid invalidating an unchanged catalog entry on an obvious collision.
+        // The handle rename still enforces no replacement if a file appears later.
+        if destination.try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Protected destination already exists",
+            ));
+        }
+        self.move_original(file_id, receipt, eligibility, &destination, cancel, notice)
+            .await?;
+        Ok(Some(destination))
+    }
+
+    pub async fn recycle_verified(
+        &self,
+        file_id: &str,
+        verified: &crate::original_protection_evidence::AutomaticReceipt,
+        bundled_decoder: &Path,
+        keep_if_not_smaller: bool,
+        cancel: &AtomicBool,
+        notice: &Sender<MoveNotice>,
+    ) -> io::Result<Option<PathBuf>> {
+        let Some(eligibility) = crate::original_eligibility::assess_automatic_recycle(
+            verified,
+            keep_if_not_smaller,
+            cancel,
+        )?
+        else {
+            return Ok(None);
+        };
+        let receipt = verified.commit();
+        let parent = receipt
+            .source_path()
+            .parent()
+            .ok_or_else(|| io::Error::other("Source folder unavailable"))?;
+        let helper = bundled_decoder.with_file_name("remove-original.exe");
+        if !helper.is_absolute() || !helper.is_file() {
+            return Err(io::Error::other("Bundled Recycle Bin helper unavailable"));
+        }
+        crate::recycle_native_protocol::recycle_coordinated(
+            eligibility,
+            receipt,
+            parent,
+            &self.journal,
+            &helper,
+            cancel,
+            &self.coordinator,
+            &self.catalog,
+            &self.thumbnails,
+            file_id,
+            notice,
+        )
+        .await
+        .map(Some)
+    }
+
     pub async fn move_original(
         &self,
         file_id: &str,
@@ -472,6 +548,90 @@ mod tests {
             crate::batch_adapter::BatchAdapter::new(Arc::new(catalog.catalog_view()), paths);
         MoveRuntime::from_batch_adapter(&adapter, ThumbnailState::default())
     }
+    #[test]
+    fn protected_move_respects_custom_names_cancellation_and_collisions() {
+        let (root, catalog, id, receipt) = fixture();
+        let runtime = runtime_for(&root, &catalog);
+        let (send, _) = mpsc::channel();
+        let mut settings =
+            serde_json::to_value(crate::settings::Settings::defaults("", 4)).unwrap();
+        settings["protectedOriginalAction"] = "move".into();
+        settings["protectedOriginalDestination"] = "custom".into();
+        settings["protectedCustomSubfolder"] = "protected".into();
+        settings["originalPrefix"] = "pre-".into();
+        settings["originalSuffix"] = "-copy".into();
+        settings["keepOriginalIfNotSmaller"] = false.into();
+        let policy = crate::original_auto_move::AutomaticMovePolicy::from_settings(
+            &crate::settings::Settings::parse(settings.clone()).unwrap(),
+        )
+        .unwrap();
+        let dest = root.join("protected/pre-source-copy.png");
+        let run = |cancel: bool| {
+            tauri::async_runtime::block_on(runtime.move_protected(
+                &id,
+                &receipt,
+                &policy,
+                &AtomicBool::new(cancel),
+                &send,
+            ))
+        };
+        assert!(run(true).is_err());
+        assert!(receipt.source_path().exists());
+        fs::create_dir(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, b"occupied").unwrap();
+        assert!(run(false).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"occupied");
+        assert_eq!(
+            fs::read(receipt.source_path()).unwrap(),
+            b"original source pixels"
+        );
+        fs::remove_file(&dest).unwrap();
+        assert_eq!(run(false).unwrap(), Some(dest.clone()));
+        assert_eq!(fs::read(dest).unwrap(), b"original source pixels");
+        assert!(!receipt.source_path().exists());
+        settings["protectedOriginalDestination"] = "input".into();
+        let input = crate::original_auto_move::AutomaticMovePolicy::from_settings(
+            &crate::settings::Settings::parse(settings).unwrap(),
+        )
+        .unwrap();
+        assert!(!input.moves_protected());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recycle_requires_bundled_helper_and_unchanged_output() {
+        let (root, catalog, id, receipt) = fixture();
+        let runtime = runtime_for(&root, &catalog);
+        let (send, receive) = mpsc::channel();
+        let jpeg = crate::original_protection_evidence::AutomaticReceipt::from(crate::jpeg_batch::JpegReceipt::fixture(receipt));
+        let run = || {
+            tauri::async_runtime::block_on(runtime.recycle_verified(
+                &id,
+                &jpeg,
+                &root.join("djxl.exe"),
+                false,
+                &AtomicBool::new(false),
+                &send,
+            ))
+        };
+        assert!(run()
+            .unwrap_err()
+            .to_string()
+            .contains("helper unavailable"));
+        fs::write(&jpeg.commit().destination, b"changed").unwrap();
+        assert!(run()
+            .unwrap_err()
+            .to_string()
+            .contains("Output identity changed"));
+        assert!(catalog.resolve_id(&id).is_ok());
+        assert!(receive.try_recv().is_err());
+        assert_eq!(
+            fs::read(jpeg.commit().source_path()).unwrap(),
+            b"original source pixels"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn permanent_delete_preserves_output_and_records_review() {
         tauri::async_runtime::block_on(async {

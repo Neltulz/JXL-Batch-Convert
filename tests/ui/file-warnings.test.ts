@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { flushSync } from 'svelte';
 import { defaultSettings } from '../../src/shared/settings';
 import type { InputFile } from '../../src/shared/types';
-import { fileWarnings } from '../../src/renderer/src/lib/file-warnings';
+import { fileWarnings, isConvertibleFormat } from '../../src/renderer/src/lib/file-warnings';
 import FileQueueCard from '../../src/renderer/src/components/files/FileQueueCard.svelte';
 import { cleanup, installPopoverStub, render } from './helpers';
 
@@ -27,10 +27,24 @@ it('describes format-specific omissions separately from unsupported inputs', () 
   expect(exr.map((row) => row.value).join(' ')).toContain(
     'Other channels are omitted only after review'
   );
-  expect(fileWarnings(input('.psd'), undefined, settings)[0].value).toContain(
-    'Only the stored composite'
-  );
-  expect(fileWarnings(input('.ico'), undefined, settings)[0].value).toContain('largest icon');
+  for (const ext of ['.psd', '.PSB']) {
+    expect(fileWarnings(input(ext), undefined, settings)[0].value).toContain('saved composite');
+  }
+  for (const ext of ['.jp2', '.j2k', '.jpc', '.J2C', '.ppm', '.pgm', '.pnm', '.pbm', '.pam']) {
+    expect(isConvertibleFormat(ext)).toBe(true);
+  }
+  expect(isConvertibleFormat('.pfm')).toBe(false);
+  for (const [width, rejected] of [[10000, false], [15000, true]] as const) {
+    const warnings = fileWarnings(input('.ppm'), { width, height: 5000 }, settings);
+    expect(warnings.some((row) => row.label === 'Image size')).toBe(rejected);
+  }
+  const rejected = fileWarnings(input('.pam'), { bitDepth: 16 }, { ...settings, outputBitDepth: 8 });
+  expect(rejected.find((row) => row.label === 'Bit depth')?.value).toContain('rejected');
+  for (const ext of ['.icb', '.VDA', '.vst', '.ICO', '.dib']) {
+    expect(isConvertibleFormat(ext)).toBe(true);
+    expect(fileWarnings(input(ext), undefined, settings)[0].value).toContain('original is kept');
+  }
+  expect(fileWarnings(input('.cur'), undefined, settings)[0].label).toBe('Unsupported format');
   expect(fileWarnings(input('.png'), undefined, settings)).toEqual([]);
 });
 
@@ -98,6 +112,15 @@ it('shows an accessible warning beside a special file without blocking selection
   } finally {
     restore();
   }
+});
+
+it('marks unsupported formats before conversion', () => {
+  const root = renderWithDragDrop(FileQueueCard, {
+    file: input('.pfm'), selected: false, disabled: false,
+    settings: defaultSettings(), onselect: vi.fn(), onremove: vi.fn()
+  });
+  expect(root.textContent).toContain('Not supported');
+  expect(root.querySelector('.file-card.has-warning')).not.toBeNull();
 });
 
 it('inspects visible files and flags a confirmed bit-depth reduction', async () => {

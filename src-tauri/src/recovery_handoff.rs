@@ -22,6 +22,7 @@ const MAX_TOTAL: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Caller holds the shared batch/action gate. The checkpoint read handle is
 /// retained until the atomic catalog handoff has finished.
+#[cfg(test)]
 pub fn recover(
     root: &Path,
     catalog: &DropState,

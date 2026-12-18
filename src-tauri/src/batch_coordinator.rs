@@ -1,4 +1,4 @@
-//! Private, single-batch coordinator. The separately opted-in JPEG original
+//! Private, single-batch coordinator. The separately opted-in original
 //! move phase is not registered as IPC. Blocking drain and drop belong on a
 //! backend worker, never the UI thread.
 use crate::{
@@ -42,12 +42,14 @@ pub enum ProgressKind {
         status: &'static str,
         message: String,
         destination: Option<PathBuf>,
+        can_move: bool,
     },
     Finished(BatchSummary),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileStatus {
     Succeeded,
+    SucceededPixelLossless,
     SucceededFallback,
     SucceededFallbackRetained,
     Skipped,
@@ -402,23 +404,37 @@ impl BatchCoordinator {
                     == true;
                 let mut deferred = Vec::new();
                 let mut protected_archives = Vec::new();
+                let mut protected_moves = Vec::new();
+                let mut recycle = Vec::new();
                 let mut destinations = std::collections::HashMap::new();
                 for (index, result) in report.results.items.into_iter().enumerate() {
                     if let Some(JobResult::Success(Completed::Success(receipt))) = result {
-                        let protected=!matches!(&receipt,MixedReceipt::Jpeg(_));
-                        let can_archive=auto.as_ref().is_some_and(|v|v.archive.is_some()) && !summary.cancelled && report.resource_error.is_none() && !cancel.load(Ordering::Acquire);
-                        let previous_archive_count=protected_archives.len();
+                        use crate::original_protection_evidence::AutomaticReceipt;
+                        let active = auto.as_ref().filter(|_| !summary.cancelled
+                            && report.resource_error.is_none() && !cancel.load(Ordering::Acquire));
+                        let receipt = match receipt {
+                            MixedReceipt::Jpeg(value) => Ok(AutomaticReceipt::from(value)),
+                            MixedReceipt::Png(Some(value)) | MixedReceipt::PngLosslessComparison(Some(value))
+                                if active.is_some() => AutomaticReceipt::png(value, &request.decoder, &request.inspector, cancel)
+                                    .map_err(|value| MixedReceipt::Png(Some(value))),
+                            other => Err(other),
+                        };
+                        let protected = receipt.is_err();
+                        let can_archive = active.is_some_and(|v| v.archive.is_some());
+                        let previous_archive_count = protected_archives.len();
                         let eligible = match receipt {
-                            MixedReceipt::Png(value)
-                            | MixedReceipt::Raster(value)
-                            | MixedReceipt::Exr(value)
-                            | MixedReceipt::Iff(value) => value,
-                            MixedReceipt::Jpeg(value) => {
+                            Ok(value) => {
+                                if auto.as_ref().is_some_and(|context| context.policy.recycle_verified_originals)
+                                    && !summary.cancelled && report.resource_error.is_none() && !cancel.load(Ordering::Acquire)
+                                {
+                                    recycle.push((index, value));
+                                    continue;
+                                }
                                 if let Some(context) = auto.as_ref().filter(|_| {
                                     !summary.cancelled
                                         && report.resource_error.is_none()
                                         && !cancel.load(Ordering::Acquire)
-                                }).filter(|context| context.policy.move_reconstructed_jpegs || context.policy.delete_reconstructed_jpegs) {
+                                }).filter(|context| context.policy.move_verified_originals || context.policy.delete_verified_originals) {
                                     match context.policy.destination(value.commit().source_path()) {
                                         Ok(destination) => {
                                             destinations.insert(
@@ -426,8 +442,8 @@ impl BatchCoordinator {
                                                 destination.clone(),
                                             );
                                             deferred.push(
-                                                crate::original_auto_move::DeferredJpegMove {
-                                                    delete: context.policy.delete_reconstructed_jpegs,
+                                                crate::original_auto_move::DeferredOriginalAction {
+                                                    delete: context.policy.delete_verified_originals,
                                                     file_id: request.ids[index].clone(),
                                                     receipt: value,
                                                     destination,
@@ -447,6 +463,7 @@ impl BatchCoordinator {
                                                     "Original retained for review: {error}"
                                                 ),
                                                 destination: None,
+                                                can_move: false,
                                             });
                                             Some(value.into_commit())
                                         }
@@ -455,33 +472,56 @@ impl BatchCoordinator {
                                     Some(value.into_commit())
                                 }
                             }
-                            MixedReceipt::LossyExr(Some(value)) => {if can_archive {protected_archives.push((index,value.archive_evidence().clone(),None));} None},
-                            MixedReceipt::LossyJfif(Some(value)) => {if can_archive {protected_archives.push((index,value.archive_evidence().clone(),None));} None},
-                            MixedReceipt::IffRgba16(Some(value)) => {if can_archive {protected_archives.push((index,value.archive_evidence().clone(),None));} None},
-                            MixedReceipt::Avif(Some(value)) => {if can_archive {protected_archives.push((index,value.archive_evidence().clone(),None));} None},
-                            MixedReceipt::Jxr(Some(value)) => {if can_archive {protected_archives.push((index,value.archive_evidence().clone(),None));} None},
-                            MixedReceipt::JpegFallback(_) => None,
-                            MixedReceipt::Webp(_) => None,
-                            #[cfg(windows)]
-                            MixedReceipt::Tga(_) => None,
-                            #[cfg(windows)]
-                            MixedReceipt::BmpPixel(_) => None,
-                            #[cfg(windows)]
-                            MixedReceipt::Gif(_) => None,
-                            #[cfg(windows)]
-                            MixedReceipt::Tiff(_) => None,
-                            MixedReceipt::Heic(_) => None,
-                            MixedReceipt::LossyExr(None)|MixedReceipt::LossyJfif(None)|MixedReceipt::IffRgba16(None)|MixedReceipt::Avif(None)|MixedReceipt::Jxr(None)=>None,
+                            Err(receipt) => match receipt {
+                                MixedReceipt::Jpeg(_) => unreachable!(),
+                                MixedReceipt::Skipped => continue,
+                                MixedReceipt::Png(value)
+                                | MixedReceipt::PngLosslessComparison(value)
+                                | MixedReceipt::Raster(value)
+                                | MixedReceipt::Exr(value)
+                                | MixedReceipt::Iff(value) => value,
+                                MixedReceipt::LossyExr(Some(value)) => {if can_archive {protected_archives.push((index,value.archive_evidence().clone(),None));} None},
+                                MixedReceipt::LossyJfif(Some(value)) => {if can_archive {protected_archives.push((index,value.archive_evidence().clone(),None));} None},
+                                MixedReceipt::IffRgba16(Some(value)) => {if can_archive {protected_archives.push((index,value.archive_evidence().clone(),None));} None},
+                                MixedReceipt::Avif(Some(value)) => {if can_archive {protected_archives.push((index,value.archive_evidence().clone(),None));} None},
+                                MixedReceipt::Jxr(Some(value)) => {if can_archive {protected_archives.push((index,value.archive_evidence().clone(),None));} None},
+                                MixedReceipt::JpegFallback(_) => None,
+                                MixedReceipt::Webp(_) => None,
+                                #[cfg(windows)]
+                                MixedReceipt::Tga(_) | MixedReceipt::Still(_) => None,
+                                #[cfg(windows)]
+                                MixedReceipt::BmpPixel(_) => None,
+                                #[cfg(windows)]
+                                MixedReceipt::Gif(_) => None,
+                                #[cfg(windows)]
+                                MixedReceipt::Tiff(_) => None,
+                                MixedReceipt::Heic(_) => None,
+                                MixedReceipt::LossyExr(None)|MixedReceipt::LossyJfif(None)|MixedReceipt::IffRgba16(None)|MixedReceipt::Avif(None)|MixedReceipt::Jxr(None)=>None,
+                            },
                         };
                         if let Some(receipt) = eligible {
-                            if protected && can_archive {
+                            if protected && auto.as_ref().is_some_and(|context| context.policy.moves_protected())
+                                && !summary.cancelled && report.resource_error.is_none() && !cancel.load(Ordering::Acquire)
+                            {
+                                protected_moves.push((index, receipt));
+                            } else if protected && can_archive {
                                 protected_archives.push((index,receipt.archive_evidence(),Some(receipt)));
                             } else {
-                                if protected && auto.is_some() {emit(ProgressKind::OriginalAction {index,status:"review",message:"Original retained for review.".into(),destination:None});}
+                                let can_move = cfg!(feature = "experimental-original-review")
+                                    && (!keep || receipt.output_identity().size < receipt.source_identity().size);
                                 receipts.insert(request.ids[index].clone(), receipt, keep)?;
+                                if protected && auto.is_some() {
+                                    emit(ProgressKind::OriginalAction {
+                                        index,
+                                        status: "kept",
+                                        message: "Protected original retained for review.".into(),
+                                        destination: None,
+                                        can_move,
+                                    });
+                                }
                             }
                         } else if protected && auto.is_some() && protected_archives.len()==previous_archive_count {
-                            emit(ProgressKind::OriginalAction {index,status:"review",message:"Original retained; this format requires review.".into(),destination:None});
+                            emit(ProgressKind::OriginalAction {index,status:"review",message:"Original retained; this format requires review.".into(),destination:None,can_move:false});
                         }
                     }
                 }
@@ -514,7 +554,7 @@ impl BatchCoordinator {
                                     ("kept", "Original retained by size policy.".to_owned(), None)
                                 }
                                 crate::original_auto_move::Outcome::Deleted => (
-                                    "deleted", "Original permanently deleted after verified JPEG reconstruction.".to_owned(), None,
+                                    "deleted", "Original permanently deleted after preservation verification.".to_owned(), None,
                                 ),
                                 crate::original_auto_move::Outcome::Review(error) => (
                                     "review",
@@ -527,13 +567,36 @@ impl BatchCoordinator {
                                 status,
                                 message,
                                 destination,
+                                can_move: false,
                             });
                         },
                     )?;
+                    for (index, receipt) in protected_moves {
+                        let result = tauri::async_runtime::block_on(context.runtime.move_protected(
+                            &request.ids[index], &receipt, &context.policy, cancel, &notices,
+                        ));
+                        let (status, message, destination) = match result {
+                            Ok(Some(path)) => ("moved", "Protected original moved.".to_owned(), Some(path)),
+                            Ok(None) => ("kept", "Protected original retained by size policy.".to_owned(), None),
+                            Err(error) => ("review", format!("Protected move requires review: {error}"), None),
+                        };
+                        emit(ProgressKind::OriginalAction { index, status, message, destination, can_move: false });
+                    }
+                    for (index, verified) in recycle {
+                        let result = tauri::async_runtime::block_on(context.runtime.recycle_verified(
+                            &request.ids[index], &verified, &request.decoder, context.policy.keep_if_not_smaller, cancel, &notices,
+                        ));
+                        let (status, message, destination) = match result {
+                            Ok(Some(stage)) => ("recycled", "Windows reported recycling the original. Restore returns it to the staging location.".into(), Some(stage)),
+                            Ok(None) => ("kept", "Original retained by size policy.".to_owned(), None),
+                            Err(error) => ("review", format!("Recycle requires review. Check staging records and the Recycle Bin: {error}"), None),
+                        };
+                        emit(ProgressKind::OriginalAction { index, status, message, destination, can_move: false });
+                    }
                     for notice in notice_receiver.try_iter() {
                         if let crate::original_move_coordinator::MoveNotice::Invalidated { file_id } = notice {
                             if let Some(&index) = indices.get(file_id.as_str()) {
-                                emit(ProgressKind::OriginalAction { index, status: "invalidated", message: "Original entry invalidated; consult the original-action result.".into(), destination: None });
+                                emit(ProgressKind::OriginalAction { index, status: "invalidated", message: "Original entry invalidated; consult the original-action result.".into(), destination: None, can_move: false });
                             }
                         }
                     }
@@ -550,14 +613,14 @@ impl BatchCoordinator {
                                 Ok(crate::original_archive_coordinator::ArchiveOutcome::Kept)=>("kept","Original retained by size policy.".to_owned(),None),
                                 Err(error)=>("review",format!("Archive action requires review; original retained: {error}"),None),
                             };
-                            emit(ProgressKind::OriginalAction{index,status,message,destination});
+                            emit(ProgressKind::OriginalAction{index,status,message,destination,can_move:false});
                             if let Some(receipt)=receipt {receipts.insert(request.ids[index].clone(),receipt,keep)?;}
                         }
                     }
                     summary.cancelled |= cancel.load(Ordering::Acquire);
                 }
             }
-            summary.error = report.resource_error;
+            summary.error = report.resource_error.or(report.cleanup_warning);
             summary.elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
             Ok(summary)
         })
@@ -627,11 +690,14 @@ impl BatchCoordinator {
                 }));
                 let summary = match result {
                     Ok(Ok(summary)) => summary,
-                    Ok(Err(error)) => BatchSummary {
+                    Ok(Err(error)) => {
+                        eprintln!("[JXL] Batch failed: {error}");
+                        BatchSummary {
                         cancelled: worker_control.is_cancelled()
                             || worker_cancel.load(Ordering::Acquire),
                         error: Some(error.to_string()),
                         ..BatchSummary::default()
+                        }
                     },
                     Err(_) => {
                         worker_control.cancel();
@@ -749,8 +815,10 @@ fn record_result(
     let mut reason = None;
     let status = match result {
         JobResult::Success(Completed::Success(receipt)) => {
+            let lossless_won = matches!(receipt, MixedReceipt::PngLosslessComparison(_));
             let receipt = match receipt {
-                MixedReceipt::Png(value) | MixedReceipt::Raster(value) => value.as_ref(),
+                MixedReceipt::Skipped => None,
+                MixedReceipt::Png(value) | MixedReceipt::PngLosslessComparison(value) | MixedReceipt::Raster(value) => value.as_ref(),
                 MixedReceipt::Jpeg(value) => Some(value.commit()),
                 #[cfg(windows)]
                 MixedReceipt::Exr(value) => value.as_ref(),
@@ -790,7 +858,11 @@ fn record_result(
                     )
                 }
                 #[cfg(windows)]
-                MixedReceipt::Tga(None) => None,
+                MixedReceipt::Tga(None) | MixedReceipt::Still(None) => None,
+                #[cfg(windows)]
+                MixedReceipt::Still(Some(value)) => {
+                    return record_lossy(summary, index, value.destination.clone(), value.source_bytes, value.output_bytes)
+                }
                 #[cfg(windows)]
                 MixedReceipt::BmpPixel(Some(value)) => {
                     return record_lossy(
@@ -897,13 +969,19 @@ fn record_result(
                 MixedReceipt::JpegFallback(None) => None,
                 #[cfg(windows)]
                 MixedReceipt::LossyJfif(Some(value)) => {
-                    return record_lossy(
+                    let mut event = record_lossy(
                         summary,
                         index,
                         value.destination.clone(),
                         value.source_bytes(),
                         value.output_bytes(),
-                    )
+                    );
+                    if value.ancillary_metadata {
+                        if let ProgressKind::FileResult { error, .. } = &mut event {
+                            *error = Some("Some JPEG metadata may not be preserved; original kept.".into());
+                        }
+                    }
+                    return event;
                 }
                 #[cfg(windows)]
                 MixedReceipt::LossyJfif(None) => None,
@@ -917,15 +995,19 @@ fn record_result(
                 output_path = Some(receipt.destination.clone());
                 input_bytes = Some(input);
                 output_bytes = Some(output);
-                FileStatus::Succeeded
+                if lossless_won { FileStatus::SucceededPixelLossless } else { FileStatus::Succeeded }
             } else {
                 summary.failed += 1;
                 reason = Some("Missing verified output receipt".into());
                 FileStatus::Failed
             }
         }
-        JobResult::Success(Completed::Skipped(_)) => {
+        JobResult::Success(Completed::Skipped(value)) => {
             summary.skipped += 1;
+            #[cfg(windows)]
+            if matches!(value, MixedReceipt::JpegFallback(None)) {
+                reason = Some("Re-encoded and lossless JPEG XL outputs were both larger than the original; original kept.".into());
+            }
             FileStatus::Skipped
         }
         JobResult::Failure(BatchError::Review { record, .. }) => {
@@ -959,8 +1041,7 @@ fn record_result(
             FileStatus::NeedsReview
         }
         JobResult::Failure(BatchError::Work(error))
-            if error.kind() == io::ErrorKind::Unsupported
-                && crate::batch_adapter::safe_unsupported_message(&error.to_string()).is_some() =>
+            if crate::batch_adapter::safe_unsupported_message(&error.to_string()).is_some() =>
         {
             summary.failed += 1;
             reason = Some(error.to_string());
@@ -1137,7 +1218,10 @@ mod tests {
             "{events:?}"
         );
         assert_eq!(fs::read(&source).unwrap(), original);
-        assert_eq!(fs::read(&other).unwrap(), other_original);
+        // This plain sRGB PNG now qualifies for the selected normal move
+        // policy when the decoded output matches its pixels exactly.
+        assert!(!other.exists());
+        assert_eq!(fs::read(root.join("_JXLBC_Originals/other.png")).unwrap(), other_original);
         assert!(root.join("_JXLBC_Originals/lossy.jpg.7z").exists());
         assert!(root.join("lossy.jxl").exists());
         let review =
@@ -1186,6 +1270,7 @@ mod tests {
             e.set_color(png::ColorType::Rgb);
             e.set_depth(png::BitDepth::Eight);
             e.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+            e.add_text_chunk("Comment".into(), "Preserve this metadata".into()).unwrap();
             e.write_header()
                 .unwrap()
                 .write_image_data(&[33u8; 192])
@@ -1328,7 +1413,7 @@ mod tests {
         )));
         assert!(!jpg.exists());
         assert_eq!(
-            fs::read(root.join("_JXLBC_Originals/safe [original].jpg")).unwrap(),
+            fs::read(root.join("_JXLBC_Originals/safe.jpg")).unwrap(),
             jpeg_original
         );
         let journal: Vec<_> = fs::read_dir(root.join("journal"))
@@ -1351,6 +1436,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn private_mixed_batch_moves_only_reconstructed_jpeg_before_finished() {
+        exercise_mixed_moves(false);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn mixed_batch_moves_verified_png_when_protected_move_is_selected() {
+        exercise_mixed_moves(true);
+    }
+    #[cfg(windows)]
+    fn exercise_mixed_moves(move_protected: bool) {
         use std::fs;
         let root = std::env::temp_dir().join(format!("jxl-auto-mixed-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
@@ -1384,6 +1478,7 @@ mod tests {
             e.set_color(png::ColorType::Rgb);
             e.set_depth(png::BitDepth::Eight);
             e.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+            e.add_text_chunk("Comment".into(), "Preserve this metadata".into()).unwrap();
             e.write_header()
                 .unwrap()
                 .write_image_data(&[123u8; 192])
@@ -1405,7 +1500,7 @@ mod tests {
         let mut values = serde_json::to_value(Settings::defaults("", 4)).unwrap();
         for (k, v) in [
             ("originalAction", serde_json::json!("move")),
-            ("protectedOriginalAction", serde_json::json!("keep")),
+            ("protectedOriginalAction", serde_json::json!(if move_protected { "move" } else { "keep" })),
             ("keepOriginalIfNotSmaller", serde_json::json!(false)),
             ("outputMode", serde_json::json!("original")),
             ("existingAction", serde_json::json!("skip")),
@@ -1453,19 +1548,20 @@ mod tests {
                 ..
             }
         )));
-        assert!(events.iter().any(|e| matches!(
-            &e.kind,
-            ProgressKind::OriginalAction {
-                status: "review",
-                ..
-            }
-        )));
+        assert_eq!(events.iter().filter(|e| matches!(
+            &e.kind, ProgressKind::OriginalAction { status: "moved", .. }
+        )).count(), if move_protected { 2 } else { 1 }, "{events:?}");
+        assert_eq!(events.iter().any(|e| matches!(
+            &e.kind, ProgressKind::OriginalAction { status: "kept", message, .. }
+                if message == "Protected original retained for review."
+        )), !move_protected);
         assert!(!jpg.exists());
         assert_eq!(
             fs::read(root.join("_JXLBC_Originals/source.jpg")).unwrap(),
             original
         );
-        assert!(png.exists());
+        assert_eq!(png.exists(), !move_protected);
+        assert_eq!(root.join("_JXLBC_Originals/protected.png").exists(), move_protected);
         let checkpoint = crate::checkpoint::QueueCheckpoint::new(root.join("queue.json"))
             .read()
             .unwrap()

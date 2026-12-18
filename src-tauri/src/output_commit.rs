@@ -9,7 +9,7 @@
 //! power loss still requires further work before production use.
 
 use crate::{
-    output_publish::publish_no_clobber,
+    output_publish::publish_planned,
     pixel_conversion::ConvertedStage,
     source_identity::{same_verified_output, SourceIdentity, SourceSnapshot},
 };
@@ -232,6 +232,9 @@ pub struct CommitIntent {
     pub source: PathBuf,
     pub stage: PathBuf,
     pub destination: PathBuf,
+    /// Review hint only. A crash can leave the previous output at this path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_output_backup: Option<PathBuf>,
     pub source_identity: SourceIdentity,
     pub stage_identity: SourceIdentity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -341,6 +344,7 @@ pub struct LossyJfifReceipt {
     pub destination: PathBuf,
     source_bytes: u64,
     output_bytes: u64,
+    pub(crate) ancillary_metadata: bool,
 }
 /// WebP evidence cannot authorize mutation of the original.
 #[derive(Debug)]
@@ -393,8 +397,7 @@ pub(crate) fn commit_tiff(
     cancel: &AtomicBool,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
 ) -> io::Result<TiffReceipt> {
-    let (parts, reference, lossy) = converted.into_parts();
-    let depth = reference.depth;
+    let (parts, depth, lossy) = converted.into_parts();
     let receipt = commit_parts_with_hook(
         prepare_timestamps(parts, timestamps, cancel)?,
         source,
@@ -583,7 +586,7 @@ pub(crate) fn commit_avif(
     cancel: &AtomicBool,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
 ) -> io::Result<AvifReceipt> {
-    let (parts, _prepared, lossy) = converted.into_parts();
+    let (parts, lossy) = converted.into_parts();
     let receipt = commit_parts_with_hook(
         prepare_timestamps(parts, timestamps, cancel)?,
         source,
@@ -702,7 +705,17 @@ fn valid_intent(record: &CommitIntent) -> bool {
         && record.stage.is_absolute()
         && record.destination.is_absolute()
         && record.stage != record.destination
-        && record.stage.parent() == record.destination.parent()
+        && record.previous_output_backup.as_ref().is_none_or(|backup| {
+            record.attempt_chain_id.is_none()
+                && backup != &record.destination
+                && backup.parent() == record.destination.parent()
+                && backup.extension().is_some_and(|ext| ext == "jxl")
+        })
+        && crate::output_transaction::valid_stage_location(
+            &record.source,
+            &record.stage,
+            &record.destination,
+        )
         && valid_identity(&record.source_identity)
         && valid_identity(&record.stage_identity)
         && match (&record.attempt_chain_id, record.attempt_sequence) {
@@ -756,7 +769,7 @@ pub(crate) fn commit_exr_rgb(
     cancel: &AtomicBool,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
 ) -> io::Result<CommitReceipt> {
-    let (parts, _prepared) = converted.into_parts();
+    let parts = converted.into_parts();
     commit_parts_with_hook(
         prepare_timestamps(parts, timestamps, cancel)?,
         source,
@@ -795,7 +808,7 @@ pub(crate) fn commit_lossy_exr(
     cancel: &AtomicBool,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
 ) -> io::Result<LossyExrReceipt> {
-    let (parts, _prepared) = converted.into_parts();
+    let parts = converted.into_parts();
     let receipt = commit_parts_with_hook(
         prepare_timestamps(parts, timestamps, cancel)?,
         source,
@@ -849,6 +862,7 @@ pub(crate) fn commit_lossy_jfif_with_policy(
     retry: Option<RenameRetry<'_>>,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
 ) -> io::Result<LossyJfifReceipt> {
+    let ancillary_metadata = converted.has_ancillary_metadata();
     let (parts, _source_pin) = converted.into_commit_parts();
     let receipt = commit_parts_with_retry(
         prepare_timestamps(parts, timestamps, cancel)?,
@@ -863,6 +877,7 @@ pub(crate) fn commit_lossy_jfif_with_policy(
         archive_evidence: ArchiveEvidence::from_commit(&receipt),
         source_bytes: receipt.source_identity.size,
         output_bytes: receipt.output_identity.size,
+        ancillary_metadata,
         intent_path: receipt.intent_path,
         completion_path: receipt.completion_path,
         destination: receipt.destination,
@@ -983,7 +998,7 @@ fn commit_parts_with_hook<F: FnMut(CommitPoint) -> io::Result<()>>(
 
 pub(crate) struct RenameRetry<'a> {
     pub base: &'a Path,
-    pub checkpoint_update: &'a mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+    pub checkpoint_update: &'a mut (dyn FnMut(&Path, &Path) -> io::Result<()> + Send),
 }
 #[cfg(windows)]
 pub(crate) fn commit_png_retry(
@@ -1110,7 +1125,7 @@ fn prepare_timestamps(
             policy.timeout,
         )?;
         let recaptured = stage.capture_after_encoding(cancel)?;
-        if recaptured.identity() != &after {
+        if !same_verified_output(recaptured.identity(), &after) {
             return Err(invalid("Output changed during timestamp preparation"));
         }
         recaptured
@@ -1234,6 +1249,11 @@ fn commit_parts_with_retry<F: FnMut(CommitPoint) -> io::Result<()>>(
             "Stage ownership record does not match the verified output",
         ));
     }
+    // Once durable publication records can exist, only recovery may resolve
+    // this candidate. Failed conversion, cancellation and timestamp preparation
+    // before this boundary still allow the drained batch to clean it up.
+    #[cfg(windows)]
+    stage.hand_off_to_recovery();
     #[cfg(windows)]
     let mut attempt = if retry.is_some() {
         let item = crate::output_attempt_chain::Attempt {
@@ -1261,6 +1281,8 @@ fn commit_parts_with_retry<F: FnMut(CommitPoint) -> io::Result<()>>(
             source: source.to_owned(),
             stage: stage.path().to_owned(),
             destination: destination.clone(),
+            previous_output_backup: crate::output_collision::current()
+                .and_then(|job| job.get(&destination).map(|plan| plan.backup.clone())),
             source_identity: source_snapshot.identity.clone(),
             stage_identity: identity.clone(),
             encoding_evidence,
@@ -1328,7 +1350,7 @@ fn commit_parts_with_retry<F: FnMut(CommitPoint) -> io::Result<()>>(
                 }
             }
         }
-        publish_no_clobber(&stage, &intent.stage_identity, &destination, cancel)
+        publish_planned(&stage, &intent.stage_identity, &destination, cancel)
             .map_err(|e| publication_uncertain(&destination, &intent_path, e))?;
         break (intent, intent_path, completion_path);
     };
@@ -1351,14 +1373,14 @@ fn commit_parts_with_retry<F: FnMut(CommitPoint) -> io::Result<()>>(
                 ),
             )
         })?;
-        let published = SourceSnapshot::capture(&destination, cancel).map_err(|error| io::Error::new(error.kind(), format!("Output published but its identity could not be captured; retain originals and review {}: {error}", intent_path.display())))?;
+        let published = SourceSnapshot::capture_output(&destination, cancel).map_err(|error| io::Error::new(error.kind(), format!("Output published but its identity could not be captured; retain originals and review {}: {error}", intent_path.display())))?;
         if !same_verified_output(&intent.stage_identity, &published.identity) {
             return Err(invalid(
                 "Published output differs from verified stage; retain originals for review",
             ));
         }
         source_snapshot.assert_unchanged(cancel)?;
-        published.assert_unchanged(cancel)?;
+        published.assert_output_unchanged(cancel)?;
         let marker = CompletionMarker {
             version: 1,
             id: intent.id.clone(),

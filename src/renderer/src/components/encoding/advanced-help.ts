@@ -15,8 +15,8 @@ export const advancedHelp = {
   },
   jpeg: {
     heading: 'JPEG handling',
-    text: 'Lossless transcode can recreate the original JPEG. Re-encoding changes pixels; fallback tries a lossless JXL if re-encoding is not smaller than the JPEG; if neither JXL is smaller, the original is kept and no output is saved. Choosing an output bit depth requires re-encoding.',
-    footer: 'Recommended: lossless transcode to preserve the original JPEG.',
+    text: 'Fallback first re-encodes the image. If that is larger than the JPEG, it tries a lossless transcode; if that is also larger, it skips the file. Unsupported or unreadable files report an error and keep the original.',
+    footer: 'Recommended: re-encode with lossless fallback.',
     tone: 'positive'
   },
   progressive: {
@@ -57,14 +57,14 @@ export const advancedHelp = {
   },
   noise: {
     heading: 'Photon noise synthesis',
-    text: 'Adds simulated grain to the converted image. It does not reproduce the original grain exactly.',
+    text: 'Adds simulated grain during lossy VarDCT encoding. Supported for PNG and re-encoded JPEG. It changes image content; lossless JPEG fallback does not add noise.',
     footer: 'Recommended: off unless you specifically want this effect.',
     tone: 'warning'
   },
   iso: {
     heading: 'Noise ISO',
     text: 'Sets the strength of simulated grain. Higher values add more noise.',
-    footer: 'Recommended: start low and compare the result.',
+    footer: 'Start at ISO 100 for subtle noise; ISO 3200 is much stronger.',
     tone: 'neutral'
   }
 } satisfies Record<string, TooltipContent>;

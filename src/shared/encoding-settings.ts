@@ -18,7 +18,8 @@ export function resetEncodingPage(
         outputBitDepth: defaults.outputBitDepth,
         distance: defaults.distance,
         showQuality: defaults.showQuality,
-        effort: defaults.effort
+        effort: defaults.effort,
+        compareNearLossless: defaults.compareNearLossless
       };
     case 'cpu':
       return {

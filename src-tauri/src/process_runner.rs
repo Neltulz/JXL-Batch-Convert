@@ -330,7 +330,7 @@ pub fn run_tool(
     cancel: &AtomicBool,
     timeout: Duration,
 ) -> Result<ToolOutput, ToolError> {
-    let (stdout, _, stderr) = run_inner(executable, args, cancel, timeout, STDOUT_LIMIT, None)?;
+    let (stdout, _, stderr) = run_inner(executable, args, cancel, timeout, STDOUT_LIMIT, None, None)?;
     Ok(ToolOutput {
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr,
@@ -349,7 +349,7 @@ pub fn run_tool_binary(
     if max_bytes == 0 || max_bytes > 16 * 1024 * 1024 {
         return Err(ToolError::OutputTooLarge);
     }
-    let (bytes, exceeded, _) = run_inner(executable, args, cancel, timeout, max_bytes, None)?;
+    let (bytes, exceeded, _) = run_inner(executable, args, cancel, timeout, max_bytes, None, None)?;
     if exceeded {
         Err(ToolError::OutputTooLarge)
     } else {
@@ -366,10 +366,10 @@ pub(crate) fn run_png_verification_binary(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<Vec<u8>, ToolError> {
-    if max_bytes == 0 || max_bytes > 64 * 1024 * 1024 {
+    if max_bytes == 0 || max_bytes > crate::still_format::MAX_SAMPLE_BYTES * 9 / 8 + 1024 * 1024 {
         return Err(ToolError::OutputTooLarge);
     }
-    let (bytes, exceeded, _) = run_inner(executable, args, cancel, timeout, max_bytes, None)?;
+    let (bytes, exceeded, _) = run_inner(executable, args, cancel, timeout, max_bytes, None, None)?;
     if exceeded {
         Err(ToolError::OutputTooLarge)
     } else {
@@ -389,6 +389,24 @@ pub(crate) fn run_tool_binary_limited(
     if max_bytes == 0 || max_bytes > 16 * 1024 * 1024 || memory_bytes == 0 {
         return Err(ToolError::OutputTooLarge);
     }
+    run_raster_binary_limited(executable, args, cancel, timeout, max_bytes, memory_bytes, None)
+}
+
+/// Only reserved still-image jobs may capture large raw sample buffers.
+/// Keep the smaller per-call ceiling for the other helper protocols.
+#[cfg(windows)]
+pub(crate) fn run_raster_binary_limited(
+    executable: &Path,
+    args: &[OsString],
+    cancel: &AtomicBool,
+    timeout: Duration,
+    max_bytes: usize,
+    memory_bytes: usize,
+    input: Option<std::fs::File>,
+) -> Result<(Vec<u8>, String), ToolError> {
+    if max_bytes == 0 || max_bytes > crate::still_format::MAX_SAMPLE_BYTES || memory_bytes == 0 {
+        return Err(ToolError::OutputTooLarge);
+    }
     let (bytes, exceeded, stderr) = run_inner(
         executable,
         args,
@@ -396,6 +414,7 @@ pub(crate) fn run_tool_binary_limited(
         timeout,
         max_bytes,
         Some(memory_bytes),
+        input,
     )?;
     if exceeded {
         Err(ToolError::OutputTooLarge)
@@ -411,6 +430,7 @@ fn run_inner(
     timeout: Duration,
     stdout_limit: usize,
     memory_limit: Option<usize>,
+    input: Option<std::fs::File>,
 ) -> Result<(Vec<u8>, bool, String), ToolError> {
     if cancel.load(Ordering::Acquire) {
         return Err(ToolError::Cancelled);
@@ -418,7 +438,7 @@ fn run_inner(
     let mut command = Command::new(executable);
     command
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(input.map(Stdio::from).unwrap_or_else(Stdio::null))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]

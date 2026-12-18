@@ -25,7 +25,9 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 const PREVIEW_DIMENSION: u32 = 192;
 const PREVIEW_BYTES: usize = 256 * 1024;
-const MAX_CONCURRENT_PREVIEWS: usize = 2;
+// Each decoder runs with one thread and its own pixel cache. Bound aggregate
+// memory use even on hosts with many logical processors.
+const MAX_CONCURRENT_PREVIEWS: usize = 4;
 const MAX_PENDING_PREVIEWS: usize = 4096;
 const QUIESCE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -61,9 +63,18 @@ struct StateInner {
 pub struct ThumbnailState(Arc<StateInner>);
 impl Default for ThumbnailState {
     fn default() -> Self {
+        let workers = std::thread::available_parallelism()
+            .map_or(2, usize::from)
+            .clamp(2, MAX_CONCURRENT_PREVIEWS);
+        Self::with_workers(workers)
+    }
+}
+
+impl ThumbnailState {
+    fn with_workers(workers: usize) -> Self {
         Self(Arc::new(StateInner {
             data: Mutex::new(StateData::default()),
-            workers: Arc::new(Semaphore::new(MAX_CONCURRENT_PREVIEWS)),
+            workers: Arc::new(Semaphore::new(workers)),
             changed: Notify::new(),
         }))
     }
@@ -255,6 +266,17 @@ fn raster_format(path: &Path) -> Option<RasterFormat> {
         "bmp" | "dib" => Some(RasterFormat::Bmp),
         "gif" => Some(RasterFormat::Gif),
         "ppm" => Some(RasterFormat::Ppm),
+        "avif" => Some(RasterFormat::Avif),
+        "heic" | "heif" => Some(RasterFormat::Heic),
+        "jxl" => Some(RasterFormat::Jxl),
+        "tga" | "icb" | "vda" | "vst" => Some(RasterFormat::Tga),
+        "psd" => Some(RasterFormat::Psd),
+        "psb" => Some(RasterFormat::Psb),
+        "jp2" => Some(RasterFormat::Jp2),
+        "pnm" | "pbm" | "pgm" => Some(RasterFormat::Pnm),
+        "pam" => Some(RasterFormat::Pam),
+        "ico" => Some(RasterFormat::Ico),
+        "dds" => Some(RasterFormat::Dds),
         _ => None,
     }
 }
@@ -297,15 +319,17 @@ fn render_file(
     format: RasterFormat,
     cancel: &AtomicBool,
 ) -> Result<ThumbnailPreview, String> {
-    let thumbnail = thumbnail::render_raster(
-        decoder,
-        path,
-        format,
-        PREVIEW_DIMENSION,
-        PREVIEW_BYTES,
-        Duration::from_secs(10),
-        cancel,
-    )
+    let thumbnail = crate::retry::retry_locked(cancel, || {
+        thumbnail::render_raster(
+            decoder,
+            path,
+            format,
+            PREVIEW_DIMENSION,
+            PREVIEW_BYTES,
+            Duration::from_secs(10),
+            cancel,
+        )
+    })
     .map_err(|error| format!("Could not create preview: {error}"))?;
     Ok(ThumbnailPreview {
         data_url: format!("data:image/png;base64,{}", STANDARD.encode(&thumbnail.png)),
@@ -401,33 +425,39 @@ mod tests {
         ));
         assert!(raster_format(Path::new("photo.exr")).is_none());
         assert!(raster_format(Path::new("photo.iff")).is_none());
-        assert!(raster_format(Path::new("photo.jxl")).is_none());
+        assert!(matches!(raster_format(Path::new("photo.JXL")), Some(RasterFormat::Jxl)));
+        assert!(matches!(raster_format(Path::new("photo.psd")), Some(RasterFormat::Psd)));
     }
     #[test]
     fn excess_requests_queue_and_eventually_run() {
         tauri::async_runtime::block_on(async {
-            let state = ThumbnailState::default();
-            let first = state.acquire("a").await.unwrap();
-            let second = state.acquire("b").await.unwrap();
+            let state = ThumbnailState::with_workers(MAX_CONCURRENT_PREVIEWS);
+            let mut active = Vec::new();
+            for index in 0..MAX_CONCURRENT_PREVIEWS {
+                active.push(state.acquire(&format!("active-{index}")).await.unwrap());
+            }
             let other = state.clone();
-            let queued = tokio::spawn(async move { other.acquire("c").await });
+            let queued = tokio::spawn(async move { other.acquire("queued").await });
             tokio::time::timeout(Duration::from_secs(2), async {
-                while state.0.data.lock().unwrap().requests.len() != 3 {
+                while state.0.data.lock().unwrap().requests.len() != MAX_CONCURRENT_PREVIEWS + 1 {
                     tokio::task::yield_now().await;
                 }
             })
             .await
             .unwrap();
             assert!(!queued.is_finished());
-            drop(first);
-            let third = tokio::time::timeout(Duration::from_secs(2), queued)
+            drop(active.pop());
+            let resumed = tokio::time::timeout(Duration::from_secs(2), queued)
                 .await
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            assert_eq!(state.0.data.lock().unwrap().requests.len(), 2);
-            drop(second);
-            drop(third);
+            assert_eq!(
+                state.0.data.lock().unwrap().requests.len(),
+                MAX_CONCURRENT_PREVIEWS
+            );
+            drop(active);
+            drop(resumed);
             assert!(state.0.data.lock().unwrap().requests.is_empty());
         });
     }
@@ -435,6 +465,8 @@ mod tests {
     fn many_requests_finish_without_exceeding_worker_limit() {
         tauri::async_runtime::block_on(async {
             let state = ThumbnailState::default();
+            let limit = state.0.workers.available_permits();
+            assert!((2..=MAX_CONCURRENT_PREVIEWS).contains(&limit));
             let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let mut tasks = Vec::new();
@@ -456,14 +488,15 @@ mod tests {
                     .unwrap()
                     .unwrap();
             }
-            assert!(peak.load(Ordering::Acquire) <= MAX_CONCURRENT_PREVIEWS);
+            assert!(peak.load(Ordering::Acquire) <= limit);
+            assert_eq!(state.0.workers.available_permits(), limit);
             assert!(state.0.data.lock().unwrap().requests.is_empty());
         });
     }
     #[test]
     fn quiescing_cancels_waiters_and_waits_for_active_file_read() {
         tauri::async_runtime::block_on(async {
-            let state = ThumbnailState::default();
+            let state = ThumbnailState::with_workers(2);
             let first = state.acquire("source").await.unwrap();
             let other_file = state.acquire("other").await.unwrap();
             let queued_state = state.clone();
@@ -509,7 +542,7 @@ mod tests {
     #[test]
     fn cancelled_waiter_is_removed_and_quiesce_timeout_fails_closed() {
         tauri::async_runtime::block_on(async {
-            let state = ThumbnailState::default();
+            let state = ThumbnailState::with_workers(2);
             let first = state.acquire("source").await.unwrap();
             let second = state.acquire("other").await.unwrap();
             let queued_state = state.clone();
@@ -552,6 +585,21 @@ mod tests {
             .starts_with("data:image/png;base64,iVBORw0KGgo"));
         assert_eq!(fs::read(&file).unwrap(), bytes);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn renders_additional_common_formats() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let decoder = decoder_in(root).unwrap();
+        let dir = std::env::temp_dir().join(format!("jxl-preview-formats-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let cancel = AtomicBool::new(false);
+        for extension in ["tga", "psd", "jp2", "jxl", "avif"] {
+            let source = dir.join(format!("image.{extension}"));
+            crate::process_runner::run_tool(&decoder, &["-size".into(), "8x8".into(), "gradient:red-blue".into(), source.as_os_str().into()], &cancel, Duration::from_secs(30)).unwrap();
+            let result = render_file(&source, &decoder, raster_format(&source).unwrap(), &cancel).unwrap();
+            assert_eq!((result.width, result.height), (8, 8), "{extension}");
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

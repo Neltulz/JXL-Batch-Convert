@@ -265,8 +265,20 @@ impl ReadPin {
         }
         Ok(())
     }
+
 }
 impl SourceSnapshot {
+    /// For app-owned output stages only; never authorize actions on originals.
+    pub(crate) fn assert_output_unchanged(&self, cancel: &AtomicBool) -> io::Result<()> {
+        if !same_verified_output(&fingerprint(&self.handle, cancel)?, &self.identity) {
+            return Err(uncertain("Staged output changed during conversion"));
+        }
+        let current = Self::capture_output(&self.path, cancel)?;
+        if !same_verified_output(&current.identity, &self.identity) {
+            return Err(uncertain("Staged output was replaced during conversion"));
+        }
+        Ok(())
+    }
     #[cfg(windows)]
     pub(crate) fn pin_read_only(&self, cancel: &AtomicBool) -> io::Result<ReadPin> {
         let parent = self
@@ -289,6 +301,12 @@ impl SourceSnapshot {
         &self.path
     }
     pub fn capture(path: &Path, cancel: &AtomicBool) -> io::Result<Self> {
+        Self::capture_inner(path, cancel, false)
+    }
+    pub(crate) fn capture_output(path: &Path, cancel: &AtomicBool) -> io::Result<Self> {
+        Self::capture_inner(path, cancel, true)
+    }
+    fn capture_inner(path: &Path, cancel: &AtomicBool, output: bool) -> io::Result<Self> {
         cancelled(cancel)?;
         let absolute = std::path::absolute(path)?;
         let metadata = fs::symlink_metadata(&absolute)?;
@@ -317,10 +335,27 @@ impl SourceSnapshot {
                 "Opened source path differs from the requested path",
             ));
         }
-        let identity = fingerprint(&handle, cancel)?;
-        // Re-open and compare after hashing to detect path replacement during capture.
-        let current = options.open(&absolute)?;
-        if fingerprint(&current, cancel)? != identity {
+        // Re-open after hashing to detect path replacement. A sync client can
+        // change attributes between reads; retry when file content and identity
+        // match, while requiring a stable full identity for original files.
+        let mut identity = fingerprint(&handle, cancel)?;
+        let mut matched = false;
+        for attempt in 0..4 {
+            let current = options.open(&absolute)?;
+            let next = fingerprint(&current, cancel)?;
+            if next == identity || (output && same_verified_output(&next, &identity)) {
+                identity = next;
+                matched = true;
+                break;
+            }
+            if !same_verified_output(&next, &identity) || attempt == 3 {
+                break;
+            }
+            cancelled(cancel)?;
+            thread::sleep(Duration::from_millis(100 * (attempt + 1)));
+            identity = fingerprint(&handle, cancel)?;
+        }
+        if !matched {
             return Err(uncertain("Source was replaced during identity capture"));
         }
         Ok(Self {
@@ -349,6 +384,30 @@ impl SourceSnapshot {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+    #[cfg(windows)]
+    #[test]
+    fn output_check_allows_metadata_only_changes_but_not_content_changes() {
+        use std::os::windows::fs::FileTimesExt;
+        let root = temporary();
+        let path = root.join("stage.jxl");
+        fs::write(&path, b"verified output").unwrap();
+        let cancel = AtomicBool::new(false);
+        let snapshot = SourceSnapshot::capture(&path, &cancel).unwrap();
+        // Windows may batch the initial write and metadata change into the
+        // same change-time tick when the test runs under heavy parallel load.
+        std::thread::sleep(Duration::from_millis(50));
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_created(
+            UNIX_EPOCH + Duration::from_secs(1_500_000_000),
+        )).unwrap();
+        drop(file);
+        assert!(snapshot.assert_output_unchanged(&cancel).is_ok());
+        assert!(snapshot.assert_unchanged(&cancel).is_err());
+        fs::write(&path, b"modified output").unwrap();
+        assert!(snapshot.assert_output_unchanged(&cancel).is_err());
+        drop(snapshot);
+        fs::remove_dir_all(root).unwrap();
+    }
     fn temporary() -> PathBuf {
         let p = std::env::temp_dir().join(format!(
             "jxlbc-id-{}-{}",

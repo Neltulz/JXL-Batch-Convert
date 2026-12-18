@@ -174,6 +174,7 @@ pub struct PhotoEvidence {
     pub frame: crate::jpeg_inspection::JpegEvidence,
     pub exif: Option<crate::jpeg_exif::ExifOrientation>,
     pub icc: Option<RgbProfile>,
+    pub ancillary_metadata: bool,
 }
 pub fn inspect_photo(path: &Path, approved_srgb: &Path) -> io::Result<PhotoEvidence> {
     let mut bytes = Vec::new();
@@ -194,6 +195,9 @@ pub fn inspect_photo(path: &Path, approved_srgb: &Path) -> io::Result<PhotoEvide
         }
     }
     let mut exif = None;
+    let mut ancillary_metadata = false;
+    let mut jfif = false;
+    let mut adobe_ycbcr = false;
     let mut cleaned = vec![0xff, 0xd8];
     let mut pos = 2usize;
     loop {
@@ -222,29 +226,39 @@ pub fn inspect_photo(path: &Path, approved_srgb: &Path) -> io::Result<PhotoEvide
         let data = &bytes[pos + 2..end];
         match marker {
             0xe1 => {
-                if exif.is_some() {
+                if data.starts_with(b"Exif\0\0") {
+                    if exif.is_some() { return Err(invalid()); }
+                    let parsed = crate::jpeg_exif::inspect_with_retained_source(data)?;
+                    ancillary_metadata |= !parsed.is_orientation_only();
+                    exif = Some(parsed);
+                } else if data.starts_with(b"http://ns.adobe.com/xap/1.0/\0") {
+                    ancillary_metadata = true;
+                } else {
                     return Err(invalid());
                 }
-                let parsed = crate::jpeg_exif::inspect(data)?;
-                if !parsed.is_orientation_only() {
-                    return Err(invalid());
-                }
-                exif = Some(parsed);
             }
             0xe2 => {
                 if icc.is_none() {
                     return Err(invalid());
                 }
             }
+            0xed if data.starts_with(b"Photoshop 3.0\0") => { ancillary_metadata = true; }
+            0xee if data.len() == 12 && data.starts_with(b"Adobe") && data[11] == 1 && !adobe_ycbcr => { adobe_ycbcr = true; }
+            0xe0 if data.starts_with(b"JFIF\0") => { jfif = true; cleaned.extend_from_slice(&bytes[start..end]); }
             _ => cleaned.extend_from_slice(&bytes[start..end]),
         }
         pos = end;
+    }
+    if !jfif && adobe_ycbcr {
+        // The strict frame parser expects a JFIF marker. Synthesize it only in
+        // the inspection buffer for an Adobe YCbCr image; the source is never changed.
+        cleaned.splice(2..2, [0xff,0xe0,0x00,0x10,b'J',b'F',b'I',b'F',0,1,1,0,0,1,0,1,0,0]);
     }
     let mut frame = crate::jpeg_inspection::inspect_lossy_bytes(&cleaned)?;
     if let Some(value) = exif.as_ref() {
         frame.orientation = value.orientation;
     }
-    Ok(PhotoEvidence { frame, exif, icc })
+    Ok(PhotoEvidence { frame, exif, icc, ancillary_metadata })
 }
 
 /// Must be called while the JXL stage is identity-pinned; revalidate after return.

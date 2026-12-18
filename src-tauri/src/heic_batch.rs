@@ -43,7 +43,7 @@ pub fn review(job: HeicJob, message: &str) -> Outcome<MixedReceipt, io::Error> {
         record: json!({"name":name,"status":"error","message":message}),
     }
 }
-pub fn execute(
+pub async fn execute(
     job: HeicJob,
     control: &BatchControl,
     cancel: &AtomicBool,
@@ -61,7 +61,7 @@ pub fn execute(
         .and_then(|s| s.to_str())
         .unwrap_or("source")
         .to_owned();
-    match job.destination.try_exists() {
+    match crate::output_collision::should_skip(&job.destination) {
         Ok(true) => {
             return Outcome::Skipped {
                 value: MixedReceipt::Heic(None),
@@ -76,7 +76,7 @@ pub fn execute(
         }
         Ok(false) => (),
     }
-    let result = (|| {
+    let result = async {
         if control.is_cancelled() || cancel.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -127,6 +127,8 @@ pub fn execute(
             Some(40 * 1024 * 1024),
             encoding,
         )?;
+        drop(_reservation);
+        let converted = converted.for_publication(cancel).await?;
         crate::output_commit::commit_heic(
             converted,
             &job.source,
@@ -134,7 +136,7 @@ pub fn execute(
             cancel,
             timestamps,
         )
-    })();
+    }.await;
     if result
         .as_ref()
         .err()

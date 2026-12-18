@@ -1,5 +1,5 @@
 export type Theme = 'dark' | 'light' | 'system';
-export type Preset = 'default' | 'middle' | 'screenshot' | 'lossless' | 'near-lossless' | 'custom';
+export type Preset = 'default' | 'middle' | 'lossless' | 'near-lossless' | 'custom';
 export interface Settings {
   zoomPercent: number;
   logPanelWidth: number;
@@ -32,7 +32,16 @@ export interface Settings {
   noise: boolean;
   noiseIso: number;
   jpegFallback: boolean;
+  compareNearLossless: boolean;
   appendNames: boolean;
+  filenameHdr: boolean;
+  filenameMode: boolean;
+  filenameBitDepth: boolean;
+  filenameColor: boolean;
+  filenameProgressive: boolean;
+  filenameNoise: boolean;
+  stripFilenameBrackets: boolean;
+
   outputPrefix: string;
   outputSuffix: string;
   copyOutputCreationTime: boolean;
@@ -208,6 +217,20 @@ export interface OriginalReview {
   reasons: string[];
   message: string;
 }
+export interface OriginalActionResult {
+  type: 'original-action-result';
+  fileId: string;
+  sourcePath: string;
+  status: OriginalReview['status'];
+  message: string;
+  destinationPath?: string;
+  stagingPath?: string;
+  canMove: boolean;
+}
+export interface AuthorizedDrop {
+  paths: string[];
+  position: { x: number; y: number };
+}
 export interface ConversionResult {
   name: string;
   status: string;
@@ -223,11 +246,14 @@ export interface EncoderCapabilityInfo {
   supportedOptions: string[];
 }
 export type ConversionEvent =
+  | OriginalActionResult
+  | { type: 'preparing'; completed: number; total: number }
   | { type: 'started'; total: number }
   | {
       type: 'file';
       fileId: string;
       name: string;
+      sourcePath?: string;
       status: 'running' | 'success' | 'error' | 'needs-review' | 'skipped' | 'cancelled';
       message: string;
       outputPath?: string;
@@ -241,6 +267,7 @@ export type ConversionEvent =
   | { type: 'original-invalidated'; fileId: string }
   | { type: 'warning'; name: string; message: string }
   | { type: 'progress'; completed: number; total: number }
+  | { type: 'staging'; completed: number; total: number }
   | { type: 'pause-state'; paused: boolean }
   | { type: 'finished'; summary: BatchSummary };
 export type Result<T> = { ok: true; value: T } | { ok: false; error: string };

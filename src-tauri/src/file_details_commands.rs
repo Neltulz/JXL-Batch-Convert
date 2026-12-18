@@ -64,7 +64,7 @@ fn inspect(path: &Path) -> FileDetails {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "exr" | "iff") {
+    if !matches!(extension.as_str(), "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "exr" | "iff") {
         return unavailable("Metadata inspection is not supported for this format yet.");
     }
     let cancel = AtomicBool::new(false);
@@ -76,7 +76,7 @@ fn inspect(path: &Path) -> FileDetails {
         let snapshot = SourceSnapshot::capture(path, &cancel).map_err(|_| ())?;
         let pin = snapshot.pin_read_only(&cancel).map_err(|_| ())?;
         let details = match extension.as_str() {
-            "jpg" | "jpeg" => match std::fs::File::open(path).and_then(jpeg_metadata::inspect) {
+            "jpg" | "jpeg" | "jpe" | "jfif" => match std::fs::File::open(path).and_then(jpeg_metadata::inspect) {
                 Ok(info) => FileDetails {
                     metadata: ImageMetadata {
                         width: Some(info.width.into()),

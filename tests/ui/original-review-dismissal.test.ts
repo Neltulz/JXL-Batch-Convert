@@ -69,3 +69,28 @@ it('keeps entries visible when dismissal fails', async () => {
   await vi.waitFor(() => expect(model.error).toBe('Cannot save dismissal'));
   expect(model.originalReviews).toHaveLength(1);
 });
+
+it('shows a live retained original and dismisses it without changing its conversion result', () => {
+  const model = new AppController();
+  const persist = vi.fn();
+  Object.defineProperty(window, 'desktop', { configurable: true, value: { dismissOriginalReviews: persist } });
+  const root = render(OriginalReview, { model });
+  const path = 'C:\\in\\photo.png';
+  flushSync(() => {
+    model.handleConversion({
+      type: 'file', fileId: 'photo', name: 'photo.png', status: 'success',
+      message: 'Converted.', outputPath: 'C:\\out\\photo.jxl'
+    });
+    model.handleConversion({
+      type: 'original-action-result', fileId: 'photo', sourcePath: path, status: 'kept',
+      message: 'Protected original retained for review.', canMove: true
+    });
+  });
+  expect(root.textContent).toContain(path);
+  expect(root.textContent).toContain('Choose folder to move original…');
+  expect(model.results.photo).toMatchObject({ status: 'success', original: { status: 'kept', sourcePath: path } });
+  flushSync(() => [...root.querySelectorAll('button')].find((button) => button.textContent?.trim() === 'Dismiss')!.click());
+  expect(root.textContent).not.toContain(path);
+  expect(persist).not.toHaveBeenCalled();
+  expect(model.results.photo.original?.status).toBe('kept');
+});

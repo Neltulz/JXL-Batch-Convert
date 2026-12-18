@@ -49,7 +49,7 @@ fn valid(a: &Attempt) -> bool {
         && a.source.is_absolute()
         && a.stage.is_absolute()
         && a.destination.is_absolute()
-        && a.stage.parent() == a.destination.parent()
+        && crate::output_transaction::valid_stage_location(&a.source, &a.stage, &a.destination)
         && a.stage != a.destination
         && a.source != a.destination
         && [&a.source_identity, &a.stage_identity].iter().all(|i| {

@@ -30,6 +30,7 @@ pub struct PngJob {
     pub expected_identity: SourceIdentity,
 }
 
+#[allow(dead_code)] // The private batch service returns this report for its callers and tests.
 pub struct PngBatchReport {
     pub results: BatchResults<Completed<Option<CommitReceipt>>, BatchError<io::Error>>,
     pub resource_error: Option<String>,
@@ -380,7 +381,7 @@ fn run_with_probe<
             control,
             checkpoint,
             |job, control| {
-                execute_job(
+                crate::publication_phase::single(execute_job(
                     job,
                     control,
                     &child_cancel,
@@ -392,7 +393,8 @@ fn run_with_probe<
                     &failure,
                     None,
                     None,
-                )
+                    None,
+                ))
             },
             event,
         )
@@ -406,7 +408,15 @@ fn run_with_probe<
     })
 }
 
-pub(crate) fn execute_job(
+pub(crate) struct ComparisonPlan<'a> {
+    pub base: &'a std::path::Path,
+    pub target: &'a std::path::Path,
+    pub checkpoint: &'a QueueCheckpoint,
+    pub id: &'a str,
+    pub rename_new: bool,
+}
+
+pub(crate) async fn execute_job(
     job: PngJob,
     control: &BatchControl,
     child_cancel: &AtomicBool,
@@ -418,6 +428,7 @@ pub(crate) fn execute_job(
     failure: &Mutex<Option<String>>,
     retry: Option<RenameRetry<'_>>,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
+    comparison: Option<ComparisonPlan<'_>>,
 ) -> Outcome<Option<CommitReceipt>, io::Error> {
     let name = job
         .source
@@ -425,7 +436,7 @@ pub(crate) fn execute_job(
         .and_then(|n| n.to_str())
         .unwrap_or("source")
         .to_owned();
-    match job.destination.try_exists() {
+    match crate::output_collision::should_skip(&job.destination) {
         Ok(true) if retry.is_none() => {
             return Outcome::Skipped {
                 value: None,
@@ -440,7 +451,7 @@ pub(crate) fn execute_job(
         }
         Ok(_) => {}
     }
-    let result = (|| {
+    let result = async {
         if child_cancel.load(Ordering::Relaxed) || control.is_cancelled() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -450,12 +461,12 @@ pub(crate) fn execute_job(
         let directory = job.destination.parent().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "Output directory missing")
         })?;
-        let (dimensions, assumed_srgb) = crate::pixel_conversion::png_properties(
-            &job.source,
-            &job.expected_identity,
-            child_cancel,
-            encoding.assumes_untagged_srgb(),
-        )?;
+        let is_jxl = job.source.extension().and_then(|v| v.to_str()).is_some_and(|v| v.eq_ignore_ascii_case("jxl"));
+        let (dimensions, assumed_srgb) = if is_jxl {
+            (crate::pixel_conversion::jxl_properties(&job.source, &job.expected_identity, tools.inspector, child_cancel, timeout)?, false)
+        } else {
+            crate::pixel_conversion::png_properties(&job.source, &job.expected_identity, child_cancel, encoding.assumes_untagged_srgb())?
+        };
         let mut estimate = crate::resource_estimate::estimate(
             job.expected_identity.size,
             reserves.job_memory_mib(),
@@ -463,6 +474,7 @@ pub(crate) fn execute_job(
         )
         .map_err(io::Error::other)?;
         estimate.output_bytes = estimate.output_bytes.max(1024 * 1024);
+        if comparison.is_some() { estimate.output_bytes = estimate.output_bytes.saturating_mul(2); }
         let _reservation = budget.reserve(estimate, child_cancel, |needed, active| {
             if control.is_cancelled() {
                 return Err(io::Error::new(
@@ -472,7 +484,11 @@ pub(crate) fn execute_job(
             }
             resource_monitor::probe_resources(directory, &job.journal_dir, needed, active, reserves)
         })?;
-        let stage = convert_png_with_limit(
+        let stage = if is_jxl {
+            crate::pixel_conversion::convert_jxl_with_limit(&job.source, directory, &job.journal_dir,
+                Tools { encoder: tools.encoder, decoder: tools.decoder, inspector: tools.inspector },
+                child_cancel, timeout, &job.expected_identity, encoding, Some(estimate.output_bytes))?
+        } else { convert_png_with_limit(
             &job.source,
             directory,
             &job.journal_dir,
@@ -486,23 +502,64 @@ pub(crate) fn execute_job(
             Some(&job.expected_identity),
             encoding,
             Some(estimate.output_bytes),
-        )?;
+        )? };
         if child_cancel.load(Ordering::Relaxed) || control.is_cancelled() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
-                "Batch cancelled; stage retained for review",
+                "Batch cancelled",
             ));
         }
-        let receipt = commit_png_with_policy(
-            stage,
-            &job.source,
-            &job.destination,
-            child_cancel,
-            retry,
-            timestamps,
-        )?;
-        Ok((receipt, assumed_srgb))
-    })();
+        let mut winning_lossless = false;
+        let mut destination = job.destination.clone();
+        let mut selected = stage;
+        if let Some(plan) = comparison.as_ref() {
+            let mut lossless_settings = encoding.encoder().clone();
+            lossless_settings.distance = 0.0;
+            lossless_settings.math_mode = "modular".into();
+            lossless_settings.noise = false;
+            lossless_settings.output_bit_depth = crate::encoder_arguments::OutputBitDepth::Auto;
+            lossless_settings.alpha_distance = 0.0;
+            lossless_settings.keep_invisible = true;
+            let lossless = PngEncoding::new(lossless_settings, encoding.threads())?.with_untagged_srgb(encoding.assumes_untagged_srgb());
+            let tools_for_candidate = Tools { encoder: tools.encoder, decoder: tools.decoder, inspector: tools.inspector };
+            let alternative = if is_jxl {
+                crate::pixel_conversion::convert_jxl_with_limit(&job.source, directory, &job.journal_dir,
+                    tools_for_candidate, child_cancel, timeout, &job.expected_identity, &lossless, Some(estimate.output_bytes / 2))?
+            } else {
+                convert_png_with_limit(&job.source, directory, &job.journal_dir,
+                    tools_for_candidate, child_cancel, timeout, Some(&job.expected_identity), &lossless, Some(estimate.output_bytes / 2))?
+            };
+            if alternative.output_bytes() <= selected.output_bytes() {
+                winning_lossless = true;
+                destination = plan.target.to_owned();
+                if destination != job.destination {
+                    if !plan.rename_new && crate::output_collision::should_skip(&destination)? {
+                        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "The lossless comparison output already exists."));
+                    }
+                    plan.checkpoint.revise_active_output(plan.id, &job.destination, &destination)?;
+                }
+                selected.discard()?;
+                selected = alternative;
+            } else {
+                alternative.discard()?;
+            }
+        }
+        drop(_reservation);
+        let selected = selected.for_publication(child_cancel).await?;
+        let receipt = if winning_lossless {
+            let plan = comparison.as_ref().expect("comparison exists");
+            let mut update = |old: &std::path::Path, new: &std::path::Path| {
+                plan.checkpoint.revise_active_output(plan.id, old, new)
+            };
+            let alt_retry = if plan.rename_new {
+                Some(RenameRetry { base: plan.base, checkpoint_update: &mut update })
+            } else { None };
+            commit_png_with_policy(selected, &job.source, &destination, child_cancel, alt_retry, timestamps)?
+        } else {
+            commit_png_with_policy(selected, &job.source, &destination, child_cancel, retry, timestamps)?
+        };
+        Ok((receipt, assumed_srgb, winning_lossless))
+    }.await;
     if result
         .as_ref()
         .err()
@@ -521,11 +578,11 @@ pub(crate) fn execute_job(
         )));
     }
     match result {
-        Ok((receipt, assumed_srgb)) => {
+        Ok((receipt, assumed_srgb, winning_lossless)) => {
             let destination = receipt.destination.clone();
             Outcome::Success {
                 value: Some(receipt),
-                record: json!({"name":name,"status":"success", "outputPath":destination, "sourceColor": if assumed_srgb { "sRGB-assumed" } else { "sRGB" }}),
+                record: json!({"name":name,"status":"success", "outputPath":destination, "sourceColor": if assumed_srgb { "sRGB-assumed" } else { "sRGB" }, "comparisonWon": winning_lossless, "message": if winning_lossless { "Pixel lossless was smaller than near lossless and was selected." } else { "Converted." }}),
             }
         }
         Err(_) if child_cancel.load(Ordering::Relaxed) || control.is_cancelled() => {

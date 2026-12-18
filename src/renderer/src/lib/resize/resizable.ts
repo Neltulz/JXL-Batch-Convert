@@ -15,17 +15,23 @@ export function resizable(
 ): { update(options: ResizeOptions): void; destroy(): void } {
   let options = initial;
   let drag: { pointer: number; coordinate: number; size: number; current: number } | undefined;
+  let frame = 0;
   let previousCursor = '';
   let previousSelection = '';
   function finish(commit: boolean): void {
     if (!drag) return;
     const previous = drag;
     drag = undefined;
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
     document.documentElement.style.cursor = previousCursor;
     document.documentElement.style.userSelect = previousSelection;
     node.classList.remove('resizing');
     if (node.hasPointerCapture(previous.pointer)) node.releasePointerCapture(previous.pointer);
-    if (commit) options.oncommit(previous.current);
+    if (commit) {
+      options.onresize(previous.current);
+      options.oncommit(previous.current);
+    }
     else {
       options.onresize(previous.size);
       options.oncancel?.();
@@ -56,7 +62,10 @@ export function resizable(
       options.direction,
       options.bounds()
     );
-    options.onresize(drag.current);
+    if (!frame) frame = requestAnimationFrame(() => {
+      frame = 0;
+      if (drag) options.onresize(drag.current);
+    });
   }
   const up = (event: PointerEvent): void => {
     if (drag?.pointer === event.pointerId) finish(true);
@@ -94,6 +103,8 @@ export function resizable(
       options = value;
     },
     destroy() {
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0;
       if (drag) {
         const pointer = drag.pointer;
         drag = undefined;

@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { flushSync } from 'svelte';
-import FileQueue from '../../src/renderer/src/components/FileQueue.svelte';
+import RecoveryPanel from '../../src/renderer/src/components/files/RecoveryPanel.svelte';
 import { cleanup, render } from './helpers';
 import { AppController } from '../../src/renderer/src/lib/controller.svelte';
 import { defaultSettings } from '../../src/shared/settings';
@@ -145,7 +145,7 @@ it('keeps failed-only retries independent from pending, cancelled, and completed
   expect(model.results.success.original?.id).toBe('completed-action');
 });
 
-it('does not start another conversion when every queued file is already completed', async () => {
+it('allows an explicit new conversion when every queued file is already completed', async () => {
   const model = new AppController();
   const startBatch = vi.fn(async () => {});
   Object.defineProperty(window, 'desktop', { configurable: true, value: { startBatch } });
@@ -161,8 +161,8 @@ it('does not start another conversion when every queued file is already complete
   ];
   model.statuses = { done: 'success' };
   await model.start();
-  expect(startBatch).not.toHaveBeenCalled();
-  expect(model.running).toBe(false);
+  expect(startBatch).toHaveBeenCalledWith({ fileIds: ['done'], settings: defaultSettings() });
+  expect(model.running).toBe(true);
 });
 
 it('offers explicit interrupted recovery without starting a conversion', () => {
@@ -171,7 +171,7 @@ it('offers explicit interrupted recovery without starting a conversion', () => {
   model.info = { ...model.info, recoveryAvailable: true };
   model.recoverableQueue = { pending: 318, uncertain: 6, finished: 1005 };
   const recover = vi.spyOn(model, 'recoverQueue').mockResolvedValue();
-  const root = render(FileQueue, { model });
+  const root = render(RecoveryPanel, { model });
   const button = [...root.querySelectorAll<HTMLButtonElement>('button')].find((entry) =>
     entry.textContent?.includes('Recover interrupted and not-started files')
   )!;
@@ -185,7 +185,7 @@ it('offers explicit interrupted recovery without starting a conversion', () => {
 it('shows retained recovery without unavailable actions in default builds', () => {
   const model = new AppController();
   model.recoverableQueue = { pending: 1, uncertain: 0, finished: 0 };
-  const root = render(FileQueue, { model });
+  const root = render(RecoveryPanel, { model });
   expect(root.textContent).toContain('Recovery actions are unavailable in this build');
   expect([...root.querySelectorAll('button')].some((button) => button.textContent?.includes('Archive previous batch'))).toBe(false);
 });
@@ -205,4 +205,27 @@ it('makes forward progress past failed files without excluding budget-deferred f
   expect(model.recoverySkippedIds).toEqual(['failed']);
   await model.retryRecoveryFailures();
   expect(model.recoverySkippedIds).toEqual([]);
+});
+
+it('shows archived interrupted and pending file paths for review', () => {
+  const model = new AppController();
+  model.archivedQueues = [
+    {
+      path: 'archive.json',
+      files: [
+        { path: 'interrupted.png', state: 'active' },
+        { path: 'pending.png', state: 'pending' }
+      ]
+    }
+  ];
+  const root = render(RecoveryPanel, { model });
+  expect(root.textContent).toContain('Archived batch records (1)');
+  flushSync(() => root.querySelector<HTMLElement>('[role="button"]')!.click());
+  flushSync(() =>
+    [...root.querySelectorAll<HTMLElement>('[role="button"]')]
+      .find((entry) => entry.textContent?.includes('archive.json'))!
+      .click()
+  );
+  expect(root.textContent).toContain('Interrupted; review before retrying: interrupted.png');
+  expect(root.textContent).toContain('Not started: pending.png');
 });

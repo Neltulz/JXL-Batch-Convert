@@ -81,6 +81,19 @@ pub struct VerifiedJxr {
     embedded_icc: bool,
 }
 impl VerifiedJxr {
+    pub(crate) async fn for_publication(self, cancel: &AtomicBool) -> io::Result<Self> {
+        let Self {stage, verified, source, source_pin, _stage_pin, encoding, embedded_icc} = self;
+        drop((source_pin, _stage_pin));
+        let (stage, verified, source) = crate::publication_phase::Detached::new(stage, verified, source).resume(cancel).await?;
+        let source_pin = source.pin_read_only(cancel)?;
+        let stage_snapshot = SourceSnapshot::capture_output(stage.path(), cancel)?;
+        if !crate::source_identity::same_verified_output(&stage_snapshot.identity, verified.identity()) {
+            return Err(io::Error::other("JXL stage changed before it could be pinned"));
+        }
+        let _stage_pin = stage_snapshot.pin_read_only(cancel)?;
+        Ok(Self {stage, verified, source, source_pin, _stage_pin, encoding, embedded_icc})
+    }
+
     pub(crate) fn into_commit_parts(
         self,
     ) -> (
@@ -422,12 +435,14 @@ fn convert_mode(
         scratch,
         &scratch.join(format!("jxr-input-journal-{}", uuid::Uuid::new_v4())),
     )?;
+    crate::batch_staging::track_unfinished_intermediate(&input)?;
     let mut input_writer = input.begin_stream(INPUT_LIMIT as u64, cancel)?;
     for chunk in tagged.chunks(1024 * 1024) {
         input_writer.write_chunk(chunk, cancel)?;
     }
     input_writer.finish(cancel)?;
     let input_verified = input.capture_after_encoding(cancel)?;
+    crate::batch_staging::track_intermediate(&input, &input_verified)?;
     use sha2::{Digest, Sha256};
     if input_verified.identity().sha256 != format!("{:x}", Sha256::digest(&tagged)) {
         return Err(invalid("JPEG XR intermediate content changed"));
@@ -437,7 +452,7 @@ fn convert_mode(
         return Err(invalid("JPEG XR intermediate changed"));
     }
     let input_pin = input_snapshot.pin_read_only(cancel)?;
-    let stage = StagedOutput::create(
+    let stage = crate::batch_staging::create_jxl(
         destination_dir,
         &scratch.join(format!("jxr-output-journal-{}", uuid::Uuid::new_v4())),
     )?;

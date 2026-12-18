@@ -93,6 +93,8 @@ pub fn prepare(
     let scratch = scratch_root.join(format!("jxl-avif-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&scratch)?;
     let scratch_guard = crate::output_commit::journal_io::LockedDirectory::open(&scratch)?;
+    #[cfg(windows)]
+    crate::batch_staging::track_directory(&scratch, &scratch_guard)?;
     let output = scratch.join("decoded.png");
     #[cfg(windows)]
     let reserved = {
@@ -110,6 +112,8 @@ pub fn prepare(
     };
     #[cfg(windows)]
     let reserved_identity = crate::source_identity::fingerprint(&reserved, cancel)?;
+    #[cfg(windows)]
+    crate::batch_staging::track_mutable_file(&output, &reserved_identity)?;
     let args = vec![
         "--size-limit".into(),
         pixels.to_string().into(),
@@ -176,6 +180,8 @@ pub fn prepare(
     if snapshot.identity != decoded_identity {
         return Err(invalid("AVIF intermediate changed during handoff"));
     }
+    #[cfg(windows)]
+    crate::batch_staging::track_file(&output, &decoded_identity)?;
     #[cfg(windows)]
     let output_pin = snapshot.pin_read_only(cancel)?;
     if snapshot.identity.size == 0 || snapshot.identity.size > max_bytes {

@@ -255,8 +255,11 @@ mod windows {
             scratch,
             &scratch.join(format!("rgb-journal-{}", uuid::Uuid::new_v4())),
         )?;
+        #[cfg(windows)]
+        crate::batch_staging::track_unfinished_intermediate(&stage)?;
         stage.write_bounded(&encoded, budget, cancel)?;
         let verified = stage.capture_after_encoding(cancel)?;
+        crate::batch_staging::track_intermediate(&stage, &verified)?;
         use sha2::{Digest, Sha256};
         if verified.identity().sha256 != format!("{:x}", Sha256::digest(&encoded)) {
             return Err(bad("Stage bytes changed"));

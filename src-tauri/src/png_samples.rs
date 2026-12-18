@@ -5,7 +5,12 @@ use std::{
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
-const MAX_ENCODED: u64 = 64 * 1024 * 1024;
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub encoded: usize,
+    pub samples: usize,
+}
+pub(crate) const STANDARD: Limits = Limits { encoded: MAX_SAMPLES, samples: MAX_SAMPLES };
 const MAX_SAMPLES: usize = 64 * 1024 * 1024;
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -82,7 +87,7 @@ fn validate_palette_indices(encoded: &[u8], cancel: &AtomicBool) -> io::Result<(
     Ok(())
 }
 
-fn decode(encoded: &[u8], cancel: &AtomicBool) -> io::Result<Samples> {
+fn decode(encoded: &[u8], cancel: &AtomicBool, sample_limit: usize) -> io::Result<Samples> {
     if cancel.load(Ordering::Relaxed) {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
@@ -110,10 +115,31 @@ fn decode(encoded: &[u8], cancel: &AtomicBool) -> io::Result<Samples> {
         return Err(invalid("Unsupported PNG sample format"));
     }
     let count = reader.output_buffer_size();
-    if count == 0 || count > MAX_SAMPLES {
+    if count == 0 || count > sample_limit {
         return Err(invalid("Decoded PNG samples exceed verification limit"));
     }
     let mut bytes = vec![0; count];
+    if count > MAX_SAMPLES {
+        // Check cancellation between rows for admitted large still images.
+        let (width, height) = (reader.info().width, reader.info().height);
+        if reader.info().animation_control.is_some() {
+            return Err(invalid("Unexpected animated PNG"));
+        }
+        let stride = reader.output_line_size(width);
+        for dest in bytes.chunks_exact_mut(stride) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "PNG verification cancelled"));
+            }
+            let row = reader.next_row().map_err(|_| invalid("PNG sample decoding failed"))?
+                .filter(|row| row.data().len() == stride)
+                .ok_or_else(|| invalid("Incomplete PNG samples"))?;
+            dest.copy_from_slice(row.data());
+        }
+        if reader.next_row().map_err(|_| invalid("PNG sample decoding failed"))?.is_some() {
+            return Err(invalid("Excess PNG samples"));
+        }
+        return Ok(Samples { width, height, depth, color, bytes });
+    }
     let frame = reader
         .next_frame(&mut bytes)
         .map_err(|_| invalid("PNG sample decoding failed"))?;
@@ -139,17 +165,77 @@ pub fn compare(
     output: &[u8],
     lossless: bool,
     cancel: &AtomicBool,
-) -> io::Result<()> {
+) -> io::Result<bool> {
+    compare_file(source, output, Comparison {
+        exact_color: lossless,
+        exact_alpha: true,
+        keep_invisible: true,
+    }, cancel)
+}
+
+pub(crate) struct Comparison {
+    pub exact_color: bool,
+    pub exact_alpha: bool,
+    pub keep_invisible: bool,
+}
+
+pub(crate) fn compare_file(
+    source: &Path,
+    output: &[u8],
+    comparison: Comparison,
+    cancel: &AtomicBool,
+) -> io::Result<bool> {
+    compare_file_with_limits(source, output, comparison, cancel, STANDARD)
+}
+
+pub(crate) fn compare_file_with_limits(
+    source: &Path, output: &[u8], comparison: Comparison, cancel: &AtomicBool, limits: Limits,
+) -> io::Result<bool> {
     let mut bytes = Vec::new();
     File::open(source)?
-        .take(MAX_ENCODED + 1)
+        .take(limits.encoded as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_ENCODED || output.len() as u64 > MAX_ENCODED {
+    compare_bounded(&bytes, output, comparison, cancel, limits)
+}
+
+pub(crate) fn compare_encoded(source: &[u8], output: &[u8], comparison: Comparison, cancel: &AtomicBool) -> io::Result<bool> {
+    compare_bounded(source, output, comparison, cancel, STANDARD)
+}
+
+fn compare_bounded(source: &[u8], output: &[u8], comparison: Comparison, cancel: &AtomicBool, limits: Limits) -> io::Result<bool> {
+    if source.len() > limits.encoded || output.len() > limits.encoded {
         return Err(invalid("PNG exceeds verification size limit"));
     }
-    let original = decode(&bytes, cancel)?;
-    drop(bytes);
-    let converted = decode(output, cancel)?;
+    let original = decode(source, cancel, limits.samples)?;
+    let converted = decode(output, cancel, limits.samples)?;
+    // Encoders may omit an alpha channel when every source pixel is opaque.
+    // Prove opacity from decoded samples before treating the layouts as equivalent.
+    let omitted_alpha = matches!((original.color, converted.color),
+        (png::ColorType::Rgba, png::ColorType::Rgb)
+        | (png::ColorType::GrayscaleAlpha, png::ColorType::Grayscale));
+    if omitted_alpha && original.width == converted.width && original.height == converted.height
+        && original.depth == converted.depth {
+        let sample_bytes = if original.depth == png::BitDepth::Sixteen { 2 } else { 1 };
+        let color_channels = if original.color == png::ColorType::Rgba { 3 } else { 1 };
+        let color_bytes = color_channels * sample_bytes;
+        let source_stride = color_bytes + sample_bytes;
+        if original.bytes.len() / source_stride != converted.bytes.len() / color_bytes {
+            return Err(invalid("Decoded PNG geometry, alpha or precision differs"));
+        }
+        for (index, (source_pixel, output_pixel)) in original.bytes.chunks_exact(source_stride)
+            .zip(converted.bytes.chunks_exact(color_bytes)).enumerate() {
+            if index % 4096 == 0 && cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "PNG verification cancelled"));
+            }
+            if source_pixel[color_bytes..].iter().any(|&byte| byte != 255) {
+                return Err(invalid("PNG output omitted non-opaque alpha"));
+            }
+            if comparison.exact_color && source_pixel[..color_bytes] != *output_pixel {
+                return Err(invalid("Lossless PNG samples differ"));
+            }
+        }
+        return Ok(true);
+    }
     if original.width != converted.width
         || original.height != converted.height
         || original.depth != converted.depth
@@ -158,15 +244,7 @@ pub fn compare(
     {
         return Err(invalid("Decoded PNG geometry, alpha or precision differs"));
     }
-    if lossless && original.bytes != converted.bytes {
-        return Err(invalid("Lossless PNG samples differ"));
-    }
-    if !lossless
-        && matches!(
-            original.color,
-            png::ColorType::Rgba | png::ColorType::GrayscaleAlpha
-        )
-    {
+    if matches!(original.color, png::ColorType::Rgba | png::ColorType::GrayscaleAlpha) {
         let bytes_per_sample = if original.depth == png::BitDepth::Sixteen {
             2
         } else {
@@ -177,7 +255,8 @@ pub fn compare(
         } else {
             2
         };
-        let stride = bytes_per_sample * channels;
+        let color_bytes = bytes_per_sample * (channels - 1);
+        let stride = color_bytes + bytes_per_sample;
         for (index, (a, b)) in original
             .bytes
             .chunks_exact(stride)
@@ -190,12 +269,19 @@ pub fn compare(
                     "PNG verification cancelled",
                 ));
             }
-            if a[(channels - 1) * bytes_per_sample..] != b[(channels - 1) * bytes_per_sample..] {
-                return Err(invalid("Lossy PNG alpha samples differ"));
+            let source_alpha = &a[color_bytes..];
+            if comparison.exact_alpha && source_alpha != &b[color_bytes..] {
+                return Err(invalid("PNG alpha samples differ"));
+            }
+            let check_color = comparison.keep_invisible || source_alpha.iter().any(|byte| *byte != 0);
+            if comparison.exact_color && check_color && a[..color_bytes] != b[..color_bytes] {
+                return Err(invalid("Lossless PNG samples differ"));
             }
         }
+    } else if comparison.exact_color && original.bytes != converted.bytes {
+        return Err(invalid("Lossless PNG samples differ"));
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -221,7 +307,44 @@ mod tests {
             e.set_palette(vec![0, 0, 0]);
             e.write_header().unwrap().write_image_data(&[3]).unwrap();
         }
-        assert!(decode(&bytes, &AtomicBool::new(false)).is_err());
+        assert!(decode(&bytes, &AtomicBool::new(false), MAX_SAMPLES).is_err());
+    }
+    #[test]
+    fn transparency_overrides_relax_only_the_requested_samples() {
+        let cancel = AtomicBool::new(false);
+        let rgba = |pixel: [u8; 4]| png(&pixel, png::BitDepth::Eight, png::ColorType::Rgba);
+        let options = |exact_alpha, keep_invisible| Comparison { exact_color: true, exact_alpha, keep_invisible };
+        let transparent = rgba([1, 2, 3, 0]);
+        let different_rgb = rgba([4, 5, 6, 0]);
+        assert!(compare_encoded(&transparent, &different_rgb, options(true, true), &cancel).is_err());
+        assert!(compare_encoded(&transparent, &different_rgb, options(true, false), &cancel).is_ok());
+        let translucent = rgba([1, 2, 3, 50]);
+        let different_alpha = rgba([1, 2, 3, 52]);
+        assert!(compare_encoded(&translucent, &different_alpha, options(true, false), &cancel).is_err());
+        assert!(compare_encoded(&translucent, &different_alpha, options(false, false), &cancel).is_ok());
+        assert!(compare_encoded(&translucent, &different_rgb, options(false, false), &cancel).is_err());
+    }
+    #[test]
+    fn omitted_alpha_requires_opaque_source_and_preserves_lossless_samples() {
+        let root = std::env::temp_dir().join(format!("png-alpha-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("in.png");
+        let cancel = AtomicBool::new(false);
+        for depth in [png::BitDepth::Eight, png::BitDepth::Sixteen] {
+            let bytes = if depth == png::BitDepth::Eight { 1 } else { 2 };
+            let mut pixel = vec![42; 4 * bytes];
+            pixel[3 * bytes..].fill(255);
+            std::fs::write(&source, png(&pixel, depth, png::ColorType::Rgba)).unwrap();
+            let output = png(&pixel[..3 * bytes], depth, png::ColorType::Rgb);
+            assert!(compare(&source, &output, true, &cancel).is_ok());
+            let mut altered = pixel[..3 * bytes].to_vec();
+            altered[0] ^= 1;
+            assert!(compare(&source, &png(&altered, depth, png::ColorType::Rgb), true, &cancel).is_err());
+            pixel[3 * bytes] = 254;
+            std::fs::write(&source, png(&pixel, depth, png::ColorType::Rgba)).unwrap();
+            assert!(compare(&source, &output, false, &cancel).is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn rejects_changed_lossless_samples_and_changed_lossy_alpha() {

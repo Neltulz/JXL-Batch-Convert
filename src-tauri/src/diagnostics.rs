@@ -51,17 +51,6 @@ fn redacted(input: &str) -> String {
             {
                 return "[redacted sensitive line]".to_owned();
             }
-            let b = line.as_bytes();
-            for i in 0..b.len() {
-                if (i + 2 < b.len()
-                    && b[i].is_ascii_alphabetic()
-                    && b[i + 1] == b':'
-                    && matches!(b[i + 2], b'\\' | b'/'))
-                    || (i + 1 < b.len() && b[i] == b'\\' && b[i + 1] == b'\\')
-                {
-                    return format!("{}[path redacted]", &line[..i]);
-                }
-            }
             line.to_owned()
         })
         .collect::<Vec<_>>()
@@ -70,12 +59,16 @@ fn redacted(input: &str) -> String {
 pub struct CheckpointInfo {
     pub status: &'static str,
     pub counts: BTreeMap<String, usize>,
+    pub failure_reasons: BTreeMap<String, usize>,
+    pub failed_files: Vec<String>,
 }
 /// Treat invalid/unreadable checkpoint contents as a status, never as trusted evidence.
 pub fn inspect_checkpoint(directory: &Path) -> CheckpointInfo {
     let fallback = || CheckpointInfo {
         status: "unreadable",
         counts: BTreeMap::new(),
+        failure_reasons: BTreeMap::new(),
+        failed_files: Vec::new(),
     };
     let path = directory.join("batch-queue.json");
     match std::fs::symlink_metadata(&path) {
@@ -83,6 +76,8 @@ pub fn inspect_checkpoint(directory: &Path) -> CheckpointInfo {
             return CheckpointInfo {
                 status: "none",
                 counts: BTreeMap::new(),
+                failure_reasons: BTreeMap::new(),
+        failed_files: Vec::new(),
             }
         }
         Err(_) => return fallback(),
@@ -124,9 +119,31 @@ pub fn inspect_checkpoint(directory: &Path) -> CheckpointInfo {
         };
         *counts.entry(key.to_owned()).or_insert(0) += 1;
     }
+    let mut failure_reasons = BTreeMap::new();
+    for result in checkpoint.results.values() {
+        if result.get("status").and_then(Value::as_str) != Some("error") {
+            continue;
+        }
+        if let Some(reason) = result.get("message").and_then(Value::as_str)
+            .and_then(crate::batch_adapter::safe_unsupported_message)
+        {
+            *failure_reasons.entry(reason.to_owned()).or_insert(0) += 1;
+        }
+    }
+    let failed_files = checkpoint.files.iter().filter_map(|file| {
+        let id = file.get("id")?.as_str()?;
+        let result = checkpoint.results.get(id)?;
+        if result.get("status")?.as_str()? != "error" { return None; }
+        let source = file.get("path").and_then(Value::as_str).unwrap_or("unknown");
+        let output = file.get("plannedOutput").and_then(Value::as_str).unwrap_or("not planned");
+        let reason = result.get("message").and_then(Value::as_str).unwrap_or("not recorded");
+        Some(format!("Source: {}\nPlanned output: {}\nReason: {}", redacted(source), redacted(output), redacted(reason)))
+    }).take(25).collect();
     CheckpointInfo {
         status: "valid",
         counts,
+        failure_reasons,
+        failed_files,
     }
 }
 pub fn format(
@@ -202,6 +219,11 @@ pub fn format(
         ));
     }
     if matches!(request.kind, Kind::Verbose) {
+        if !checkpoint.failed_files.is_empty() {
+            lines.push(String::new());
+            lines.push("Recorded failed files (up to 25):".into());
+            lines.extend(checkpoint.failed_files.iter().cloned());
+        }
         let mut safe = serde_json::Map::new();
         for key in [
             "distance",
@@ -230,6 +252,8 @@ pub fn format(
                 serde_json::to_string(&checkpoint.counts)
                     .map_err(|_| "Invalid checkpoint status.")?
             ),
+            format!("Recorded failure reasons: {}", serde_json::to_string(&checkpoint.failure_reasons)
+                .map_err(|_| "Invalid checkpoint failures.")?),
             format!(
                 "Settings (selected non-path fields): {}",
                 Value::Object(safe)
@@ -257,14 +281,15 @@ mod tests {
             &CheckpointInfo {
                 status: "valid",
                 counts: BTreeMap::new(),
+                failure_reasons: BTreeMap::new(),
+        failed_files: Vec::new(),
             },
         )
         .unwrap();
-        assert!(!report.contains("person"));
+        assert!(report.contains("C:\\Users\\person\\photo.jpg"));
         assert!(!report.contains("token=secret"));
         assert!(!report.contains("private"));
         assert!(!report.contains("skip"));
-        assert!(report.contains("[path redacted]"));
         assert!(report.contains("distance"));
         let req: Request = serde_json::from_value(
             json!({"kind":"short","entries":[{"level":"error","message":"x".repeat(4001)}]}),
@@ -276,7 +301,9 @@ mod tests {
             &json!({}),
             &CheckpointInfo {
                 status: "none",
-                counts: BTreeMap::new()
+                counts: BTreeMap::new(),
+                failure_reasons: BTreeMap::new(),
+                failed_files: Vec::new(),
             }
         )
         .is_err());

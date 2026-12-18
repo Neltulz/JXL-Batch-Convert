@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import type { AppController } from '../lib/controller.svelte';
   import { bytes } from '../lib/format';
   import { pageFromEnd } from '../lib/log-pagination';
@@ -9,6 +10,13 @@
   let copyStatus = $state('');
   let logPage = $state(0);
   let resultPage = $state(0);
+  let liveResults = $state.raw<[string, (typeof model.results)[string]][]>([]);
+  onMount(() => {
+    const timer = setInterval(() => {
+      if (model.running) liveResults = Object.entries(model.results);
+    }, 500);
+    return () => clearInterval(timer);
+  });
   const fileFormats = $derived(
     new Map(model.files.map((file) => [file.id, file.extension.toLowerCase()]))
   );
@@ -22,7 +30,7 @@
     )
   );
   const visibleResults = $derived.by(() => {
-    const entries = Object.entries(model.results).filter(([id, result]) => {
+    const entries = (model.running ? liveResults : Object.entries(model.results)).filter(([id, result]) => {
       if (clearedResults[id] === result) return false;
       return (
         !failedOnly ||
@@ -88,7 +96,7 @@
     >
       {failedOnly ? 'Show all' : 'Show failures'}
     </Button>
-    {#if Object.keys(model.statuses).length}<Button onclick={() => model.exportResults()}>
+    {#if Object.keys(model.results).length}<Button onclick={() => model.exportResults()}>
         Export results…
       </Button>{/if}
     {#if !model.running && Object.values(model.statuses).some( (status) => ['error', 'needs-review', 'reviewed'].includes(status) )}
@@ -159,7 +167,7 @@
           <Button onclick={() => model.perform(() => window.desktop.revealOutput(fileId))}>
             Show output
           </Button>
-          {#if result.original && ['blocked', 'failed'].includes(result.original.status)}
+          {#if result.original}
             <span>Original: {result.original.message}</span>
           {/if}
         </div>

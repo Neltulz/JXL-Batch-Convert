@@ -279,7 +279,7 @@ it('previews JPEG transcoding accurately for the selected JPEG', () => {
     'JPEG fallback may change the final name'
   );
 });
-it('previews the selected IFF color space even when encoding suffixes are disabled', () => {
+it('hides the IFF color suffix when encoding suffixes are disabled', () => {
   const model = new AppController();
   model.ready = true;
   model.settings.iffColor = 'linear-srgb';
@@ -296,7 +296,8 @@ it('previews the selected IFF color space even when encoding suffixes are disabl
   ];
   model.selectedId = '1';
   const root = render(OutputSettings, { model });
-  expect(root.textContent).toContain('photo [LsRGB].jxl');
+  expect(root.textContent).toContain('image.jxl');
+  expect(root.textContent).not.toContain('[LsRGB]');
 });
 it('removes individual queued files with the shared icon button and blocks removal while running', () => {
   const model = new AppController();

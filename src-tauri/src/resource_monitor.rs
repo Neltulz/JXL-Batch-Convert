@@ -167,7 +167,10 @@ pub fn probe_resources(
         .ancestors()
         .find(|path| path.is_dir())
         .ok_or_else(|| io::Error::other("Journal volume unavailable"))?;
-    let volumes = [available_disk(directory)?, available_disk(existing)?];
+    let mut volumes = vec![available_disk(directory)?, available_disk(existing)?];
+    if let Some(source_drive) = crate::batch_staging::current_source_drive()? {
+        volumes.push(available_disk(&source_drive)?);
+    }
     check_headroom(
         &volumes,
         available_memory()?,

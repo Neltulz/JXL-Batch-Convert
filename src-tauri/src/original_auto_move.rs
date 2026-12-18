@@ -1,8 +1,8 @@
-//! Deferred automatic move/delete for independently reconstructed JPEG bytes.
+//! Deferred original actions using verified conversion receipts.
 //! Run in the coordinator's exclusive post-conversion phase.
 //! Other formats and any uncertainty remain in place for review. No IPC.
 use crate::{
-    jpeg_batch::JpegReceipt,
+    original_protection_evidence::AutomaticReceipt,
     original_eligibility,
     original_move_coordinator::{MoveNotice, MoveRuntime},
 };
@@ -12,10 +12,10 @@ use std::{
     sync::{atomic::AtomicBool, mpsc::Sender},
 };
 
-pub struct DeferredJpegMove {
+pub struct DeferredOriginalAction {
     pub delete: bool,
     pub file_id: String,
-    pub receipt: JpegReceipt,
+    pub receipt: AutomaticReceipt,
     pub destination: PathBuf,
     pub enabled: bool,
     pub keep_if_not_smaller: bool,
@@ -24,8 +24,10 @@ pub struct DeferredJpegMove {
 /// checkpoint. Unsupported protected-original actions fail explicitly.
 #[derive(Clone, Debug)]
 pub struct AutomaticMovePolicy {
-    pub move_reconstructed_jpegs: bool,
-    pub delete_reconstructed_jpegs: bool,
+    pub move_verified_originals: bool,
+    pub delete_verified_originals: bool,
+    pub recycle_verified_originals: bool,
+    protected_folder: Option<String>,
     subfolder: String,
     prefix: String,
     suffix: String,
@@ -45,14 +47,17 @@ impl AutomaticMovePolicy {
         let archive = allow_archive && v["protectedOriginalAction"] == "archive";
         if !(v["originalAction"] == "move"
             || v["originalAction"] == "delete"
-            || (archive && v["originalAction"] == "keep"))
+            || v["originalAction"] == "recycle"
+            || ((archive || v["protectedOriginalAction"] == "move")
+                && v["originalAction"] == "keep"))
             || v["protectOriginals"] != true
             || !(v["protectedOriginalAction"] == "keep"
+                || v["protectedOriginalAction"] == "move"
                 || (allow_archive && v["protectedOriginalAction"] == "archive"))
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Choose Keep, Move or Permanently delete originals with protection enabled, and Keep or Archive protected originals. Recycle and protected moves are not available yet.",
+                "Enable original protection before choosing automatic original actions.",
             ));
         }
         if v["protectedOriginalAction"] == "archive" {
@@ -65,8 +70,19 @@ impl AutomaticMovePolicy {
                 .ok_or_else(|| io::Error::other("Invalid original move policy"))
         };
         Ok(Self {
-            move_reconstructed_jpegs: v["originalAction"] == "move",
-            delete_reconstructed_jpegs: v["originalAction"] == "delete",
+            move_verified_originals: v["originalAction"] == "move",
+            delete_verified_originals: v["originalAction"] == "delete",
+            recycle_verified_originals: v["originalAction"] == "recycle",
+            protected_folder: if v["protectedOriginalAction"] == "move" {
+                match v["protectedOriginalDestination"].as_str() {
+                    Some("configured") => Some(string("originalSubfolder")?),
+                    Some("custom") => Some(string("protectedCustomSubfolder")?),
+                    Some("input") => None,
+                    _ => return Err(io::Error::other("Invalid protected destination")),
+                }
+            } else {
+                None
+            },
             subfolder: string("originalSubfolder")?,
             prefix: string("originalPrefix")?,
             suffix: string("originalSuffix")?,
@@ -76,6 +92,19 @@ impl AutomaticMovePolicy {
         })
     }
     pub fn destination(&self, source: &Path) -> io::Result<PathBuf> {
+        self.named_destination(source, &self.subfolder)
+    }
+    pub fn moves_protected(&self) -> bool {
+        self.protected_folder.is_some()
+    }
+    pub fn protected_destination(&self, source: &Path) -> io::Result<PathBuf> {
+        let folder = self
+            .protected_folder
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Protected move disabled"))?;
+        self.named_destination(source, folder)
+    }
+    fn named_destination(&self, source: &Path, folder: &str) -> io::Result<PathBuf> {
         let parent = source
             .parent()
             .ok_or_else(|| io::Error::other("Source folder unavailable"))?;
@@ -88,7 +117,7 @@ impl AutomaticMovePolicy {
             .and_then(|s| s.to_str())
             .ok_or_else(|| io::Error::other("Source extension unavailable"))?;
         Ok(parent
-            .join(&self.subfolder)
+            .join(folder)
             .join(format!("{}{stem}{}.{extension}", self.prefix, self.suffix)))
     }
 }
@@ -152,10 +181,12 @@ fn record(
     root: &Path,
     id: &str,
     phase: &str,
-    item: &DeferredJpegMove,
+    item: &DeferredOriginalAction,
 ) -> io::Result<()> {
     let receipt = item.receipt.commit();
-    let policy = if item.delete {
+    let policy = if item.receipt.is_png() {
+        if item.delete { "verified-png-delete" } else { "verified-png-move" }
+    } else if item.delete {
         "verified-jpeg-delete"
     } else {
         "verified-jpeg-move"
@@ -177,7 +208,7 @@ pub fn run_post_conversion(
     coordinator: &crate::batch_coordinator::BatchCoordinator,
     runtime: &MoveRuntime,
     journal_root: &Path,
-    jobs: Vec<DeferredJpegMove>,
+    jobs: Vec<DeferredOriginalAction>,
     cancel: &AtomicBool,
     notice: &Sender<MoveNotice>,
     mut report: impl FnMut(&str, Outcome),
@@ -249,7 +280,7 @@ pub fn supervise_after_drain(
     batch_id: u64,
     runtime: &MoveRuntime,
     journal_root: &Path,
-    jobs: Vec<DeferredJpegMove>,
+    jobs: Vec<DeferredOriginalAction>,
     cancel: &AtomicBool,
     notice: &Sender<MoveNotice>,
 ) -> io::Result<Vec<Outcome>> {
@@ -315,7 +346,7 @@ pub enum Outcome {
     Kept,
     Review(String),
 }
-impl DeferredJpegMove {
+impl DeferredOriginalAction {
     pub async fn run(
         self,
         runtime: &MoveRuntime,
@@ -324,9 +355,9 @@ impl DeferredJpegMove {
     ) -> Outcome {
         let receipt = self.receipt.commit();
         let assess = if self.delete {
-            original_eligibility::assess_automatic_reconstructed_jpeg_delete
+            original_eligibility::assess_automatic_verified_delete
         } else {
-            original_eligibility::assess_automatic_reconstructed_jpeg
+            original_eligibility::assess_automatic_verified
         };
         let eligibility = match assess(
             &self.receipt,
@@ -455,7 +486,7 @@ fn valid_deferred_record(v: &serde_json::Value, id: &str, phase: &str) -> bool {
     if object.len() != 12
         || !matches!(
             v["policy"].as_str(),
-            Some("verified-jpeg-move" | "verified-jpeg-delete")
+            Some("verified-jpeg-move" | "verified-jpeg-delete" | "verified-png-move" | "verified-png-delete")
         )
         || !v["keepIfNotSmaller"].is_boolean()
         || !v["fileId"]
@@ -538,10 +569,10 @@ mod tests {
         let worker = coordinator.clone();
         let worker_journal = journal.clone();
         let destination = root.join("_JXLBC_Originals/source.jpg");
-        let job = DeferredJpegMove {
+        let job = DeferredOriginalAction {
             delete: false,
             file_id: uuid::Uuid::new_v4().to_string(),
-            receipt: crate::jpeg_batch::JpegReceipt::fixture(receipt),
+            receipt: crate::jpeg_batch::JpegReceipt::fixture(receipt).into(),
             destination,
             enabled: true,
             keep_if_not_smaller: false,

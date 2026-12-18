@@ -58,6 +58,16 @@ pub fn verify_high_depth(
     Ok(())
 }
 
+/// A verified opaque channel may be omitted. Present alpha keeps its sample precision.
+pub(crate) fn verify_alpha_depth(report: &str, depth: u8) -> Result<(), &'static str> {
+    if Inspection::parse(report).has_alpha
+        && unique_field(report, "bits per sample").and_then(|value| value.parse().ok()) != Some(depth)
+    {
+        return Err("Output alpha precision does not match the source");
+    }
+    Ok(())
+}
+
 /// Inspected text and decode success must come from trusted, independent tools.
 /// No filesystem operation is performed here.
 pub fn verify_original_eligibility(
@@ -178,8 +188,27 @@ struct Inspection {
     srgb_gray: bool,
 }
 
+/// Accept a bounded, still sRGB JXL only when the inspector describes its layout.
+pub(crate) fn inspect_jxl_source(text: &str) -> Result<SourceInfo, &'static str> {
+    let report = Inspection::parse(text);
+    let (width, height) = report.dimensions.ok_or("JXL dimensions could not be verified")?;
+    let depth = report.depth.filter(|v| matches!(v, 8 | 10 | 12 | 16)).ok_or("JXL precision is unsupported")?;
+    let extra = unique_field(text, "Number of extra channels").and_then(|v| v.parse::<u32>().ok());
+    if width == 0 || height == 0 || report.orientation != Some(1) || report.still != Some(true)
+        || !(report.srgb || report.srgb_gray) || extra != Some(u32::from(report.has_alpha))
+        || (report.has_alpha && (unique_field(text, "bits per sample").and_then(|v| v.parse::<u8>().ok()) != Some(depth)
+            || !unique_field(text, "alpha premultiplied").is_some_and(|v| v.starts_with("0 ("))))
+        || text.to_ascii_lowercase().contains("floating point") {
+        return Err("JXL must be a still sRGB image with supported alpha and orientation");
+    }
+    Ok(SourceInfo { width, height, orientation: 1, frames: 1, depth,
+        has_alpha: report.has_alpha, alpha_proven_opaque: !report.has_alpha,
+        colorspace: if report.srgb_gray { "sRGB-gray" } else { "sRGB" }.into(),
+        profiles: vec![], source_srgb_proven: true })
+}
+
 /// Reject duplicated fields instead of choosing one when tool output conflicts.
-fn unique_field<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn unique_field<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let mut matches = text.lines().filter_map(|line| {
         let (key, value) = line.trim().split_once(':')?;
         key.trim()

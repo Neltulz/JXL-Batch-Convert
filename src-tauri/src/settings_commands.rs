@@ -158,7 +158,7 @@ fn validate_window(window: &WebviewWindow) -> Result<(), String> {
 struct RecoveryInventory {
     entries: Vec<Value>,
     previous_results: Vec<(String, Value)>,
-    original_reviews: Vec<Value>,
+    original_reviews: Vec<(String, Value)>,
     archived_queues: Vec<Value>,
     recycle_reviews: Vec<Value>,
     counts: Option<Value>,
@@ -394,6 +394,22 @@ fn inventory_recovery(directory: &Path) -> io::Result<RecoveryInventory> {
                     &entry.path(),
                     name == "batch-journal",
                 )?);
+            #[cfg(windows)]
+            if name == "batch-journal" {
+                for review in crate::recycle_native_review::enumerate(&entry.path())? {
+                    let disposition = match review.disposition {
+                        "shell-returned-unverified" => "handoff-returned-unverified",
+                        "handoff-attempted-unknown" => "handoff-attempted-unknown",
+                        "interrupted-needs-review" => "intent-outcome-unknown",
+                        "staged-needs-review" => "staged-needs-review",
+                        _ => "invalid-needs-review",
+                    };
+                    inventory.recycle_reviews.push(json!({
+                        "id": review.id, "disposition": disposition, "sourcePath": review.source,
+                        "stagingPath": review.staging, "outputPath": null, "issues": review.issues
+                    }));
+                }
+            }
         } else if name == "original-actions" {
             let journal_dir = entry.path();
             let journal_lock =
@@ -421,8 +437,10 @@ fn inventory_recovery(directory: &Path) -> io::Result<RecoveryInventory> {
                     return Err(invalid_recovery());
                 }
                 let _guard = journal_lock.read_locked(&record.path())?;
-                let review = reviewed_original(&journal.read(id)?)?;
-                parsed.insert(id.to_owned(), review);
+                let record = journal.read(id)?;
+                let review = reviewed_original(&record)?;
+                let key = crate::history_visibility::original_key(&record)?;
+                parsed.insert(id.to_owned(), (key, review));
             }
             if dismissed.iter().any(|id| !parsed.contains_key(id)) {
                 return Err(invalid_recovery());
@@ -435,10 +453,10 @@ fn inventory_recovery(directory: &Path) -> io::Result<RecoveryInventory> {
         } else if name == "recycle-actions" {
             #[cfg(windows)]
             {
-                inventory.recycle_reviews = crate::recycle_review::enumerate(&entry.path())?
+                inventory.recycle_reviews.extend(crate::recycle_review::enumerate(&entry.path())?
                     .into_iter()
                     .map(|record| serde_json::to_value(record).map_err(|_| invalid_recovery()))
-                    .collect::<io::Result<Vec<_>>>()?;
+                    .collect::<io::Result<Vec<_>>>()?);
             }
             #[cfg(not(windows))]
             return Err(invalid_recovery());
@@ -463,8 +481,12 @@ fn inventory_recovery(directory: &Path) -> io::Result<RecoveryInventory> {
                     return Err(invalid_recovery());
                 }
                 let intent = review.intent.ok_or_else(invalid_recovery)?;
-                inventory.original_reviews.push(json!({"id":review.id,"fileId":review.id,"sourcePath":intent.source,"outputPath":intent.output,"destinationPath":intent.destination,"status":"blocked","reasons":["Move recovery requires verification."],"message":"Interrupted move requires review; no original action was resumed."}));
+                let key = crate::history_visibility::original_key((&intent, &review.completion))?;
+                inventory.original_reviews.push((key, json!({"id":review.id,"fileId":review.id,"sourcePath":intent.source,"outputPath":intent.output,"destinationPath":intent.destination,"status":"blocked","reasons":["Move recovery requires verification."],"message":"Interrupted move requires review; no original action was resumed."})));
             }
+        } else if matches!(name, "recovered-provenance" | "recovered-provenance-v1" | "recovered-provenance-fresh-v1" | "recovered-provenance-legacy-v1") {
+            // Registry state is assessed separately by recovered_registry. These
+            // app-owned entries are not conversion or recovery journal records.
         } else if name == "batch-admission-v1.lock" {
             // The admission lease may currently hold this lock exclusively.
         } else if crate::history_visibility::is_marker_name(name) {
@@ -489,11 +511,60 @@ fn inventory_recovery(directory: &Path) -> io::Result<RecoveryInventory> {
     Ok(inventory)
 }
 
-fn electron_data_warning(directory: &Path) -> io::Result<Option<&'static str>> {
-    match std::fs::symlink_metadata(directory) {
-        Ok(_) => Ok(Some("Existing Electron settings or recovery data may need to be imported or reviewed. They have not been changed.")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+fn visible_original_reviews(
+    directory: &Path,
+    reviews: Vec<(String, Value)>,
+) -> io::Result<Vec<Value>> {
+    if reviews.is_empty() {
+        return Ok(Vec::new());
+    }
+    let locked = crate::output_commit::journal_io::LockedDirectory::open(directory)?;
+    Ok(reviews
+        .into_iter()
+        .filter_map(|(key, review)| {
+            (!crate::history_visibility::hidden(&locked, directory, &key)).then_some(review)
+        })
+        .collect())
+}
+
+#[cfg(all(test, windows))]
+mod provenance_inventory_test {
+    // Explicitly opt in with the application's data directory; this test only
+    // reads inventory and never resumes or mutates file actions.
+    #[test]
+    #[ignore = "requires an explicitly selected app-data directory"]
+    fn inspect_selected_profile_inventory_read_only() {
+        let root = std::path::PathBuf::from(std::env::var_os("JXL_READONLY_PROFILE").expect("select an app-data directory"));
+        super::inventory_recovery(&root).expect("app-data inventory should load");
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly selected app-data directory"]
+    fn bootstrap_selected_profile_read_only() {
+        let root = std::path::PathBuf::from(std::env::var_os("JXL_READONLY_PROFILE").expect("select an app-data directory"));
+        let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let encoder = project.join("bin").join("cjxl.exe");
+        let service = super::SettingsService::new(root, encoder.to_string_lossy().into_owned(), 1).unwrap();
+        let electron = super::electron_data_directory().unwrap();
+        let result = super::build_bootstrap(&service, "0.2.18", false, &electron).expect("saved profile should bootstrap");
+        assert!(result["settings"].is_object());
+        assert!(result["info"].is_object());
+    }
+
+    #[test]
+    fn startup_inventory_accepts_own_provenance_entries() {
+        let root = std::env::temp_dir().join(format!("jxl-provenance-inventory-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("recovered-provenance")).unwrap();
+        for name in ["recovered-provenance-v1", "recovered-provenance-fresh-v1", "recovered-provenance-legacy-v1"] {
+            std::fs::write(root.join(name), b"retained").unwrap();
+        }
+        assert!(super::inventory_recovery(&root).is_ok());
+        for name in ["recovered-provenance-v1", "recovered-provenance-fresh-v1", "recovered-provenance-legacy-v1"] {
+            std::fs::remove_file(root.join(name)).unwrap();
+        }
+        std::fs::remove_dir(root.join("recovered-provenance")).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 }
 
@@ -501,16 +572,15 @@ fn build_bootstrap(
     service: &SettingsService,
     version: &str,
     maximized: bool,
-    electron_directory: &Path,
+    _electron_directory: &Path,
 ) -> Result<Value, String> {
-    let recovery = inventory_recovery(&service.directory).map_err(|_| {
+    let recovery = inventory_recovery(&service.directory).map_err(|error| {
+        eprintln!("[JXL] Startup recovery inventory failed: {error}");
         "Startup cannot show all saved recovery records; review the app data before continuing."
             .to_owned()
     })?;
-    let warning = electron_data_warning(electron_directory).map_err(|_| {
-        "Unable to determine whether existing Electron data needs review.".to_owned()
-    })?;
-    let settings = service.load().map_err(|_| {
+    let settings = service.load().map_err(|error| {
+        eprintln!("[JXL] Startup settings load failed: {error}");
         "Unable to read Tauri settings; existing settings were preserved.".to_owned()
     })?;
     let encoder_exists =
@@ -531,15 +601,14 @@ fn build_bootstrap(
         info["recoveryRegistryState"] =
             crate::recovered_registry::migration_state(&service.directory).into();
     }
-    if let Some(warning) = warning {
-        info["warning"] = warning.into();
-    }
     let previous_results: Vec<Value> = recovery
         .previous_results
         .into_iter()
         .map(|(_, value)| value)
         .collect();
-    let mut value = json!({ "info": info, "settings": settings, "window": {"maximized": maximized}, "originalReviews": recovery.original_reviews, "archivedQueues": recovery.archived_queues, "previousResults": previous_results, "recoveryEntries": recovery.entries, "recycleReviews": recovery.recycle_reviews });
+    let original_reviews = visible_original_reviews(&service.directory, recovery.original_reviews)
+        .map_err(|_| "Unable to inspect original review visibility.")?;
+    let mut value = json!({ "info": info, "settings": settings, "window": {"maximized": maximized}, "originalReviews": original_reviews, "archivedQueues": recovery.archived_queues, "previousResults": previous_results, "recoveryEntries": recovery.entries, "recycleReviews": recovery.recycle_reviews });
     if let Some(counts) = recovery.counts {
         value["recoverableQueue"] = counts;
     }
@@ -697,15 +766,25 @@ mod tests {
         let result = build_bootstrap(&service, "0.2.15", true, &electron_dir).unwrap();
         assert_eq!(result["info"]["version"], "0.2.15");
         assert!(result["info"]["cpu"]["logicalThreads"].as_u64().unwrap() >= 1);
-        assert!(result["info"]["warning"]
-            .as_str()
-            .unwrap()
-            .contains("Electron"));
+        assert!(result["info"]["warning"].is_null());
         assert_eq!(result["window"]["maximized"], true);
         assert_eq!(
             fs::read(electron_dir.join("settings.json")).unwrap(),
             b"preserve"
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[cfg(all(windows, feature = "experimental-batch"))]
+    #[test]
+    fn bootstrap_loads_fresh_tauri_profile_with_provenance_registry() {
+        let dir = directory();
+        let profile = dir.join("fresh-profile");
+        crate::recovered_registry::prepare_new_profile(&profile).unwrap();
+        let service = SettingsService::new(profile, String::new(), 4).unwrap();
+        let result = build_bootstrap(&service, "0.2.18", false, &dir.join("absent-electron")).unwrap();
+        assert_eq!(result["info"]["version"], "0.2.18");
+        assert_eq!(result["info"]["recoveryRegistryState"], "fresh");
+        assert!(result["settings"].is_object());
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
@@ -914,7 +993,11 @@ mod tests {
         fs::create_dir(&journal).unwrap();
         let record = journal.join("recycle-not-a-uuid.json");
         fs::write(&record, b"malformed").unwrap();
+        let batch = dir.join("batch-journal");
+        fs::create_dir(&batch).unwrap();
+        fs::write(batch.join("shell-recycle-bad.json"), b"malformed").unwrap();
         let result = build_bootstrap(&service, "0.2.15", false, &dir.join("absent")).unwrap();
+        assert_eq!(result["recycleReviews"].as_array().unwrap().len(), 2);
         assert_eq!(
             result["recycleReviews"][0]["disposition"],
             "invalid-needs-review"
@@ -947,6 +1030,42 @@ mod tests {
         assert!(result["originalReviews"].as_array().unwrap().is_empty());
         assert_eq!(journal.read(&id).unwrap(), record);
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[cfg(all(windows, feature = "experimental-batch"))]
+    #[test]
+    fn original_review_dismissal_preserves_records_and_shows_updated_reviews() {
+        let dir = directory();
+        let images = directory();
+        let service = SettingsService::new(dir.clone(), String::new(), 4).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let source = images.join("source.png");
+        let output = images.join("out.jxl");
+        fs::write(&source, b"original").unwrap();
+        fs::write(&output, b"output").unwrap();
+        let journal = crate::original_journal::OriginalJournal::new(dir.join("original-actions"));
+        let mut record = json!({"id":id,"version":1,"fileId":id,"sourcePath":source,"outputPath":output,"message":"waiting","reasons":["protected"],"status":"pending","conversion":"committed","action":"move","phase":"action-intent"});
+        journal.write(&record).unwrap();
+        let visible = || {
+            build_bootstrap(&service, "0.2.19", false, &dir.join("absent")).unwrap()
+                ["originalReviews"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        let unknown = uuid::Uuid::new_v4().to_string();
+        assert!(hide_original_reviews(&dir, vec![id.clone(), unknown]).is_err());
+        assert_eq!(visible(), 1);
+        hide_original_reviews(&dir, vec![id.clone()]).unwrap();
+        hide_original_reviews(&dir, vec![id.clone()]).unwrap();
+        assert_eq!(visible(), 0);
+        assert_eq!(journal.read(&id).unwrap(), record);
+        assert_eq!(fs::read(source).unwrap(), b"original");
+        assert_eq!(fs::read(output).unwrap(), b"output");
+        record["message"] = "updated".into();
+        journal.write(&record).unwrap();
+        assert_eq!(visible(), 1);
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(images).unwrap();
     }
     #[test]
     fn bootstrap_surfaces_move_intent_without_acting() {
@@ -1025,4 +1144,57 @@ pub fn clear_archived_queues(
     adapter: State<'_, crate::batch_adapter::BatchAdapter>,
 ) -> Result<(), String> {
     clear_history(&window, &service, &adapter, true)
+}
+
+#[cfg(all(windows, feature = "experimental-batch"))]
+fn hide_original_reviews(directory: &Path, ids: Vec<String>) -> Result<(), String> {
+    if ids.is_empty()
+        || ids.len() > 500
+        || ids.iter().any(|id| id.len() != 36 || uuid::Uuid::parse_str(id).is_err())
+    {
+        return Err("Invalid original review request.".into());
+    }
+    let inventory =
+        inventory_recovery(directory).map_err(|_| "Unable to inspect original reviews.")?;
+    let keys: HashMap<_, _> = inventory
+        .original_reviews
+        .into_iter()
+        .filter_map(|(key, review)| Some((review["id"].as_str()?.to_owned(), key)))
+        .collect();
+    let requested = ids
+        .into_iter()
+        .map(|id| {
+            keys.get(&id)
+                .cloned()
+                .ok_or("Original review is unavailable. Refresh recovery history.")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    crate::history_visibility::hide(directory, &requested)
+        .map_err(|_| "Unable to save original review dismissal.".to_owned())
+}
+
+#[cfg(all(windows, feature = "experimental-batch"))]
+#[tauri::command]
+pub async fn dismiss_original_reviews(
+    window: WebviewWindow,
+    service: State<'_, Arc<SettingsService>>,
+    adapter: State<'_, crate::batch_adapter::BatchAdapter>,
+    ids: Vec<String>,
+) -> Result<(), String> {
+    let url = window.url().map_err(|_| "Untrusted window.")?;
+    if !crate::batch_adapter::trusted_url(window.label(), &url) {
+        return Err("Untrusted window.".into());
+    }
+    let (coordinator, _, _) = adapter.move_dependencies();
+    let directory = service.directory().to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _gate = coordinator
+            .lock_for_original_action()
+            .map_err(|_| "Wait for the current batch to finish.")?;
+        let _admission = crate::admission_lease::acquire(&directory)
+            .map_err(|_| "Another batch or recovery operation is active.")?;
+        hide_original_reviews(&directory, ids)
+    })
+    .await
+    .map_err(|_| "Unable to save original review dismissal.".to_owned())?
 }

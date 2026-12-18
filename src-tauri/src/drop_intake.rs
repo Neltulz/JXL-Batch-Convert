@@ -10,6 +10,12 @@ use std::{
 };
 use tauri::{State, WebviewWindow};
 
+#[derive(Clone, Serialize)]
+pub struct AuthorizedDrop<'a> {
+    pub paths: &'a [PathBuf],
+    pub position: tauri::PhysicalPosition<f64>,
+}
+
 /// Roots are granted only by a native webview drop, not by arbitrary renderer IPC.
 #[derive(Default)]
 pub struct DropState {

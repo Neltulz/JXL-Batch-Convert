@@ -7,12 +7,12 @@ These rules apply to all agents working in this repository and its subdirectorie
 - Prioritize the Single Responsibility Principle (SRP): each module, service, function, and Svelte component should have one focused purpose.
 - Prioritize Separation of Concerns (SoC): keep presentation, UI state, validation, settings persistence, filesystem work, conversion scheduling, and encoder process management in separate modules.
 - Create small, cohesive files instead of growing a single massive application file. Split files when they accumulate unrelated responsibilities; avoid arbitrary line limits or unnecessary abstraction.
-- Keep privileged operations in Electron's main process. The Svelte renderer must not import Node.js filesystem/process APIs or Electron APIs directly.
-- Use a sandboxed, context-isolated preload bridge and explicit, typed IPC methods. Never expose raw ipcRenderer, generic channel dispatch, arbitrary shell execution, or unrestricted filesystem operations to the renderer.
-- Define shared IPC request, response, and event types. Validate incoming payloads and the sender in the main process, and return controlled errors.
+- Keep privileged operations in the Tauri Rust backend. The Svelte renderer must not import Node.js filesystem/process APIs or Electron APIs directly.
+- Use explicit, typed Tauri commands and events. Never expose generic dispatch, arbitrary shell execution, or unrestricted filesystem operations to the renderer. The preserved Electron version must retain its sandboxed, context-isolated preload bridge.
+- Define shared IPC request, response, and event types. Validate incoming payloads and the sender in the backend, and return controlled errors.
 - IPC event subscriptions must return cleanup functions. UI components must unsubscribe when destroyed.
-- Keep conversion and path logic independent of Electron so it can be tested through terminal commands without launching or controlling a GUI.
-- Derive the displayed program version from package metadata through the main process; do not hardcode a separate version in the titlebar.
+- Keep conversion and path logic independent of the desktop framework so it can be tested through terminal commands without launching or controlling a GUI.
+- Derive the displayed program version from package metadata through the backend; do not hardcode a separate version in the titlebar.
 
 ## Tooltips
 

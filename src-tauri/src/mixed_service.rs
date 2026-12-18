@@ -38,6 +38,29 @@ mod mixed_png_depth_tests;
 #[path = "mixed_webp_tests.rs"]
 mod mixed_webp_tests;
 
+#[cfg(all(test, windows))]
+fn assert_batch_scratch_removed(root: &Path) {
+    assert_scratch_batches_removed(root, 1);
+}
+
+#[cfg(all(test, windows))]
+fn assert_scratch_batches_removed(root: &Path, expected: usize) {
+    let mut batches = HashSet::new();
+    for entry in std::fs::read_dir(root.join("journal")).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.to_string_lossy().ends_with(".intent.json") {
+            continue;
+        }
+        let intent = crate::output_commit::review_intent(&path).unwrap().intent;
+        let batch = intent.stage.parent().unwrap();
+        assert_eq!(batch.parent().unwrap(), crate::output_transaction::drive_root(&intent.source).unwrap().join("_JXLBC_Temp"));
+        assert!(!batch.try_exists().unwrap(), "Retained batch directory {}", batch.display());
+        batches.insert(batch.to_owned());
+    }
+    assert_eq!(batches.len(), expected);
+    assert!(!std::fs::read_dir(root).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("jxl-archive-create-")));
+}
+
 /// Journal paths and tool executables must be app-owned/trusted. Never deletes,
 /// moves or archives sources. Any prior checkpoint requires explicit review.
 pub fn run<G: FnMut(BatchEvent)>(
@@ -301,6 +324,94 @@ fn run_resolved_observed<
         observer,
     )
 }
+/// Independent reads only. Output reservations and all writes stay in queue order.
+/// Stop assigning work after an error, but finish earlier reads so the first
+/// failure reported is deterministic regardless of worker completion order.
+pub(crate) fn prepare_in_order<T: Sync, U: Send>(
+    items: &[T],
+    control: &BatchControl,
+    cancel: &AtomicBool,
+    prepare: impl Fn(&T) -> io::Result<U> + Sync,
+) -> io::Result<Vec<U>> {
+    prepare_in_order_observed(items, control, cancel, prepare, |_, _| {})
+}
+
+fn prepare_in_order_observed<T: Sync, U: Send>(
+    items: &[T], control: &BatchControl, cancel: &AtomicBool,
+    prepare: impl Fn(&T) -> io::Result<U> + Sync,
+    mut progress: impl FnMut(usize, usize),
+) -> io::Result<Vec<U>> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4)
+        .min(items.len());
+    let read = |item: &T| {
+        if control.is_cancelled() || cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Batch preparation cancelled",
+            ));
+        }
+        prepare(item)
+    };
+    if workers <= 1 {
+        return items.iter().enumerate().map(|(index, item)| {
+            let result = read(item);
+            progress(index + 1, items.len());
+            result
+        }).collect();
+    }
+    let pending = std::sync::Mutex::new(items.iter().enumerate());
+    let stopped = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let mut threads = Vec::with_capacity(workers);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for _ in 0..workers {
+            let sender = sender.clone();
+            let pending = &pending;
+            let stopped = &stopped;
+            let read = &read;
+            threads.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                let mut completed = Vec::new();
+                while !stopped.load(Ordering::Acquire) {
+                    let Some((index, item)) = pending.lock().unwrap().next() else {
+                        break;
+                    };
+                    let result = read(item);
+                    if result.is_err() {
+                        stopped.store(true, Ordering::Release);
+                    }
+                    completed.push((index, result));
+                    let _ = sender.send(());
+                }
+                completed
+            })?);
+        }
+        drop(sender);
+        for (index, _) in receiver.iter().enumerate() {
+            progress(index + 1, items.len());
+        }
+        let mut results = Vec::with_capacity(items.len());
+        for thread in threads {
+            results.extend(
+                thread
+                    .join()
+                    .map_err(|_| io::Error::other("Batch preparation worker failed"))?,
+            );
+        }
+        results.sort_unstable_by_key(|(index, _)| *index);
+        results.into_iter().map(|(_, result)| result).collect()
+    })
+}
+
+struct ResolvedInput<'a> {
+    id: &'a String,
+    source: PathBuf,
+    relative: PathBuf,
+    recovered_identity: Option<crate::source_identity::SourceIdentity>,
+    extension: String,
+}
+
 fn run_resolved_observed_with_layout<
     F: Fn(&str) -> io::Result<PathBuf>,
     G: for<'a> FnMut(
@@ -328,7 +439,7 @@ fn run_resolved_observed_with_layout<
     control: &BatchControl,
     cancel: &AtomicBool,
     allow_private_auto_move: bool,
-    observer: G,
+    mut observer: G,
 ) -> io::Result<MixedReport> {
     if ids.is_empty()
         || ids.len() > 10_000
@@ -419,6 +530,8 @@ fn run_resolved_observed_with_layout<
     };
     let mut prepared_outputs = std::collections::HashMap::new();
     let rename_new = raw_settings["existingAction"] == "rename-new";
+    let replace = matches!(raw_settings["existingAction"].as_str(), Some("overwrite" | "rename-old"));
+    let mut replacements = crate::output_collision::Planner::default();
     let customized_output = raw_settings["outputMode"] != "original"
         || rename_new
         || raw_settings["appendNames"] != false
@@ -428,6 +541,7 @@ fn run_resolved_observed_with_layout<
     let mut output_guards = std::collections::HashMap::new();
     let (mut files, mut states, mut identities, mut jobs) =
         (Vec::new(), BTreeMap::new(), BTreeMap::new(), Vec::new());
+    let mut inputs = Vec::with_capacity(ids.len());
     for id in ids {
         if control.is_cancelled() || cancel.load(Ordering::Acquire) {
             return Err(io::Error::new(
@@ -457,63 +571,99 @@ fn run_resolved_observed_with_layout<
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
+        let relative = if specific {
+            resolve_relative.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Source layout is not authorized",
+                )
+            })?(id)?
+        } else {
+            PathBuf::new()
+        };
+        inputs.push(ResolvedInput {
+            id,
+            source,
+            relative,
+            recovered_identity,
+            extension,
+        });
+    }
+    let compare_near = raw_settings["preset"] == "near-lossless" && raw_settings["compareNearLossless"] == true;
+    if compare_near && inputs.iter().any(|input| !matches!(input.extension.as_str(), "png" | "jxl")) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "Near-lossless comparison currently supports PNG and JXL inputs only."));
+    }
+    if raw_settings["noise"] == true && inputs.iter().any(|input| !matches!(input.extension.as_str(), "png" | "jpg" | "jpeg" | "jpe" | "jfif")) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported,
+            "Photon noise is currently supported for PNG and JPEG input only."));
+    }
+    if raw_settings["noise"] == true && !encoding.encoder().needs_jpeg_pixel_encoding()
+        && inputs.iter().any(|input| matches!(input.extension.as_str(), "jpg" | "jpeg" | "jpe" | "jfif")) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported,
+            "Photon noise requires JPEG pixel re-encoding."));
+    }
+    observer(crate::checkpointed_batch::CheckpointNotice::Progress(
+        crate::batch_scheduler::BatchEvent::Preparing { completed: 0, total: inputs.len() },
+    ));
+    let plans = prepare_in_order_observed(&inputs, control, cancel, |input| {
+        let ResolvedInput {
+            id,
+            source,
+            relative,
+            recovered_identity,
+            extension,
+        } = input;
+        let id = *id;
         let is_jpeg = matches!(extension.as_str(), "jpg" | "jpeg" | "jpe" | "jfif");
-        let is_bmp = extension == "bmp";
-        let is_gif = extension == "gif";
-        let is_exr = extension == "exr";
-        let is_iff = extension == "iff";
         let is_avif = extension == "avif";
-        let is_jxr = matches!(extension.as_str(), "jxr" | "wdp" | "hdp");
-        let is_webp = extension == "webp";
-        let is_tga = extension == "tga";
         let is_tiff = matches!(extension.as_str(), "tif" | "tiff");
-        let is_heic = matches!(extension.as_str(), "heic" | "heif");
-        let is_jfif = is_jpeg && encoding.encoder().force_vardct;
-        let is_lossy_jfif = is_jfif && encoding.encoder().distance > 0.0;
-        let is_transcode = is_jpeg && !is_jfif;
-        let unsupported = extension != "png"
+        let is_jxr = matches!(extension.as_str(), "jxr" | "wdp" | "hdp");
+        let unsupported = crate::still_format::coder(extension).is_none()
             && !is_jpeg
-            && !is_bmp
-            && !is_gif
-            && !is_exr
-            && !is_iff
-            && !is_avif
+            && !is_tiff
             && !is_jxr
-            && !is_webp;
-        let unsupported = unsupported && !is_heic && !is_tiff && !is_tga && !is_gif;
-        if unsupported && !crate::input_validation::is_supported(&source) {
+            && !matches!(
+                extension.as_str(),
+                "png" | "jxl" | "bmp" | "gif" | "exr" | "iff" | "avif" | "webp" | "tga" | "icb" | "vda" | "vst" | "heic" | "heif"
+            );
+        if unsupported && !crate::input_validation::is_supported(source) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Input format is not catalog-supported",
             ));
         }
-        if !unsupported
-            && customized_output
-            && extension != "png"
-            && !is_jpeg
-            && !is_exr
-            && !is_iff
-            && !is_avif
-            && !is_webp
-            && !is_heic
-            && !is_tiff
-            && !is_tga
-            && !is_bmp
-            && !is_gif
-        {
+        if is_jxr && customized_output {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Custom output naming is not supported for this format",
             ));
         }
-        // Pin PNG source identity before reading its precision for the name.
-        let snapshot = SourceSnapshot::capture(&source, cancel)?;
-        let recovered_alias = recovered_history.and_then(|history| {
-            history.get(&(
-                snapshot.identity.device.clone(),
-                snapshot.identity.inode.clone(),
-            ))
-        });
+        // When naming reads the source, lock the entire path before the
+        // first hash. Check the same handle again after reading the header
+        // because writable mappings can outlive their original handle.
+        #[cfg(windows)]
+        let pin = if extension == "png" || is_tiff || (is_avif && customized_output) {
+            let parent = source
+                .parent()
+                .ok_or_else(|| io::Error::other("Missing source parent"))?;
+            let directory = crate::output_commit::journal_io::LockedDirectory::open(parent)?;
+            let file = directory.read_locked(source)?;
+            Some((directory, file))
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let identity = if let Some((_, file)) = &pin {
+            crate::source_identity::fingerprint(file, cancel)?
+        } else {
+            SourceSnapshot::capture(source, cancel)?.identity
+        };
+        #[cfg(not(windows))]
+        let snapshot = SourceSnapshot::capture(source, cancel)?;
+        #[cfg(not(windows))]
+        let identity = snapshot.identity.clone();
+        let recovered_alias = recovered_history
+            .and_then(|history| history.get(&(identity.device.clone(), identity.inode.clone())));
         if recovered_identity.is_some() || recovered_alias.is_some() {
             if !crate::batch_adapter::recovered_policy_is_safe(&raw_settings) {
                 return Err(io::Error::new(
@@ -523,19 +673,13 @@ fn run_resolved_observed_with_layout<
             }
         }
         if let Some(expected) = recovered_identity.as_ref().or(recovered_alias) {
-            if snapshot.identity != *expected {
+            if identity != *expected {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "Recovered source changed; review it again.",
                 ));
             }
         }
-        #[cfg(windows)]
-        let _naming_pin = if extension == "png" || is_tiff || (is_avif && customized_output) {
-            Some(snapshot.pin_read_only(cancel)?)
-        } else {
-            None
-        };
         #[cfg(windows)]
         let avif_depth = if is_avif && customized_output {
             let decoder = png_tools
@@ -576,59 +720,84 @@ fn run_resolved_observed_with_layout<
                     "Batch cancelled before acceptance",
                 ));
             }
-            snapshot.assert_unchanged(cancel)?;
             Some(hint.unwrap_or(8))
         } else {
             None
         };
         #[cfg(not(windows))]
         let avif_depth: Option<u8> = None;
-        let relative = if specific {
-            resolve_relative.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Source layout is not authorized",
-                )
-            })?(id)?
-        } else {
-            PathBuf::new()
-        };
         let base = if unsupported {
             source.clone()
-        } else if extension == "png" || is_jpeg {
+        } else if matches!(extension.as_str(), "png" | "jxl") || is_jpeg {
             crate::mixed_output_plan::base_with_relative(
-                &source,
+                source,
                 global,
                 choices.encoding.get(id).and_then(|v| v.as_ref()),
-                &relative,
+                relative,
             )?
-        } else if customized_output
-            && (is_exr
-                || is_iff
-                || is_avif
-                || is_jxr
-                || is_webp
-                || is_heic
-                || is_tiff
-                || is_tga
-                || is_bmp
-                || is_gif)
-        {
+        } else if customized_output {
             crate::mixed_output_plan::base_with_review_and_avif_depth(
-                &source,
+                source,
                 global,
                 choices.encoding.get(id).and_then(|v| v.as_ref()),
                 choices.colors.get(id).and_then(|v| v.as_ref()),
                 choices.iff_alpha.get(id).and_then(|v| v.as_ref()),
-                &relative,
+                relative,
                 avif_depth,
             )?
         } else {
             source.with_extension("jxl")
         };
+        #[cfg(windows)]
+        if let Some((_, file)) = &pin {
+            if crate::source_identity::fingerprint(file, cancel)? != identity {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Source changed while planning output",
+                ));
+            }
+        }
+        #[cfg(not(windows))]
         if extension == "png" {
             snapshot.assert_unchanged(cancel)?;
         }
+        Ok((identity, base, avif_depth, unsupported))
+    }, |completed, total| {
+        let interval = (total / 20).max(1);
+        if completed == total || completed % interval == 0 {
+            observer(crate::checkpointed_batch::CheckpointNotice::Progress(
+                crate::batch_scheduler::BatchEvent::Preparing { completed, total },
+            ));
+        }
+    })?;
+    for (input, (identity, base, avif_depth, unsupported)) in inputs.into_iter().zip(plans) {
+        if control.is_cancelled() || cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Batch cancelled before acceptance",
+            ));
+        }
+        let ResolvedInput {
+            id,
+            source,
+            relative,
+            extension,
+            ..
+        } = input;
+        let is_jpeg = matches!(extension.as_str(), "jpg" | "jpeg" | "jpe" | "jfif");
+        let is_bmp = extension == "bmp";
+        let is_gif = extension == "gif";
+        let is_exr = extension == "exr";
+        let is_iff = extension == "iff";
+        let is_avif = extension == "avif";
+        let is_jxr = matches!(extension.as_str(), "jxr" | "wdp" | "hdp");
+        let is_webp = extension == "webp";
+        let is_tga = matches!(extension.as_str(), "tga" | "icb" | "vda" | "vst");
+        let is_tiff = matches!(extension.as_str(), "tif" | "tiff");
+        let is_heic = matches!(extension.as_str(), "heic" | "heif");
+        let is_jfif = is_jpeg && encoding.encoder().needs_jpeg_pixel_encoding();
+        let is_lossy_jfif = is_jfif && encoding.encoder().distance > 0.0;
+        let is_transcode = is_jpeg && !is_jfif;
         if !unsupported && specific && !prepared_outputs.contains_key(&relative) {
             let prepared = output_grants
                 .ok_or_else(|| {
@@ -676,13 +845,44 @@ fn run_resolved_observed_with_layout<
         } else {
             crate::mixed_output_plan::choose(&base, rename_new, &mut outputs)?
         };
-        if is_transcode && destination.try_exists()? {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "Skipping existing JPEG output is unsupported",
-            ));
+        if extension == "jxl" && destination.to_string_lossy().eq_ignore_ascii_case(&source.to_string_lossy()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "JXL output cannot replace its source; choose Rename new or another output folder."));
         }
-        let identity = snapshot.identity.clone();
+        if extension == "jxl" && destination.try_exists()? {
+            let target = SourceSnapshot::capture(&destination, cancel)?.identity;
+            if target.device == identity.device && target.inode == identity.inode {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "JXL output cannot replace its source; choose Rename new or another output folder."));
+            }
+        }
+        let lossless_plan = if compare_near {
+            let per_file = choices.encoding.get(id).and_then(|v| v.as_ref());
+            let base_lossless = crate::mixed_output_plan::pixel_lossless_base(&source, global, per_file, &relative)?;
+            if base_lossless == base { Some((base_lossless, destination.clone())) }
+            else {
+                let target = crate::mixed_output_plan::choose(&base_lossless, rename_new, &mut outputs)?;
+                if target.to_string_lossy().eq_ignore_ascii_case(&source.to_string_lossy()) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "Lossless output cannot replace its source."));
+                }
+                if target.try_exists()? {
+                    let existing = SourceSnapshot::capture(&target, cancel)?.identity;
+                    if existing.device == identity.device && existing.inode == identity.inode {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Lossless output cannot replace its source."));
+                    }
+                }
+                if replace { replacements.capture(id, &target, cancel)?; }
+                Some((base_lossless, target))
+            }
+        } else { None };
+        if replace && !unsupported {
+            replacements.capture(id, &destination, cancel)?;
+            if is_lossy_jfif && raw_settings["jpegFallback"] == true && raw_settings["outputBitDepth"] == "auto" {
+                let fallback = crate::mixed_output_plan::jpeg_fallback_base(&source, global, &relative)?;
+                if fallback != destination {
+                    crate::mixed_output_plan::choose(&fallback, false, &mut outputs)?;
+                    replacements.capture(id, &fallback, cancel)?;
+                }
+            }
+        }
         let directory = source
             .parent()
             .ok_or_else(|| io::Error::other("Source directory missing"))?;
@@ -694,6 +894,7 @@ fn run_resolved_observed_with_layout<
         if !unsupported {
             file["plannedOutput"] = json!(destination);
         }
+        if let Some((_, target)) = &lossless_plan { file["losslessOutput"] = json!(target); }
         if let Some(depth) = avif_depth {
             file["avifSourceDepth"] = json!(depth);
         }
@@ -828,6 +1029,20 @@ fn run_resolved_observed_with_layout<
                     "WebP conversion requires Windows",
                 ));
             }
+        } else if crate::still_format::coder(&extension).is_some() {
+            #[cfg(windows)]
+            {
+                MixedJob::Still(crate::still_batch::StillJob {
+                    id: id.clone(),
+                    source,
+                    expected_identity: identity,
+                    destination,
+                    journal_dir: journal.to_owned(),
+                    scratch_root: reconstruction_root.to_owned(),
+                })
+            }
+            #[cfg(not(windows))]
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "Still raster conversion requires Windows"));
         } else if is_tga {
             #[cfg(windows)]
             {
@@ -1030,6 +1245,7 @@ fn run_resolved_observed_with_layout<
             "Batch cancelled before acceptance",
         ));
     }
+    let replacements = replacements.finish(&mut outputs, raw_settings["existingAction"] == "overwrite")?;
     checkpoint.begin(Checkpoint {
         version: 1,
         settings: serde_json::to_value(global).map_err(io::Error::other)?,
@@ -1053,6 +1269,7 @@ fn run_resolved_observed_with_layout<
         reserves,
         encoding,
         allow_private_auto_move,
+        replacements,
         observer,
     )
 }
@@ -1067,6 +1284,35 @@ mod tests {
         73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 0, 3, 1, 1, 0, 201, 254, 146, 239, 0, 0, 0,
         0, 73, 69, 78, 68, 174, 66, 96, 130,
     ];
+    #[test]
+    fn parallel_preparation_preserves_order_and_reports_the_first_failure() {
+        let inputs: Vec<_> = (0..32).collect();
+        let control = BatchControl::new();
+        let cancel = AtomicBool::new(false);
+        let outputs = prepare_in_order(&inputs, &control, &cancel, |&index| {
+            if index == 0 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(index)
+        })
+        .unwrap();
+        assert_eq!(outputs, inputs);
+        let error = prepare_in_order(&inputs, &control, &cancel, |&index| {
+            if index == 0 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err::<(), _>(io::Error::other(index.to_string()))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "0");
+        cancel.store(true, Ordering::Release);
+        let cancelled = prepare_in_order(&inputs, &control, &cancel, |_| -> io::Result<()> {
+            panic!("cancelled reads must not start")
+        })
+        .unwrap_err();
+        assert_eq!(cancelled.kind(), io::ErrorKind::Interrupted);
+    }
+
     fn safe_settings() -> Settings {
         let mut v = serde_json::to_value(Settings::defaults("", 4)).unwrap();
         v["originalAction"] = json!("keep");
@@ -1442,6 +1688,81 @@ mod tests {
         assert_eq!(fs::read(&jpeg).unwrap(), original_jpeg);
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn existing_jpeg_output_is_skipped_without_touching_either_file() {
+        let root = std::env::temp_dir().join(format!("jxl-skip-jpeg-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("bin");
+        let encoder = bin.join("cjxl.exe");
+        let decoder = bin.join("djxl.exe");
+        let inspector = bin.join("jxlinfo.exe");
+        let magick = bin.join("imagemagick/magick.exe");
+        let source = root.join("source.jpg");
+        crate::process_runner::run_tool(&magick, &["-size".into(), "8x8".into(), "gradient:red-blue".into(), source.as_os_str().into()], &AtomicBool::new(false), Duration::from_secs(30)).unwrap();
+        let original = fs::read(&source).unwrap();
+        let output = root.join("source.jxl");
+        fs::write(&output, b"existing output").unwrap();
+        let mut settings = serde_json::to_value(safe_settings()).unwrap();
+        settings["existingAction"] = json!("skip");
+        settings["appendNames"] = json!(false);
+        let id = uuid::Uuid::new_v4().to_string();
+        let checkpoint = root.join("queue.json");
+        let tools = Tools { encoder: &encoder, decoder: &decoder, inspector: &inspector };
+        let jpeg = JpegTools { encoder: &encoder, decoder: &decoder };
+        run_resolved(|_| Ok(source.clone()), &[id.clone()], &Settings::parse(settings).unwrap(), checkpoint.clone(), &root.join("journal"), &root, &magick, &tools, &jpeg, &BatchControl::new(), &AtomicBool::new(false), |_| {}).unwrap();
+        let saved = QueueCheckpoint::new(checkpoint).read().unwrap().unwrap();
+        assert_eq!(saved.results[&id]["status"], "skipped");
+        assert_eq!(fs::read(&source).unwrap(), original);
+        assert_eq!(fs::read(&output).unwrap(), b"existing output");
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn collision_policies_publish_verified_png_and_preserve_original() {
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("bin");
+        let encoder = bin.join("cjxl.exe");
+        let decoder = bin.join("djxl.exe");
+        let inspector = bin.join("jxlinfo.exe");
+        let tools = Tools { encoder: &encoder, decoder: &decoder, inspector: &inspector };
+        let jpeg = JpegTools { encoder: &encoder, decoder: &decoder };
+        for action in ["overwrite", "rename-old"] {
+            let root = std::env::temp_dir().join(format!("jxl-replace-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&root).unwrap();
+            let source = root.join("source.png");
+            let output = root.join("source.jxl");
+            fs::write(&source, PNG).unwrap();
+            fs::write(&output, b"previous").unwrap();
+            let mut value = serde_json::to_value(safe_settings()).unwrap();
+            value["existingAction"] = json!(action);
+            let report = run_resolved(
+                |_| Ok(source.clone()),
+                &[uuid::Uuid::new_v4().to_string()],
+                &Settings::parse(value).unwrap(),
+                root.join("queue.json"),
+                &root.join("journal"),
+                &root,
+                &bin.join("imagemagick/magick.exe"),
+                &tools,
+                &jpeg,
+                &BatchControl::new(),
+                &AtomicBool::new(false),
+                |_| {},
+            ).unwrap();
+            assert!(matches!(report.results.items[0], Some(crate::batch_scheduler::JobResult::Success(
+                crate::checkpointed_batch::Completed::Success(_)
+            ))), "{action}");
+            let intent = fs::read_dir(root.join("journal")).unwrap()
+                .filter_map(|entry| crate::output_commit::review_intent(&entry.ok()?.path()).ok())
+                .next().unwrap();
+            assert!(intent.completion_marker_present);
+            assert_eq!(intent.intent.previous_output_backup, Some(root.join("source.old.jxl")));
+            assert_ne!(fs::read(output).unwrap(), b"previous");
+            assert_eq!(fs::read_to_string(root.join("source.old.jxl")).ok().as_deref(),
+                (action == "rename-old").then_some("previous"));
+            assert_eq!(fs::read(&source).unwrap(), PNG);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     #[test]
     fn mixed_png_preserves_selected_times_before_publication() {
         use std::time::SystemTime;
@@ -2418,8 +2739,63 @@ mod tests {
             .to_string_lossy()
             .contains("src-10bit"));
         assert_eq!(fs::read(high_depth).unwrap(), before_high_depth);
+        super::assert_scratch_batches_removed(&root, 2);
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    #[ignore = "requires explicitly supplied JXL source"]
+    fn reencodes_real_jxl_in_authorized_batch_without_touching_original() {
+        let source = PathBuf::from(std::env::var_os("JXL_TEST_JXL_SOURCE").unwrap());
+        let root = std::env::temp_dir().join(format!("jxl-input-batch-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let output = root.join("output"); fs::create_dir(&output).unwrap();
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("bin");
+        let encoder = bin.join("cjxl.exe"); let decoder = bin.join("djxl.exe"); let inspector = bin.join("jxlinfo.exe");
+        let magick = bin.join("imagemagick/magick.exe");
+        let pt = Tools { encoder: &encoder, decoder: &decoder, inspector: &inspector };
+        let jt = JpegTools { encoder: &encoder, decoder: &decoder };
+        let cancel = AtomicBool::new(false);
+        let identity = SourceSnapshot::capture(&source, &cancel).unwrap().identity;
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut raw = serde_json::to_value(safe_settings()).unwrap();
+        raw["outputMode"] = json!("specific"); raw["outputDir"] = json!(output);
+        raw["existingAction"] = json!("rename-new"); raw["appendNames"] = json!(true);
+        let compare = std::env::var_os("JXL_TEST_COMPARE").is_some();
+        let comparison_disabled = std::env::var_os("JXL_TEST_COMPARE_DISABLED").is_some();
+        if compare || comparison_disabled {
+            raw["preset"] = json!("near-lossless"); raw["distance"] = json!(0.1);
+            raw["mathMode"] = json!("vardct"); raw["forceVardct"] = json!(true);
+            raw["compareNearLossless"] = json!(!comparison_disabled);
+        }
+        let settings = Settings::parse(raw).unwrap();
+        let grants = crate::output_directory_grants::OutputDirectoryGrants::default();
+        grants.grant_picked(output.clone()).unwrap();
+        let relative = |_: &str| Ok(PathBuf::new());
+        let report = run_resolved_observed_with_layout(|_| Ok(source.clone()), Some(&relative), Some(&grants), None, None,
+            std::slice::from_ref(&id), &settings, &crate::per_file_settings::Choices::default(),
+            root.join("checkpoint.json"), &root.join("journal"), &root, &magick, &pt, &jt,
+            &BatchControl::new(), &cancel, false, |_| {}).unwrap();
+        assert!(matches!(report.results.items[0], Some(crate::batch_scheduler::JobResult::Success(crate::checkpointed_batch::Completed::Success(_)))));
+        let saved = QueueCheckpoint::new(root.join("checkpoint.json")).read().unwrap().unwrap();
+        let result = PathBuf::from(saved.results[&id]["outputPath"].as_str().unwrap());
+        assert!(result.is_file());
+        if compare {
+            let expect_near = std::env::var_os("JXL_TEST_EXPECT_NEAR").is_some();
+            assert_eq!(saved.results[&id]["comparisonWon"], !expect_near, "{:?}", saved.results);
+            assert!(result.file_name().unwrap().to_string_lossy().contains(if expect_near { "d0-1" } else { "pixel lossless d0" }));
+        }
+        if source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jxl")) {
+            assert!(!result.file_name().unwrap().to_string_lossy().contains("sRGB-assumed"));
+        }
+        if comparison_disabled {
+            assert!(result.file_name().unwrap().to_string_lossy().contains("d0-1"));
+            assert_ne!(saved.results[&id]["comparisonWon"], true);
+        }
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 1);
+        assert_eq!(SourceSnapshot::capture(&source, &cancel).unwrap().identity, identity);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn authorized_mixed_batch_runs_and_failures_do_not_create_checkpoint() {
         let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2510,7 +2886,18 @@ mod tests {
         )
         .is_err());
         assert!(!checkpoint.exists());
-        assert!(attempt(&[a.clone(), b.clone()], &Settings::defaults("", 4)).is_err());
+        let mut disallowed = serde_json::to_value(safe_settings()).unwrap();
+        disallowed["originalAction"] = json!("move");
+        assert_eq!(
+            attempt(
+                &[a.clone(), b.clone()],
+                &Settings::parse(disallowed).unwrap()
+            )
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::Unsupported
+        );
         assert!(!checkpoint.exists());
         let report = attempt(&[a.clone(), b.clone()], &safe_settings()).unwrap();
         assert!(!report.results.cancelled);
@@ -2682,3 +3069,6 @@ mod mixed_bmp_tests;
 #[cfg(all(test, windows))]
 #[path = "mixed_gif_tests.rs"]
 mod mixed_gif_tests;
+#[cfg(all(test, windows))]
+#[path = "mixed_still_tests.rs"]
+mod mixed_still_tests;

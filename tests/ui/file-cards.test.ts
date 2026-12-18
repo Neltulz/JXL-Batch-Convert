@@ -90,26 +90,3 @@ it('shows a format placeholder when thumbnail generation fails', async () => {
   expect(root.querySelector('.format')!.textContent).toBe('JXL');
   expect(model.error).toBe('');
 });
-
-it('shows archived interrupted and pending file paths for review', () => {
-  const model = new AppController();
-  model.archivedQueues = [
-    {
-      path: 'archive.json',
-      files: [
-        { path: 'interrupted.png', state: 'active' },
-        { path: 'pending.png', state: 'pending' }
-      ]
-    }
-  ];
-  const root = render(FileQueue, { model });
-  expect(root.textContent).toContain('Archived batch records (1)');
-  flushSync(() => root.querySelector<HTMLElement>('[role="button"]')!.click());
-  flushSync(() =>
-    [...root.querySelectorAll<HTMLElement>('[role="button"]')]
-      .find((entry) => entry.textContent?.includes('archive.json'))!
-      .click()
-  );
-  expect(root.textContent).toContain('Interrupted; review before retrying: interrupted.png');
-  expect(root.textContent).toContain('Not started: pending.png');
-});

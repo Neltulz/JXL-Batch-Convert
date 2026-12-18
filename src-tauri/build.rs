@@ -18,6 +18,7 @@ fn main() {
         "reveal_saved_output",
         "clear_previous_results",
         "clear_archived_queues",
+        "dismiss_original_reviews",
         "open_settings",
         "open_user_data",
         "bootstrap",

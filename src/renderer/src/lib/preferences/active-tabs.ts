@@ -1,6 +1,6 @@
 const prefix = 'jxl-batch-convert.active-tab.';
 const choices = {
-  main: ['encoding', 'output'],
+  main: ['encoding', 'output', 'recovery'],
   encoding: ['quality', 'cpu', 'advanced', 'resources'],
   output: [
     'output-filenames',

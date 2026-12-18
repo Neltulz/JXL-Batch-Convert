@@ -42,6 +42,8 @@ mod checkpoint;
 mod checkpoint_archive;
 #[allow(dead_code)]
 mod checkpointed_batch;
+mod publication_phase;
+mod batch_staging;
 #[allow(dead_code)]
 mod cpu_info;
 #[cfg(windows)]
@@ -235,6 +237,7 @@ mod output_commit;
 mod output_naming;
 #[allow(dead_code)]
 mod output_publish;
+mod output_collision;
 #[cfg(windows)]
 mod output_reveal;
 #[cfg(all(windows, feature = "experimental-batch"))]
@@ -324,6 +327,10 @@ mod settings_replace_store;
 mod source_identity;
 #[allow(dead_code)]
 mod source_untagged;
+mod stage_cleanup;
+mod still_format;
+#[cfg(windows)]
+mod still_batch;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod stage_process;
@@ -406,6 +413,20 @@ pub fn run() {
                 let scratch = data.join("batch-scratch");
                 std::fs::create_dir_all(&journal)?;
                 std::fs::create_dir_all(&scratch)?;
+                #[cfg(windows)]
+                {
+                    let recovery_root = data.clone();
+                    let recovery_journal = journal.clone();
+                    // Avoid blocking the renderer on recovery I/O. If another
+                    // batch owns the lease, the next admission retries cleanup.
+                    std::thread::spawn(move || {
+                        if let Ok(lease) = admission_lease::acquire(&recovery_root) {
+                            if let Err(error) = output_transaction::cleanup_abandoned(&recovery_journal, &lease) {
+                                eprintln!("[JXL] Startup temporary cleanup deferred: {error}");
+                            }
+                        }
+                    });
+                }
                 let catalog =
                     std::sync::Arc::new(app.state::<drop_intake::DropState>().catalog_view());
                 app.manage(batch_adapter::BatchAdapter::new(
@@ -423,12 +444,21 @@ pub fn run() {
             }
             Ok(())
         })
-        .on_webview_event(|webview, event| {
-            if webview.label() != "main" {
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
                 return;
             }
-            if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
-                webview.state::<drop_intake::DropState>().grant(paths);
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, position }) = event {
+                use tauri::Emitter;
+                window.state::<drop_intake::DropState>().grant(paths);
+                let payload = drop_intake::AuthorizedDrop {
+                    paths,
+                    position: *position,
+                };
+                if let Err(error) = window.emit_to(window.label(), "jxl://authorized-drop", payload)
+                {
+                    eprintln!("Could not deliver authorized file drop: {error}");
+                }
             }
         });
     // The Cargo feature is a hard build-time gate and is absent from default builds.
@@ -495,6 +525,8 @@ pub fn run() {
         settings_commands::clear_previous_results,
         #[cfg(windows)]
         settings_commands::clear_archived_queues,
+        #[cfg(windows)]
+        settings_commands::dismiss_original_reviews,
         batch_adapter::start_batch,
         batch_adapter::cancel_batch,
         batch_adapter::pause_batch,
@@ -584,6 +616,8 @@ pub fn run() {
         settings_commands::clear_previous_results,
         #[cfg(windows)]
         settings_commands::clear_archived_queues,
+        #[cfg(windows)]
+        settings_commands::dismiss_original_reviews,
         batch_adapter::start_batch,
         batch_adapter::cancel_batch,
         batch_adapter::pause_batch,

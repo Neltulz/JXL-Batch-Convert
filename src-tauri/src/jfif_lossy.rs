@@ -1,6 +1,7 @@
 //! Private lossy JFIF experiment: metadata and decode checks, not pixel equality.
 //! The returned stage is not a publication or original-action capability.
 use crate::{
+    encoder_arguments::{encoder_arguments, EncoderSettings, OutputBitDepth},
     output_transaction::{StagedOutput, VerifiedStage},
     pixel_conversion::Tools,
     resource_estimate::{JobResources, ResourceBudget},
@@ -14,11 +15,21 @@ use std::{
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
-const LIMIT: usize = 16 * 1024 * 1024;
+const LIMIT: usize = 64 * 1024 * 1024;
+const MAX_LOSSY_PIXELS: u64 = 64 * 1024 * 1024;
+fn dimensions(source: &Path) -> io::Result<crate::resource_estimate::ImageDimensions> {
+    let frame = crate::jpeg_metadata::inspect(std::fs::File::open(source)?)?;
+    Ok(crate::resource_estimate::ImageDimensions {
+        width: frame.width.into(),
+        height: frame.height.into(),
+        frames: 1,
+    })
+}
 pub struct LossyJfifStage {
     stage: StagedOutput,
     verified: VerifiedStage,
     source: SourceSnapshot,
+    ancillary_metadata: bool,
     _source_pin: crate::source_identity::ReadPin,
     _stage_pin: crate::source_identity::ReadPin,
 }
@@ -29,14 +40,13 @@ pub(crate) struct FallbackPlan<'a> {
     pub rename_new: bool,
 }
 
-pub(crate) fn execute(
+pub(crate) async fn execute(
     job: crate::raster_batch::RasterJob,
     control: &crate::batch_scheduler::BatchControl,
     cancel: &AtomicBool,
     tools: &Tools<'_>,
     timeout: Duration,
-    distance: f64,
-    effort: u8,
+    encoding: &EncoderSettings,
     budget: &ResourceBudget,
     reserves: ResourceReserves,
     failure: &std::sync::Mutex<Option<String>>,
@@ -47,13 +57,14 @@ pub(crate) fn execute(
     use crate::checkpointed_batch::Outcome;
     use serde_json::json;
     use std::sync::atomic::Ordering;
+    let (distance, effort) = (encoding.distance, encoding.effort);
     let name = job
         .source
         .file_name()
         .and_then(|v| v.to_str())
         .unwrap_or("source")
         .to_owned();
-    match job.destination.try_exists() {
+    match crate::output_collision::should_skip(&job.destination) {
         Ok(true) if retry.is_none() => {
             return Outcome::Skipped {
                 value: crate::mixed_batch::MixedReceipt::LossyJfif(None),
@@ -70,7 +81,8 @@ pub(crate) fn execute(
     }
     let checkpoint_failed = AtomicBool::new(false);
     let started = Instant::now();
-    let result = (|| {
+    let mut ancillary_metadata = false;
+    let result = async {
         if control.is_cancelled() || cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -103,23 +115,22 @@ pub(crate) fn execute(
             },
             reference_decoder,
             true,
-            distance,
-            effort,
+            encoding,
             budget,
             reserves,
             timeout,
             cancel,
             &job.expected_identity,
         )?;
-        if let Some(plan) =
-            fallback.filter(|_| stage.verified.identity().size >= stage.source.identity.size)
-        {
+        ancillary_metadata = stage.ancillary_metadata;
+        if let Some(plan) = fallback.filter(|_| matches!(encoding.output_bit_depth, OutputBitDepth::Auto)
+            && stage.verified.identity().size > stage.source.identity.size) {
             let destination = crate::mixed_output_plan::choose(
                 plan.base,
                 plan.rename_new,
                 &mut std::collections::HashSet::new(),
             )?;
-            if !plan.rename_new && destination.try_exists()? {
+            if !plan.rename_new && crate::output_collision::should_skip(&destination)? {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "Lossless JPEG fallback output already exists",
@@ -132,12 +143,17 @@ pub(crate) fn execute(
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::TimedOut, "JPEG fallback timed out")
                 })?;
-            let estimate = crate::resource_estimate::estimate(
+            let mut estimate = crate::resource_estimate::estimate(
                 job.expected_identity.size,
                 reserves.job_memory_mib(),
-                None,
+                Some(dimensions(&job.source)?),
             )
             .map_err(io::Error::other)?;
+            // JPEG reconstruction streams through the encoder and decoder;
+            // it creates no decoded scratch file or copy of the source. Keep
+            // the conservative output and memory bounds without reserving
+            // space for a nonexistent pixel-sized temporary file.
+            estimate.temporary_bytes = 0;
             let _reservation = budget.reserve(estimate, cancel, |needed, active| {
                 probe_resources(directory, &job.journal_dir, needed, active, reserves)
             })?;
@@ -152,6 +168,9 @@ pub(crate) fn execute(
                 &job.expected_identity,
                 Some(estimate.output_bytes.max(1024 * 1024)),
             )?;
+            if converted.output_bytes() > job.expected_identity.size {
+                return Ok(crate::mixed_batch::MixedReceipt::JpegFallback(None));
+            }
             // Active checkpoint transition precedes the first publication attempt.
             if let Err(error) =
                 plan.checkpoint
@@ -178,6 +197,15 @@ pub(crate) fn execute(
             } else {
                 None
             };
+            drop((_reservation, _pin, snapshot));
+            let discarded = {
+                let LossyJfifStage { stage, verified, source, _source_pin, _stage_pin, .. } = stage;
+                let identity = verified.identity().clone();
+                stage.remember_verified(&identity);
+                drop((verified, source, _source_pin, _stage_pin));
+                (stage, identity)
+            };
+            let converted = converted.for_publication(cancel).await?;
             let mut receipt = crate::output_commit::commit_jpeg_fallback(
                 converted,
                 &job.source,
@@ -186,14 +214,19 @@ pub(crate) fn execute(
                 retry,
                 timestamps,
             )?;
-            let retained_path = stage.path().to_owned();
-            if stage.cleanup_owned().is_err() {
-                receipt.retained_stage = Some(retained_path);
+            {
+                let (stage, identity) = discarded;
+                let retained_path = stage.path().to_owned();
+                if crate::iff_preview_cleanup::candidate(&stage, &identity).is_err() {
+                    receipt.retained_stage = Some(retained_path);
+                }
             }
             Ok(crate::mixed_batch::MixedReceipt::JpegFallback(Some(
                 receipt,
             )))
         } else {
+            drop((_pin, snapshot));
+            let stage = stage.for_publication(cancel).await?;
             let receipt = crate::output_commit::commit_lossy_jfif_with_policy(
                 stage,
                 &job.source,
@@ -204,7 +237,7 @@ pub(crate) fn execute(
             )?;
             Ok(crate::mixed_batch::MixedReceipt::LossyJfif(Some(receipt)))
         }
-    })();
+    }.await;
     if result
         .as_ref()
         .err()
@@ -233,14 +266,18 @@ pub(crate) fn execute(
             let retained_stage = receipt.retained_stage.clone();
             Outcome::Success {
                 value: crate::mixed_batch::MixedReceipt::JpegFallback(Some(receipt)),
-                record: json!({"name":name,"status":"success","outputPath":destination,"encoding":"jpeg-transcode","effort":7,"requestedDistance":distance,"requestedEffort":effort,"fallback":true,"message":"Converted using lossless JPEG transcode fallback.","retainedTemporary":retained_stage,"originalAction":"kept"}),
+                record: json!({"name":name,"status":"success","outputPath":destination,"encoding":"jpeg-transcode","effort":7,"requestedDistance":distance,"requestedEffort":effort,"fallback":true,"message":"Re-encoded output was larger than the original. Verified byte-exact JPEG reconstruction using lossless fallback. Original kept.","retainedTemporary":retained_stage,"originalAction":"kept"}),
             }
         }
+        Ok(crate::mixed_batch::MixedReceipt::JpegFallback(None)) => Outcome::Skipped {
+            value: crate::mixed_batch::MixedReceipt::JpegFallback(None),
+            record: json!({"name":name,"status":"skipped","message":"Re-encoded and lossless JPEG XL outputs were both larger than the original; original kept."}),
+        },
         Ok(crate::mixed_batch::MixedReceipt::LossyJfif(Some(receipt))) => {
             let destination = receipt.destination.clone();
             Outcome::Success {
                 value: crate::mixed_batch::MixedReceipt::LossyJfif(Some(receipt)),
-                record: json!({"name":name,"status":"success","outputPath":destination,"encoding":"lossy-jfif","distance":distance,"effort":effort,"sourceColor":"sRGB-assumed","originalAction":"kept"}),
+                record: json!({"name":name,"status":"success","outputPath":destination,"encoding":"lossy-jfif","distance":distance,"effort":effort,"outputBitDepth":match encoding.output_bit_depth { OutputBitDepth::Auto => json!("auto"), OutputBitDepth::Bits(bits) => json!(bits) },"sourceColor":"sRGB-assumed","originalAction":"kept","message":if ancillary_metadata { "Some JPEG metadata may not be preserved; original kept." } else { "Re-encoded JPEG pixels; original kept." }}),
             }
         }
         Ok(_) => Outcome::Fatal(io::Error::other("Unexpected JPEG conversion receipt")),
@@ -262,19 +299,20 @@ pub(crate) fn execute(
     }
 }
 impl LossyJfifStage {
-    fn cleanup_owned(self) -> io::Result<()> {
-        let Self {
-            stage,
-            verified,
-            source: _,
-            _source_pin,
-            _stage_pin,
-        } = self;
-        let identity = verified.identity().clone();
-        drop(_stage_pin);
-        drop(verified);
-        crate::iff_preview_cleanup::candidate(&stage, &identity)
+    pub(crate) fn has_ancillary_metadata(&self) -> bool { self.ancillary_metadata }
+    pub(crate) async fn for_publication(self, cancel: &AtomicBool) -> io::Result<Self> {
+        let Self {stage, verified, source, ancillary_metadata, _source_pin, _stage_pin, } = self;
+        drop((_source_pin, _stage_pin));
+        let (stage, verified, source) = crate::publication_phase::Detached::new(stage, verified, source).resume(cancel).await?;
+        let _source_pin = source.pin_read_only(cancel)?;
+        let stage_snapshot = SourceSnapshot::capture_output(stage.path(), cancel)?;
+        if !crate::source_identity::same_verified_output(&stage_snapshot.identity, verified.identity()) {
+            return Err(io::Error::other("JXL stage changed before it could be pinned"));
+        }
+        let _stage_pin = stage_snapshot.pin_read_only(cancel)?;
+        Ok(Self {stage, verified, source, ancillary_metadata, _source_pin, _stage_pin, })
     }
+
     pub fn path(&self) -> &Path {
         self.stage.path()
     }
@@ -297,6 +335,7 @@ impl LossyJfifStage {
             stage,
             verified,
             source,
+            ancillary_metadata: _,
             _source_pin,
             _stage_pin,
         } = self;
@@ -314,23 +353,43 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
         .filter(|v| !v.is_zero())
         .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "JFIF deadline expired"))
 }
-fn check_ppm(data: &[u8], width: u32, height: u32) -> io::Result<()> {
-    let header = format!("P6\n{width} {height}\n255\n");
-    let pixels = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(3))
-        .filter(|n| *n <= LIMIT)
-        .ok_or_else(|| bad("Decoded image exceeds limit"))?;
-    if !data.starts_with(header.as_bytes())
-        || data.len()
-            != header
-                .len()
-                .checked_add(pixels)
-                .ok_or_else(|| bad("Decoded image exceeds limit"))?
-    {
-        return Err(bad("Decoded image dimensions or sample data are invalid"));
+// Validate the header and byte count without allocating an entire RGB raster.
+struct SampleSink<'a> {
+    header: &'a [u8],
+    samples: u64,
+}
+impl io::Write for SampleSink<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let count = bytes.len().min(self.header.len());
+        if bytes[..count] != self.header[..count] {
+            return Err(io::Error::other(
+                "Unexpected decoded JPEG dimensions or PPM header",
+            ));
+        }
+        self.header = &self.header[count..];
+        self.samples += (bytes.len() - count) as u64;
+        Ok(bytes.len())
     }
-    Ok(())
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+impl SampleSink<'_> {
+    fn finish(self, expected: u64) -> io::Result<()> {
+        if !self.header.is_empty() || self.samples != expected {
+            return Err(bad("Unexpected decoded JPEG sample count"));
+        }
+        Ok(())
+    }
+}
+
+fn standard_encoding(distance: f64, effort: u8) -> EncoderSettings {
+    let mut encoding = crate::pixel_conversion::PngEncoding::default().encoder().clone();
+    encoding.distance = distance;
+    encoding.effort = effort;
+    encoding.force_vardct = true;
+    encoding.math_mode = "vardct".into();
+    encoding
 }
 
 pub fn convert(
@@ -348,6 +407,7 @@ pub fn convert(
     cancel: &AtomicBool,
     expected: &SourceIdentity,
 ) -> io::Result<LossyJfifStage> {
+    let encoding = standard_encoding(distance, effort);
     let paths = [destination_dir.to_owned(), journal.to_owned()];
     monitored(
         cancel,
@@ -360,8 +420,7 @@ pub fn convert(
                 tools,
                 reference_decoder,
                 explicit_srgb,
-                distance,
-                effort,
+                &encoding,
                 budget,
                 reserves,
                 timeout,
@@ -371,15 +430,14 @@ pub fn convert(
         },
     )
 }
-pub(crate) fn convert_inner(
+fn convert_inner(
     source: &Path,
     destination_dir: &Path,
     journal: &Path,
     tools: Tools<'_>,
     reference_decoder: &Path,
     explicit_srgb: bool,
-    distance: f64,
-    effort: u8,
+    encoding: &EncoderSettings,
     budget: &ResourceBudget,
     reserves: ResourceReserves,
     timeout: Duration,
@@ -398,9 +456,10 @@ pub(crate) fn convert_inner(
         ]
         .iter()
         .all(|p| p.is_absolute())
-        || !distance.is_finite()
-        || !(0.1..=5.0).contains(&distance)
-        || !(1..=9).contains(&effort)
+        || !(0.1..=5.0).contains(&encoding.distance)
+        || !(1..=9).contains(&encoding.effort)
+        || encoding.math_mode != "vardct"
+        || (!encoding.force_vardct && matches!(encoding.output_bit_depth, OutputBitDepth::Auto))
         || timeout.is_zero()
     {
         return Err(bad("Unsupported lossy JFIF request"));
@@ -412,36 +471,50 @@ pub(crate) fn convert_inner(
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| bad("Invalid deadline"))?;
+    let snapshot = SourceSnapshot::capture(source, cancel)?;
+    if &snapshot.identity != expected {
+        return Err(bad("JPEG source changed since acceptance"));
+    }
+    let source_pin = snapshot.pin_read_only(cancel)?;
+    let frame = dimensions(source)?;
+    let pixels = frame.width * frame.height;
+    if pixels > MAX_LOSSY_PIXELS {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "JPEG dimensions exceed the re-encoding limit",
+        ));
+    }
     let estimate = JobResources {
-        memory_bytes: 768u64.max(reserves.job_memory_mib()) * 1024 * 1024,
+        memory_bytes: (768u64.max(reserves.job_memory_mib()) * 1024 * 1024).max(pixels * 64),
         temporary_bytes: 0,
         output_bytes: LIMIT as u64,
     };
     let _reservation = budget.reserve(estimate, cancel, |needed, active| {
         probe_resources(destination_dir, journal, needed, active, reserves)
     })?;
-    let snapshot = SourceSnapshot::capture(source, cancel)?;
-    if &snapshot.identity != expected {
-        return Err(bad("JPEG source changed since acceptance"));
-    }
-    let source_pin = snapshot.pin_read_only(cancel)?;
     let approved_srgb = reference_decoder
         .parent()
         .ok_or_else(|| bad("Missing decoder directory"))?
         .join("sRGB.icc");
-    let photo = crate::jpeg_icc::inspect_photo(source, &approved_srgb).map_err(|_| {
+    let photo = crate::jpeg_icc::inspect_photo(source, &approved_srgb).map_err(|error| {
+        if error.kind() != io::ErrorKind::InvalidData {
+            return error;
+        }
         io::Error::new(
             io::ErrorKind::Unsupported,
             "JFIF layout or metadata needs review",
         )
     })?;
     let info = &photo.frame;
-    let samples = (info.width as usize)
-        .checked_mul(info.height as usize)
-        .and_then(|n| n.checked_mul(3))
-        .filter(|n| *n > 0 && *n <= 12 * 1024 * 1024)
-        .ok_or_else(|| bad("JPEG dimensions exceed limit"))?;
-    let rgb = crate::process_runner::run_tool_binary(
+    if u64::from(info.width) != frame.width || u64::from(info.height) != frame.height {
+        return Err(bad("JPEG dimensions changed during inspection"));
+    }
+    let samples = pixels * 3;
+    let mut rgb = SampleSink {
+        header: &[],
+        samples: 0,
+    };
+    crate::stage_process::run_to_sink_limited(
         reference_decoder,
         &[
             "-limit".into(),
@@ -449,10 +522,10 @@ pub(crate) fn convert_inner(
             "1".into(),
             "-limit".into(),
             "memory".into(),
-            "128MiB".into(),
+            "1GiB".into(),
             "-limit".into(),
             "map".into(),
-            "256MiB".into(),
+            "2GiB".into(),
             "-limit".into(),
             "disk".into(),
             "0".into(),
@@ -464,34 +537,31 @@ pub(crate) fn convert_inner(
             "8".into(),
             "RGB:-".into(),
         ],
+        &mut rgb,
+        samples,
         cancel,
         remaining(deadline)?,
-        samples,
+        estimate.memory_bytes as usize,
     )
     .map_err(io::Error::other)?;
-    if rgb.len() != samples {
-        return Err(bad("Source decoder returned unexpected sample count"));
-    }
+    rgb.finish(samples)?;
     snapshot.assert_unchanged(cancel)?;
-    let stage = StagedOutput::create(destination_dir, journal)?;
-    let encoded = crate::process_runner::run_tool_binary(
+    let stage = crate::batch_staging::create_jxl(destination_dir, journal)?;
+    let args = encoder_arguments(source, Path::new("-"), encoding, 1, false)
+        .into_iter()
+        .map(Into::into)
+        .collect::<Vec<_>>();
+    let encoded = crate::process_runner::run_png_verification_binary(
         tools.encoder,
-        &[
-            source.as_os_str().into(),
-            "-".into(),
-            "--lossless_jpeg=0".into(),
-            format!("--distance={distance}").into(),
-            "--modular=0".into(),
-            format!("--effort={effort}").into(),
-            "--num_threads=1".into(),
-            "--container=1".into(),
-        ],
+        &args,
         cancel,
         remaining(deadline)?,
         LIMIT,
     )
     .map_err(io::Error::other)?;
-    stage.write_bounded(&encoded, LIMIT, cancel)?;
+    let mut writer = stage.begin_stream(LIMIT as u64, cancel)?;
+    writer.write_chunk(&encoded, cancel)?;
+    writer.finish(cancel)?;
     let verified = stage.capture_after_encoding(cancel)?;
     use sha2::{Digest, Sha256};
     if verified.identity().sha256 != format!("{:x}", Sha256::digest(&encoded)) {
@@ -535,15 +605,18 @@ pub(crate) fn convert_inner(
     } else {
         verify_original_eligibility
     };
+    let output_depth = encoding.output_bit_depth.resolve(8);
+    let report = format!("{}\n{}", report.stdout, report.stderr);
+    crate::verification::verify_high_depth(&report, output_depth, None).map_err(bad)?;
     let metadata = verify(
         Some(&declared),
-        Some(8),
+        Some(output_depth),
         true,
-        Some(&format!("{}\n{}", report.stdout, report.stderr)),
+        Some(&report),
     );
     if !metadata.verified
         || !crate::verification::verify_exact_orientation(
-            &format!("{}\n{}", report.stdout, report.stderr),
+            &report,
             info.orientation,
         )
     {
@@ -569,27 +642,36 @@ pub(crate) fn convert_inner(
             return Err(bad("JPEG EXIF metadata was not preserved"));
         }
     }
-    let decoded = crate::process_runner::run_tool_binary(
-        tools.decoder,
-        &[
-            stage.path().as_os_str().into(),
-            "-".into(),
-            "--output_format=ppm".into(),
-            "--bits_per_sample=8".into(),
-            "--color_space=RGB_D65_SRG_Rel_SRG".into(),
-            "--num_threads=1".into(),
-        ],
-        cancel,
-        remaining(deadline)?,
-        LIMIT,
-    )
-    .map_err(io::Error::other)?;
     let (width, height) = if info.orientation >= 5 {
         (info.height, info.width)
     } else {
         (info.width, info.height)
     };
-    check_ppm(&decoded, width.into(), height.into())?;
+    let max_sample = (1u32 << output_depth) - 1;
+    let header = format!("P6\n{width} {height}\n{max_sample}\n");
+    let decoded_bytes = samples * u64::from(output_depth.div_ceil(8));
+    let mut decoded = SampleSink {
+        header: header.as_bytes(),
+        samples: 0,
+    };
+    crate::stage_process::run_to_sink_limited(
+        tools.decoder,
+        &[
+            stage.path().as_os_str().into(),
+            "-".into(),
+            "--output_format=ppm".into(),
+            format!("--bits_per_sample={output_depth}").into(),
+            "--color_space=RGB_D65_SRG_Rel_SRG".into(),
+            "--num_threads=1".into(),
+        ],
+        &mut decoded,
+        decoded_bytes + header.len() as u64,
+        cancel,
+        remaining(deadline)?,
+        estimate.memory_bytes as usize,
+    )
+    .map_err(io::Error::other)?;
+    decoded.finish(decoded_bytes)?;
     snapshot.assert_unchanged(cancel)?;
     output.assert_unchanged(cancel)?;
     verified.assert_unchanged(cancel)?;
@@ -597,6 +679,7 @@ pub(crate) fn convert_inner(
         stage,
         verified,
         source: snapshot,
+        ancillary_metadata: photo.ancillary_metadata,
         _source_pin: source_pin,
         _stage_pin: stage_pin,
     })
@@ -605,6 +688,131 @@ pub(crate) fn convert_inner(
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires explicitly selected read-only sources and empty destination"]
+    fn real_dropbox_batch_stages_then_publishes_without_source_copies() {
+        use crate::{batch_scheduler::{BatchControl, BatchEvent, JobResult}, checkpoint::{Checkpoint, QueueCheckpoint, QueueState}, checkpointed_batch::{self, Completed}, mixed_batch::MixedReceipt};
+        use std::{collections::BTreeMap, sync::Mutex};
+        let source_dir = std::path::PathBuf::from(std::env::var_os("JXL_TEST_REAL_SOURCE_DIR").expect("source directory"));
+        let destination = std::path::PathBuf::from(std::env::var_os("JXL_TEST_DEST_DIR").expect("destination"));
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("bin");
+        let local = std::env::temp_dir().join(format!("jxl-real-multi-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&local).unwrap();
+        let mut sources: Vec<_> = fs::read_dir(&source_dir).unwrap().map(|entry| entry.unwrap().path())
+            .filter(|path| path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("blaze maddox - ") && n.ends_with(" (upscaled).jpg"))).collect();
+        sources.sort();
+        assert_eq!(sources.len(), 15);
+        let cancel = AtomicBool::new(false);
+        let mut files = Vec::new();
+        let mut states = BTreeMap::new();
+        let mut identities = BTreeMap::new();
+        let mut items = Vec::new();
+        let mut expected_sources = Vec::new();
+        for (index, source) in sources.iter().enumerate() {
+            let id = uuid::Uuid::new_v4().to_string();
+            let expected = SourceSnapshot::capture(source, &cancel).unwrap().identity;
+            expected_sources.push(expected.clone());
+            let requested = destination.join(format!("fixture-{index:02} [d1-5 e5].jxl"));
+            files.push(serde_json::json!({"id":id,"path":source,"plannedOutput":requested}));
+            states.insert(id.clone(), QueueState::Pending);
+            identities.insert(id.clone(), serde_json::to_value(&expected).unwrap());
+            items.push((id.clone(), crate::raster_batch::RasterJob { id, source:source.clone(), destination:requested, expected_identity:expected, journal_dir:local.join("journal"), kind:crate::raster_batch::RasterKind::Jfif { reference_decoder:bin.join("imagemagick/magick.exe") } }));
+        }
+        let checkpoint = QueueCheckpoint::new(local.join("checkpoint.json"));
+        checkpoint.begin(Checkpoint {version:1, settings:serde_json::json!({}), files, states, modified:BTreeMap::new(), results:BTreeMap::new(), identities}).unwrap();
+        let control = BatchControl::new();
+        let budget = ResourceBudget::default();
+        let failure = Mutex::new(None);
+        let staging = crate::batch_staging::Batch::default();
+        let tools = Tools { encoder:&bin.join("cjxl.exe"), decoder:&bin.join("djxl.exe"), inspector:&bin.join("jxlinfo.exe") };
+        let helper = bin.join("remove-original.exe");
+        let execute_one = async |job:crate::raster_batch::RasterJob| {
+            let base = job.destination.with_file_name(job.destination.file_name().unwrap().to_string_lossy().replace("[d1-5 e5]", "[JPEG transcode e7]"));
+            let id = job.id.clone();
+            execute(job, &control, &cancel, &tools, Duration::from_secs(120), &standard_encoding(1.5, 5), &budget, ResourceReserves::default(), &failure, None,
+                Some(crate::output_times::TimestampPolicy {helper:&helper, creation:true, modified:true, timeout:Duration::from_secs(60)}),
+                Some(FallbackPlan {base:&base, checkpoint:&checkpoint, id:&id, rename_new:true})).await
+        };
+        let mut saw_barrier = false;
+        let report = checkpointed_batch::run_phased_observed(items, 4, &control, &checkpoint,
+            |job, _| { let source = job.source.clone(); staging.prepare(source, None, || crate::publication_phase::prepare(execute_one(job))) },
+            |_, pending, _| crate::publication_phase::publish(pending),
+            |notice| if let checkpointed_batch::CheckpointNotice::Progress(BatchEvent::Staging {completed:15,total:15}) = notice { assert_eq!(fs::read_dir(&destination).unwrap().count(), 0); saw_barrier = true; },
+        ).unwrap();
+        assert!(saw_barrier);
+        let (mut reencoded, mut fallback, mut skipped) = (0, 0, 0);
+        for (index, item) in report.items.into_iter().enumerate() {
+            let output = match item {
+                Some(JobResult::Success(Completed::Success(MixedReceipt::JpegFallback(Some(receipt))))) => {
+                    fallback += 1;
+                    assert!(crate::jpeg_reconstruction::verify(&receipt.destination, &bin.join("djxl.exe"), &expected_sources[index], &cancel, Duration::from_secs(120)).unwrap());
+                    Some(receipt.destination)
+                },
+                Some(JobResult::Success(Completed::Success(MixedReceipt::LossyJfif(Some(receipt))))) => { reencoded += 1; Some(receipt.destination) },
+                Some(JobResult::Success(Completed::Skipped(MixedReceipt::JpegFallback(None)))) => { skipped += 1; None },
+                other => panic!("file {index} failed: {}", if other.is_some() {"non-success"} else {"not started"}),
+            };
+            assert_eq!(SourceSnapshot::capture(&sources[index], &cancel).unwrap().identity, expected_sources[index]);
+            if let Some(output) = output {
+                assert_eq!(output.parent(), Some(destination.as_path()));
+                crate::retry::retry_locked(&cancel, || fs::remove_file(&output)).unwrap();
+            }
+        }
+        eprintln!("Verified batch: {reencoded} pixel re-encodes, {fallback} lossless fallbacks, {skipped} skipped");
+        assert!(staging.finish().is_none());
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+        fs::remove_dir_all(local).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires explicitly selected read-only source and empty destination"]
+    fn real_dropbox_jpeg_fallback_publishes_without_source_copy() {
+        use crate::{batch_scheduler::BatchControl, checkpoint::{Checkpoint, QueueCheckpoint, QueueState}, checkpointed_batch::Outcome, mixed_batch::MixedReceipt};
+        use std::collections::BTreeMap;
+        let source = std::path::PathBuf::from(std::env::var_os("JXL_TEST_REAL_SOURCE").expect("source"));
+        let destination = std::path::PathBuf::from(std::env::var_os("JXL_TEST_DEST_DIR").expect("destination"));
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("bin");
+        let local = std::env::temp_dir().join(format!("jxl-real-batch-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&local).unwrap();
+        let cancel = AtomicBool::new(false);
+        let expected = SourceSnapshot::capture(&source, &cancel).unwrap().identity;
+        let id = uuid::Uuid::new_v4().to_string();
+        let requested = destination.join("fixture [d1-5 e5].jxl");
+        let fallback = destination.join("fixture [JPEG transcode e7].jxl");
+        let checkpoint = QueueCheckpoint::new(local.join("checkpoint.json"));
+        checkpoint.begin(Checkpoint { version: 1, settings: serde_json::json!({}), files: vec![serde_json::json!({"id":id,"path":source,"plannedOutput":requested})], states: [(id.clone(),QueueState::Pending)].into(), modified:BTreeMap::new(), results:BTreeMap::new(), identities:BTreeMap::new() }).unwrap();
+        checkpoint.set_state(&id, QueueState::Active).unwrap();
+        let batch = crate::batch_staging::Batch::default();
+        let outcome = batch.prepare(source.clone(), None, || crate::publication_phase::single(execute(
+            crate::raster_batch::RasterJob { id:id.clone(), source:source.clone(), destination:requested.clone(), expected_identity:expected.clone(), journal_dir:local.join("journal"), kind:crate::raster_batch::RasterKind::Jfif { reference_decoder:bin.join("imagemagick/magick.exe") } },
+            &BatchControl::new(), &cancel, &Tools { encoder:&bin.join("cjxl.exe"), decoder:&bin.join("djxl.exe"), inspector:&bin.join("jxlinfo.exe") }, Duration::from_secs(120), &standard_encoding(1.5, 5),
+            &ResourceBudget::default(), ResourceReserves::default(), &std::sync::Mutex::new(None), None,
+            Some(crate::output_times::TimestampPolicy { helper:&bin.join("remove-original.exe"), creation:true, modified:true, timeout:Duration::from_secs(60) }),
+            Some(FallbackPlan { base:&fallback, checkpoint:&checkpoint, id:&id, rename_new:true }),
+        )));
+        let output = match outcome {
+            Outcome::Success { value:MixedReceipt::JpegFallback(Some(receipt)), .. } => {
+                assert!(crate::jpeg_reconstruction::verify(&receipt.destination, &bin.join("djxl.exe"), &expected, &cancel, Duration::from_secs(120)).unwrap());
+                Some(receipt.destination)
+            }
+            Outcome::Success { value:MixedReceipt::LossyJfif(Some(receipt)), .. } => {
+                eprintln!("Verified result: pixel re-encode");
+                Some(receipt.destination)
+            },
+            Outcome::Skipped { .. } => None,
+            Outcome::Failure { error, .. } | Outcome::Fatal(error) => panic!("conversion failed: {error}"),
+            _ => panic!("unexpected conversion outcome"),
+        };
+        assert_eq!(SourceSnapshot::capture(&source, &cancel).unwrap().identity, expected);
+        drop(batch);
+        if let Some(output) = output {
+            assert_eq!(output.parent(), Some(destination.as_path()));
+            crate::retry::retry_locked(&cancel, || fs::remove_file(&output)).unwrap();
+        }
+        fs::remove_dir_all(local).unwrap();
+    }
     #[test]
     fn real_lossy_jfif_decodes_and_never_authorizes_original_actions() {
         let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -690,6 +898,23 @@ mod tests {
         )
         .is_err());
         assert_eq!(fs::read(&source).unwrap(), original);
+        let mut advanced = standard_encoding(1.0, 4);
+        advanced.force_vardct = false;
+        advanced.output_bit_depth = OutputBitDepth::Bits(10);
+        advanced.progressive = true;
+        advanced.group_order = "scanline".into();
+        advanced.faster_decoding = 1;
+        advanced.buffering = "full".into();
+        let stage = convert_inner(
+            &source, &root, &root.join("journal"),
+            Tools { encoder: &encoder, decoder: &decoder, inspector: &inspector },
+            &magick, true, &advanced, &ResourceBudget::default(),
+            ResourceReserves::new(64, 128).unwrap(), timeout, &cancel, &id,
+        ).unwrap();
+        stage.assert_unchanged(&cancel).unwrap();
+        let stage_path = stage.path().to_owned();
+        drop(stage);
+        fs::remove_file(stage_path).unwrap();
         let result = run(true, 1.0, &id).unwrap();
         result.assert_unchanged(&cancel).unwrap();
         assert!(result.path().is_file());

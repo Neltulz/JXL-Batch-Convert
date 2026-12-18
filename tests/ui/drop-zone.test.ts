@@ -3,10 +3,8 @@ import { flushSync } from 'svelte';
 import FileQueue from '../../src/renderer/src/components/FileQueue.svelte';
 import { AppController } from '../../src/renderer/src/lib/controller.svelte';
 import { cleanup, render } from './helpers';
-import { countListeners, emit } from './native-drop';
+import { countAuthorizedListeners, countListeners, emit, emitAuthorizedDrop } from './native-drop';
 
-// Exercise the future enabled path without disabling the production migration guard.
-vi.mock('../../src/renderer/src/lib/migration-status', () => ({ backendMigrationComplete: true }));
 afterEach(async () => { await cleanup(); Reflect.deleteProperty(window, 'desktop'); });
 
 function queueFor(model: AppController) {
@@ -30,7 +28,7 @@ it('highlights the queue only while a native drag is within its bounds and clear
   expect(queue.classList.contains('dragging')).toBe(false);
 });
 
-it('accepts only native drops inside the queue and cleans up its subscription', async () => {
+it('accepts only backend-authorized drops inside the queue and cleans up its subscriptions', async () => {
   const model = new AppController(); model.ready = true;
   model.files = [{ id: 'one', name: 'one.png', path: 'E:\\one.png', directory: 'E:\\', extension: '.png', size: 1 }];
   const dropPaths = vi.spyOn(model, 'dropPaths').mockResolvedValue();
@@ -38,13 +36,15 @@ it('accepts only native drops inside the queue and cleans up its subscription', 
   const zone = root.querySelector<HTMLElement>('.drop-zone.compact')!;
   expect(zone.textContent).toContain('Drop more images here');
   expect(root.querySelector('.file-cards')!.compareDocumentPosition(zone) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  flushSync(() => emit({ type: 'drop', position: { x: 300, y: 30 }, paths: ['E:\\two.png'] }));
-  expect(dropPaths).not.toHaveBeenCalled();
   flushSync(() => emit({ type: 'drop', position: { x: 30, y: 30 }, paths: ['E:\\two.png'] }));
+  flushSync(() => emitAuthorizedDrop({ position: { x: 300, y: 30 }, paths: ['E:\\two.png'] }));
+  expect(dropPaths).not.toHaveBeenCalled();
+  flushSync(() => emitAuthorizedDrop({ position: { x: 30, y: 30 }, paths: ['E:\\two.png'] }));
   expect(dropPaths).toHaveBeenCalledWith(['E:\\two.png']);
   await Promise.resolve();
   await cleanup();
   expect(countListeners()).toBe(0);
+  expect(countAuthorizedListeners()).toBe(0);
 });
 
 it('converts physical drop coordinates for high-DPI displays and rejects drops during a batch', () => {
@@ -55,10 +55,10 @@ it('converts physical drop coordinates for high-DPI displays and rejects drops d
   try {
     flushSync(() => emit({ type: 'enter', position: { x: 60, y: 60 } }));
     expect(queue.classList.contains('dragging')).toBe(true);
-    flushSync(() => emit({ type: 'drop', position: { x: 60, y: 60 }, paths: ['E:\\two.png'] }));
+    flushSync(() => emitAuthorizedDrop({ position: { x: 60, y: 60 }, paths: ['E:\\two.png'] }));
     expect(dropPaths).toHaveBeenCalledTimes(1);
     model.running = true;
-    flushSync(() => emit({ type: 'drop', position: { x: 60, y: 60 }, paths: ['E:\\three.png'] }));
+    flushSync(() => emitAuthorizedDrop({ position: { x: 60, y: 60 }, paths: ['E:\\three.png'] }));
     expect(dropPaths).toHaveBeenCalledTimes(1);
   } finally { vi.unstubAllGlobals(); }
 });

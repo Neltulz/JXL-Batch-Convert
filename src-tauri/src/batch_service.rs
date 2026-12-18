@@ -217,13 +217,13 @@ mod tests {
         assert!(PngBatchSettings::new(0, Duration::from_secs(3)).is_err());
         assert!(PngBatchSettings::new(1, Duration::ZERO).is_err());
         let mut encoder = PngEncoding::default().encoder().clone();
-        encoder.alpha_distance = 1.0;
+        encoder.alpha_distance = 25.1;
         assert!(PngEncoding::new(encoder, 1).is_err());
         let mut encoder = PngEncoding::default().encoder().clone();
-        encoder.progressive = true;
+        encoder.faster_decoding = 5;
         assert!(PngEncoding::new(encoder, 1).is_err());
         let mut encoder = PngEncoding::default().encoder().clone();
-        encoder.output_bit_depth = crate::encoder_arguments::OutputBitDepth::Bits(12);
+        encoder.output_bit_depth = crate::encoder_arguments::OutputBitDepth::Bits(9);
         assert!(PngEncoding::new(encoder, 1).is_err());
     }
 
@@ -241,6 +241,9 @@ mod tests {
         value["encoderThreads"] = json!(2);
         value["distance"] = json!(1.5);
         value["effort"] = json!(5);
+        value["progressive"] = json!(true);
+        value["alphaDistance"] = json!(1);
+        value["outputBitDepth"] = json!(12);
         value["minFreeDiskMiB"] = json!(300);
         value["minFreeMemoryMiB"] = json!(700);
         value["estimatedJobMemoryMiB"] = json!(900);
@@ -248,6 +251,9 @@ mod tests {
             PngBatchSettings::from_global(&Settings::parse(value.clone()).unwrap()).unwrap();
         assert_eq!(adapted.encoding.encoder().distance, 1.5);
         assert_eq!(adapted.encoding.encoder().effort, 5);
+        assert!(adapted.encoding.encoder().progressive);
+        assert_eq!(adapted.encoding.encoder().alpha_distance, 1.0);
+        assert_eq!(adapted.encoding.encoder().output_bit_depth.resolve(8), 12);
         assert_eq!(adapted.encoding.threads(), 2);
         assert_eq!(adapted.reserves.disk_mib(), 300);
         assert_eq!(adapted.reserves.memory_mib(), 700);
@@ -263,8 +269,6 @@ mod tests {
             ("appendNames", json!(true)),
             ("outputSuffix", json!("x")),
             ("copyOutputModifiedTime", json!(true)),
-            ("progressive", json!(true)),
-            ("alphaDistance", json!(1)),
         ] {
             let mut altered = value.clone();
             altered[key] = invalid;
@@ -453,7 +457,7 @@ impl PngBatchSettings {
             Some("original" | "subfolder" | "specific")
         ) || !matches!(
             value["existingAction"].as_str(),
-            Some("skip" | "rename-new")
+            Some("skip" | "rename-new" | "overwrite" | "rename-old")
         ) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,

@@ -21,20 +21,15 @@ pub(crate) struct AvifStage {
     verified: VerifiedStage,
     source_path: PathBuf,
     snapshot: SourceSnapshot,
-    prepared: avif_decode::PreparedAvif,
+
     lossy: bool,
 }
 impl AvifStage {
     pub(crate) fn into_parts(
         self,
-    ) -> (
-        (StagedOutput, VerifiedStage, PathBuf, SourceSnapshot),
-        avif_decode::PreparedAvif,
-        bool,
-    ) {
+    ) -> ((StagedOutput, VerifiedStage, PathBuf, SourceSnapshot), bool) {
         (
             (self.stage, self.verified, self.source_path, self.snapshot),
-            self.prepared,
             self.lossy,
         )
     }
@@ -95,7 +90,7 @@ impl AvifEncoding {
 }
 /// All paths and binaries are provided by trusted backend code. No source
 /// mutation is permitted; the returned receipt does not authorize one.
-pub(crate) fn convert(
+pub(crate) async fn convert(
     source: &Path,
     destination: &Path,
     scratch: &Path,
@@ -164,46 +159,56 @@ pub(crate) fn convert(
         ));
     }
     snapshot.assert_unchanged(cancel)?;
-    let stage = StagedOutput::create(output_dir, journal)?;
-    crate::stage_process::run_to_stage(
-        tools.encoder,
-        &[
-            prepared.intermediate.as_os_str().into(),
-            "-".into(),
-            format!("--distance={}", encoding.distance).into(),
-            format!("--modular={}", if encoding.lossy { 0 } else { 1 }).into(),
-            format!("--effort={}", encoding.effort).into(),
-            "--num_threads=1".into(),
-        ],
-        &stage,
-        16 * MIB,
-        cancel,
-        remaining(deadline)?,
-    )
-    .map_err(io::Error::other)?;
-    let verified = stage.capture_after_encoding(cancel)?;
-    let verify = if encoding.lossy {
-        avif_output::verify_lossy_opaque_srgb
-    } else {
-        avif_output::verify_lossless_opaque_srgb
-    };
-    verify(
-        &prepared,
-        stage.path(),
-        tools.decoder,
-        tools.inspector,
-        cancel,
-        remaining(deadline)?.min(Duration::from_secs(120)),
+    let (stage, verified) = crate::stage_cleanup::prepare(
+        || crate::batch_staging::create_jxl(output_dir, journal),
+        |stage| {
+            crate::stage_process::run_to_stage(
+                tools.encoder,
+                &[
+                    prepared.intermediate.as_os_str().into(),
+                    "-".into(),
+                    format!("--distance={}", encoding.distance).into(),
+                    format!("--modular={}", if encoding.lossy { 0 } else { 1 }).into(),
+                    format!("--effort={}", encoding.effort).into(),
+                    "--num_threads=1".into(),
+                ],
+                stage,
+                16 * MIB,
+                cancel,
+                remaining(deadline)?,
+            )
+            .map_err(io::Error::other)?;
+            let verified = stage.capture_after_encoding(cancel)?;
+            let verify = if encoding.lossy {
+                avif_output::verify_lossy_opaque_srgb
+            } else {
+                avif_output::verify_lossless_opaque_srgb
+            };
+            verify(
+                &prepared,
+                stage.path(),
+                tools.decoder,
+                tools.inspector,
+                cancel,
+                remaining(deadline)?.min(Duration::from_secs(120)),
+            )?;
+            verified.assert_unchanged(cancel)?;
+            snapshot.assert_unchanged(cancel)?;
+            Ok(verified)
+        },
     )?;
-    verified.assert_unchanged(cancel)?;
-    snapshot.assert_unchanged(cancel)?;
+    drop(_reservation);
+    drop(prepared);
+    let (stage, verified, snapshot) =
+        crate::publication_phase::Detached::new(stage, verified, snapshot)
+            .resume(cancel)
+            .await?;
     crate::output_commit::commit_avif(
         AvifStage {
             stage,
             verified,
             source_path: source.to_owned(),
             snapshot,
-            prepared,
             lossy: encoding.lossy,
         },
         source,
@@ -317,7 +322,7 @@ mod tests {
         };
         let selected = AvifEncoding::validate(&encoding(1.5, 5, true, "vardct")).unwrap();
         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert!(convert(
+        assert!(crate::publication_phase::single(convert(
             &source,
             &output,
             &root,
@@ -332,13 +337,13 @@ mod tests {
             timeout,
             &cancel,
             None
-        )
+        ))
         .is_err());
         assert!(!output.exists());
         cancel.store(false, std::sync::atomic::Ordering::Relaxed);
         let mut changed = identity.clone();
         changed.sha256 = "0".repeat(64);
-        assert!(convert(
+        assert!(crate::publication_phase::single(convert(
             &source,
             &output,
             &root,
@@ -353,10 +358,10 @@ mod tests {
             timeout,
             &cancel,
             None
-        )
+        ))
         .is_err());
         assert!(!output.exists());
-        assert!(convert(
+        assert!(crate::publication_phase::single(convert(
             &source,
             &output,
             &root,
@@ -371,11 +376,11 @@ mod tests {
             timeout,
             &cancel,
             None,
-        )
+        ))
         .is_err());
         assert!(!output.exists());
         let date_helper = bin.join("remove-original.exe");
-        let receipt = convert(
+        let receipt = crate::publication_phase::single(convert(
             &source,
             &output,
             &root,
@@ -395,7 +400,7 @@ mod tests {
                 modified: true,
                 timeout,
             }),
-        )
+        ))
         .unwrap();
         assert_eq!(
             fs::metadata(&source).unwrap().modified().unwrap(),
@@ -410,7 +415,7 @@ mod tests {
         assert_eq!(fs::read(&source).unwrap(), original);
         assert!(output.exists());
         let expected = fs::read(&output).unwrap();
-        let another = convert(
+        let another = crate::publication_phase::single(convert(
             &source,
             &output,
             &root,
@@ -425,7 +430,7 @@ mod tests {
             timeout,
             &cancel,
             None,
-        );
+        ));
         assert!(another.is_err());
         assert_eq!(fs::read(&output).unwrap(), expected);
         assert_eq!(fs::read(&source).unwrap(), original);

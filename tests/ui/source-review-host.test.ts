@@ -316,6 +316,7 @@ function exrReview(candidate: Partial<ColorChoicePreview> = {}, discovery = exrD
     }
   });
   const model = new AppController();
+  model.settings.exrAssumeSrgb = false;
   model.files = [
     {
       id: '1',
