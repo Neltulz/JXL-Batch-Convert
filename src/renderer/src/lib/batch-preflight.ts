@@ -28,8 +28,12 @@ function originals(s: Settings): string[] {
     recycle: 'Send eligible originals to the Recycle Bin. Restored files go to a separate folder beside the source.',
     delete: 'Permanently delete eligible originals.'
   }[s.originalAction]];
-  if (s.originalAction !== 'keep')
-    lines.push('Only JPEGs that can be reconstructed exactly and certain static sRGB PNGs qualify after verification.');
+  if (s.originalAction !== 'keep') {
+    lines.push('Exactly reconstructable JPEGs and supported static PNGs and TIFFs qualify after verification of image data and metadata.');
+    lines.push(s.assumeUntaggedSrgb && s.allowAssumedSrgbOriginalActions
+      ? 'Untagged PNG, BMP, GIF, WebP, TGA and TIFF can also qualify. Their original color space is assumed to be sRGB.'
+      : 'Untagged images that rely on an sRGB assumption stay protected.');
+  }
   if (s.protectOriginals) {
     if (protectedAction === 'archive')
       lines.push(`Archive eligible protected files in ${s.protectedOriginalDestination === 'input' ? 'the input folder' : '“' + folder + '”'} and retain the originals.`);

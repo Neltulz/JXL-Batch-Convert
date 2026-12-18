@@ -399,9 +399,9 @@ impl BatchCoordinator {
             }
             #[cfg(windows)]
             {
-                let keep = serde_json::to_value(&request.settings).map_err(io::Error::other)?
-                    ["keepOriginalIfNotSmaller"]
-                    == true;
+                let settings = serde_json::to_value(&request.settings).map_err(io::Error::other)?;
+                let keep = settings["keepOriginalIfNotSmaller"] == true;
+                let assume_srgb = settings["assumeUntaggedSrgb"] == true && settings["allowAssumedSrgbOriginalActions"] == true;
                 let mut deferred = Vec::new();
                 let mut protected_archives = Vec::new();
                 let mut protected_moves = Vec::new();
@@ -420,8 +420,11 @@ impl BatchCoordinator {
                         let receipt = match receipt {
                             MixedReceipt::Jpeg(value) => Ok(AutomaticReceipt::from(value)),
                             MixedReceipt::Png(Some(value)) | MixedReceipt::PngLosslessComparison(Some(value))
-                                if active.is_some() => AutomaticReceipt::png(value, &request.decoder, &request.inspector, cancel)
+                                if active.is_some() => AutomaticReceipt::png(value, &request.decoder, &request.inspector, assume_srgb, cancel)
                                     .map_err(|value| MixedReceipt::Png(Some(value))),
+                            other if active.is_some() => AutomaticReceipt::raster(
+                                other, &request.decoder, &request.inspector, assume_srgb, cancel,
+                            ),
                             other => Err(other),
                         };
                         let protected = receipt.is_err();
@@ -577,13 +580,21 @@ impl BatchCoordinator {
                         },
                     )?;
                     for (index, receipt) in protected_moves {
+                        let retry_destination = context.policy.protected_destination(receipt.source_path());
                         let result = tauri::async_runtime::block_on(context.runtime.move_protected(
                             &request.ids[index], &receipt, &context.policy, cancel, &notices,
                         ));
                         let (status, message, destination) = match result {
                             Ok(Some(path)) => ("moved", "Protected original moved.".to_owned(), Some(path)),
                             Ok(None) => ("kept", "Protected original retained by size policy.".to_owned(), None),
-                            Err(error) => ("review", format!("Protected move requires review: {error}"), None),
+                            Err(error) => {
+                                if !cancel.load(Ordering::Acquire) {
+                                    if let Ok(destination) = retry_destination {
+                                        receipts.insert_retry(request.ids[index].clone(), crate::original_action_retry::RetryReceipt::Published(receipt), crate::original_action_retry::RetryIntent::Move { destination, prepare_subfolder: true }, context.policy.keep_if_not_smaller)?;
+                                    }
+                                }
+                                ("review", format!("Protected move requires review: {error}"), None)
+                            },
                         };
                         emit(ProgressKind::OriginalAction { index, status, message, destination, can_move: false });
                     }
@@ -594,7 +605,12 @@ impl BatchCoordinator {
                         let (status, message, destination) = match result {
                             Ok(Some(stage)) => ("recycled", "Windows reported recycling the original. Restore returns it to the staging location.".into(), Some(stage)),
                             Ok(None) => ("kept", "Original retained by size policy.".to_owned(), None),
-                            Err(error) => ("review", format!("Recycle requires review. Check staging records and the Recycle Bin: {error}"), None),
+                            Err(error) => {
+                                if !cancel.load(Ordering::Acquire) {
+                                    receipts.insert_retry(request.ids[index].clone(), crate::original_action_retry::RetryReceipt::Verified(verified), crate::original_action_retry::RetryIntent::Recycle { decoder: request.decoder.clone() }, context.policy.keep_if_not_smaller)?;
+                                }
+                                ("review", format!("Recycle requires review. Check staging records and the Recycle Bin: {error}"), None)
+                            },
                         };
                         emit(ProgressKind::OriginalAction { index, status, message, destination, can_move: false });
                     }
@@ -1713,6 +1729,7 @@ mod tests {
         let mut summary = BatchSummary::default();
         let receipt = MixedReceipt::Gif(Some(crate::output_commit::GifReceipt {
             source_bytes: 1000, output_bytes: 375, destination: std::env::temp_dir().join("winner.jxl"),
+            pending: None,
         }));
         let result = JobResult::Success(Completed::Success(
             MixedReceipt::PixelLosslessComparison(Box::new(receipt))

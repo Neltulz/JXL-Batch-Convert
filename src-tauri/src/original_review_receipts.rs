@@ -64,14 +64,86 @@ mod tests {
 }
 
 #[derive(Default, Clone)]
-pub struct ReceiptRegistry(Arc<Mutex<HashMap<String, Arc<ReviewReceipt>>>>);
+pub struct ReceiptRegistry(
+    Arc<Mutex<HashMap<String, Arc<ReviewReceipt>>>>,
+    Arc<Mutex<HashMap<String, Arc<crate::original_action_retry::RetryEntry>>>>,
+);
 
 impl ReceiptRegistry {
     pub fn clear(&self) -> io::Result<()> {
+        self.1
+            .lock()
+            .map_err(|_| io::Error::other("Retry receipts unavailable"))?
+            .clear();
         self.0
             .lock()
             .map_err(|_| io::Error::other("Review receipts unavailable"))?
             .clear();
+        Ok(())
+    }
+    pub fn insert_retry(
+        &self,
+        id: String,
+        receipt: crate::original_action_retry::RetryReceipt,
+        intent: crate::original_action_retry::RetryIntent,
+        keep_if_not_smaller: bool,
+    ) -> io::Result<()> {
+        let entry = crate::original_action_retry::RetryEntry {
+            receipt,
+            intent,
+            keep_if_not_smaller,
+        };
+        entry.validate_intent()?;
+        if uuid::Uuid::parse_str(&id).is_err() {
+            return Err(io::Error::other("Invalid catalog ID"));
+        }
+        let mut entries = self
+            .1
+            .lock()
+            .map_err(|_| io::Error::other("Retry receipts unavailable"))?;
+        if entries.len() >= 10_000 || entries.contains_key(&id) {
+            return Err(io::Error::other("Retry receipt capacity or duplicate ID"));
+        }
+        entries.insert(id, Arc::new(entry));
+        Ok(())
+    }
+    pub fn retry_entries(&self) -> io::Result<Vec<crate::original_action_retry::RetryReview>> {
+        let entries = self
+            .1
+            .lock()
+            .map_err(|_| io::Error::other("Retry receipts unavailable"))?;
+        let mut reviews: Vec<_> = entries.iter().map(|(id, entry)| entry.review(id)).collect();
+        reviews.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(reviews)
+    }
+    pub fn get_retry(&self, id: &str) -> io::Result<Arc<crate::original_action_retry::RetryEntry>> {
+        self.1
+            .lock()
+            .map_err(|_| io::Error::other("Retry receipts unavailable"))?
+            .get(id)
+            .cloned()
+            .ok_or_else(|| {
+                io::Error::other(
+                    "No retryable verified session action; recovery records require review",
+                )
+            })
+    }
+    pub fn finish_retry(
+        &self,
+        id: &str,
+        expected: &Arc<crate::original_action_retry::RetryEntry>,
+    ) -> io::Result<()> {
+        let mut entries = self
+            .1
+            .lock()
+            .map_err(|_| io::Error::other("Retry receipts unavailable"))?;
+        if !entries
+            .get(id)
+            .is_some_and(|current| Arc::ptr_eq(current, expected))
+        {
+            return Err(io::Error::other("Retry expired; refresh original review"));
+        }
+        entries.remove(id);
         Ok(())
     }
     pub fn insert(

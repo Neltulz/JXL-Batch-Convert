@@ -1,6 +1,6 @@
 //! Private, read-only original-action eligibility. No mutation or IPC.
 //! General commit receipts support configured protected moves. Automatic
-//! deletion and recycling additionally require reconstruction or exact PNG preservation.
+//! deletion and recycling additionally require reconstruction or exact image preservation.
 //! Manual actions need separate per-file approval. Recovery records never
 //! authorize an action. Windows read pins do not exclude
 //! pre-existing writable memory mappings. This object itself never grants a

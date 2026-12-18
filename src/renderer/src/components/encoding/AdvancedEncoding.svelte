@@ -140,7 +140,7 @@
         helpLabel="About untagged image color"
         help={{
           heading: 'Untagged image color',
-          text: 'Assume sRGB for untagged PNG and JFIF JPEG images. EXR and IFF use their own source color settings. The original is preserved when this assumption is used.'
+          text: 'Treat untagged images as sRGB during conversion. EXR and IFF use their own color settings. Automatic removal of untagged originals requires a separate opt-in under Original handling and exact verification.'
         }}
         onreset={settings.assumeUntaggedSrgb !== defaults.assumeUntaggedSrgb
           ? () => update({ assumeUntaggedSrgb: defaults.assumeUntaggedSrgb })

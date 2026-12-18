@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-retry-original"
+description = "Enables the retry_original command without any pre-configured scope."
+commands.allow = ["retry_original"]
+
+[[permission]]
+identifier = "deny-retry-original"
+description = "Denies the retry_original command without any pre-configured scope."
+commands.deny = ["retry_original"]

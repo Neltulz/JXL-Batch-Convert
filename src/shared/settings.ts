@@ -63,6 +63,7 @@ export function defaultSettings(cjxlPath = ''): Settings {
     archiveThreads: 2,
     archiveThumbnail: true,
     keepOriginalIfNotSmaller: true,
+    allowAssumedSrgbOriginalActions: false,
     outputMode: 'subfolder',
     outputDir: '',
     subfolder: '_JXLBC_Output',

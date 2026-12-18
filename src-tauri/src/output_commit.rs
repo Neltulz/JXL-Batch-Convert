@@ -349,6 +349,8 @@ pub struct LossyJfifReceipt {
 /// WebP evidence cannot authorize mutation of the original.
 #[derive(Debug)]
 pub struct WebpReceipt {
+    #[cfg(windows)]
+    pub(crate) pending: Option<crate::original_protection_evidence::PendingRaster>,
     pub source_bytes: u64,
     pub output_bytes: u64,
     pub destination: PathBuf,
@@ -356,6 +358,8 @@ pub struct WebpReceipt {
 /// TGA evidence cannot authorize mutation of the original.
 #[derive(Debug)]
 pub struct TgaReceipt {
+    #[cfg(windows)]
+    pub(crate) pending: Option<crate::original_protection_evidence::PendingRaster>,
     pub source_bytes: u64,
     pub output_bytes: u64,
     pub destination: PathBuf,
@@ -363,6 +367,8 @@ pub struct TgaReceipt {
 /// BMP evidence cannot authorize mutation of the original.
 #[derive(Debug)]
 pub struct BmpPixelReceipt {
+    #[cfg(windows)]
+    pub(crate) pending: Option<crate::original_protection_evidence::PendingRaster>,
     pub source_bytes: u64,
     pub output_bytes: u64,
     pub destination: PathBuf,
@@ -370,6 +376,8 @@ pub struct BmpPixelReceipt {
 /// GIF evidence cannot authorize mutation of the original.
 #[derive(Debug)]
 pub struct GifReceipt {
+    #[cfg(windows)]
+    pub(crate) pending: Option<crate::original_protection_evidence::PendingRaster>,
     pub source_bytes: u64,
     pub output_bytes: u64,
     pub destination: PathBuf,
@@ -384,6 +392,8 @@ pub struct HeicReceipt {
 /// TIFF verification does not authorize any action on the original file.
 #[derive(Debug)]
 pub struct TiffReceipt {
+    #[cfg(windows)]
+    pub(crate) pending: Option<crate::original_protection_evidence::PendingRaster>,
     pub source_bytes: u64,
     pub output_bytes: u64,
     pub destination: PathBuf,
@@ -413,7 +423,8 @@ pub(crate) fn commit_tiff(
     Ok(TiffReceipt {
         source_bytes: receipt.source_identity.size,
         output_bytes: receipt.output_identity.size,
-        destination: receipt.destination,
+        destination: receipt.destination.clone(),
+        pending: (!lossy).then(|| crate::original_protection_evidence::PendingRaster::new(receipt)),
         depth,
     })
 }
@@ -470,7 +481,8 @@ pub(crate) fn commit_webp(
     Ok(WebpReceipt {
         source_bytes: receipt.source_identity.size,
         output_bytes: receipt.output_identity.size,
-        destination: receipt.destination,
+        destination: receipt.destination.clone(),
+        pending: (matches!(evidence, EncodingEvidence::WebpSrgb8Lossless)).then(|| crate::original_protection_evidence::PendingRaster::new(receipt)),
     })
 }
 #[cfg(windows)]
@@ -498,7 +510,8 @@ pub(crate) fn commit_tga(
     Ok(TgaReceipt {
         source_bytes: receipt.source_identity.size,
         output_bytes: receipt.output_identity.size,
-        destination: receipt.destination,
+        destination: receipt.destination.clone(),
+        pending: (matches!(evidence, EncodingEvidence::TgaSrgb8Lossless)).then(|| crate::original_protection_evidence::PendingRaster::new(receipt)),
     })
 }
 #[cfg(windows)]
@@ -526,7 +539,8 @@ pub(crate) fn commit_bmp_pixel(
     Ok(BmpPixelReceipt {
         source_bytes: receipt.source_identity.size,
         output_bytes: receipt.output_identity.size,
-        destination: receipt.destination,
+        destination: receipt.destination.clone(),
+        pending: (matches!(evidence, EncodingEvidence::BmpPixelSrgb8Lossless)).then(|| crate::original_protection_evidence::PendingRaster::new(receipt)),
     })
 }
 #[cfg(windows)]
@@ -554,7 +568,8 @@ pub(crate) fn commit_gif(
     Ok(GifReceipt {
         source_bytes: receipt.source_identity.size,
         output_bytes: receipt.output_identity.size,
-        destination: receipt.destination,
+        destination: receipt.destination.clone(),
+        pending: (matches!(evidence, EncodingEvidence::GifSrgb8Lossless)).then(|| crate::original_protection_evidence::PendingRaster::new(receipt)),
     })
 }
 /// AVIF evidence is intentionally not a capability for original-file actions.

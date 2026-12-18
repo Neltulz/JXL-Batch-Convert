@@ -52,6 +52,15 @@ pub fn protection_reasons(
     content: Option<&SourceContent>,
     settings: &ProtectionSettings,
 ) -> Vec<String> {
+    protection_reasons_with_color_policy(path, content, settings, false)
+}
+
+pub(crate) fn protection_reasons_with_color_policy(
+    path: &Path,
+    content: Option<&SourceContent>,
+    settings: &ProtectionSettings,
+    allow_untagged: bool,
+) -> Vec<String> {
     let mut reasons = Vec::new();
     let extension = path
         .extension()
@@ -123,7 +132,7 @@ pub fn protection_reasons(
             }
             // The Electron conversion verifier independently requires proven
             // source color. Include it here as an additional protective signal.
-            if source.source_srgb != Some(true) {
+            if source.source_srgb != Some(true) && !(allow_untagged && source.source_srgb.is_none()) {
                 reasons.push(
                     "Source color interpretation could not be independently verified.".into(),
                 );

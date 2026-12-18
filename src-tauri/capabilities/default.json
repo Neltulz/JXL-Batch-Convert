@@ -57,6 +57,8 @@
     "allow-select-output-directory",
     "allow-authorize-output-directory",
     "allow-authorize-selected-input-directory",
-    "allow-review-original"
+    "allow-review-original",
+    "allow-list-retry-originals",
+    "allow-retry-original"
   ]
 }

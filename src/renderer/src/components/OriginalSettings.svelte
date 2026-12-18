@@ -48,7 +48,7 @@
           resetDisabled={model.running || !model.ready}
           help={{
             heading: 'Original files',
-            text: 'Move, Recycle Bin and permanent deletion require protection enabled and either byte-for-byte JPEG reconstruction or an exact pixel and color match for a static 8-bit RGB PNG with explicit sRGB and no extra metadata. Other conversions follow the protected settings when supported. Windows restores recycled files to a staging folder beside the source. Permanent deletion cannot be undone.'
+            text: 'Move, Recycle Bin and permanent deletion require protection enabled. JPEG reconstruction must match every byte. Supported still images must match in pixels, transparency, precision and color, with no unverified metadata. Windows restores recycled files to a staging folder beside the source. Permanent deletion cannot be undone.'
           }}
         >
           {#snippet children(attributes)}<Select
@@ -84,6 +84,26 @@
               disabled={model.running || !model.ready}
               onreset={() =>
                 update({ keepOriginalIfNotSmaller: defaults.keepOriginalIfNotSmaller })} />
+        </div>
+      </SettingsRow>
+      <SettingsRow>
+        <div class="checkbox-help">
+          <Checkbox
+            label="Allow original actions when sRGB is assumed"
+            checked={model.settings.allowAssumedSrgbOriginalActions}
+            oncheckedchange={(allowAssumedSrgbOriginalActions) => update({ allowAssumedSrgbOriginalActions })}
+          />
+          <NoLagTooltipTrigger
+            label="About original actions on untagged images"
+            text={{
+              heading: 'Untagged images',
+              text: 'Enable only if you know your untagged images use sRGB. With “Assume untagged images are sRGB” enabled, supported PNG, BMP, GIF, WebP, TGA and TIFF files can qualify for the selected action, including permanent deletion. Exact sample and metadata checks still apply. The original color space cannot be proven without a tag.'
+            }}
+          />
+          <ResetIcon visible={model.settings.allowAssumedSrgbOriginalActions}
+            label="Allow original actions when sRGB is assumed"
+            disabled={model.running || !model.ready}
+            onreset={() => update({ allowAssumedSrgbOriginalActions: false })} />
         </div>
       </SettingsRow>
       {#if model.settings.originalAction === 'move' || (model.settings.protectOriginals && model.settings.protectedOriginalAction === 'archive')}

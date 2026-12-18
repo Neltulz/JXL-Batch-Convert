@@ -1,5 +1,5 @@
 //! Narrow independent Maya IFF RGB sample reader. No IPC or publication authority.
-//! Supported: one full-image, uncompressed 8-bit RGB tile in a strict FOR4/CIMG
+//! Supported: uncompressed 8-bit RGB and 16-bit RGBA tiles in a strict FOR4/CIMG
 //! container, square pixels and zero origin. All metadata and other layouts are rejected.
 //! Format layout: Autodesk Maya IFF documentation; byte order/row placement are
 //! cross-checked against independent KDE kimageformats and CinePaint readers.
@@ -35,13 +35,9 @@ pub struct Rgba16Image {
     pub rgba_be: Vec<u8>,
 }
 
-/// Narrow single-tile, uncompressed 16-bit RGBA IFF. All other chunks,
-/// metadata, compression, depth channels and multi-tile layouts fail closed.
-/// Autodesk specifies RGBA tiles with four 16-bit coordinates; OpenImageIO's
-/// IFF reader reverses channel order, reads 16-bit big-endian and flips rows:
-/// https://download.autodesk.com/us/Maya/2009help/files/Maya_Image_File_Format__IFF_Introduction_to_the_image_library.htm
-/// https://raw.githubusercontent.com/AcademySoftwareFoundation/OpenImageIO/main/src/iff.imageio/iffinput.cpp
-pub fn decode_rgba16(data: &[u8]) -> io::Result<Rgba16Image> {
+/// Decode a strictly bounded uncompressed tile container. The per-pixel bitmap
+/// rejects overlapping tiles and holes, regardless of tile order.
+fn decode_tiles(data: &[u8], rgba16: bool) -> io::Result<(u32, u32, Vec<u8>)> {
     if data.len() < 80
         || data.len() > LIMIT
         || &data[..4] != b"FOR4"
@@ -54,133 +50,128 @@ pub fn decode_rgba16(data: &[u8]) -> io::Result<Rgba16Image> {
     }
     let w = be32(&data[20..24]);
     let h = be32(&data[24..28]);
+    let tiles = be16(&data[38..40]) as usize;
     if w == 0
         || h == 0
         || w > 65536
         || h > 65536
         || be16(&data[28..30]) != 1
         || be16(&data[30..32]) != 1
-        || be32(&data[32..36]) != 3
-        || be16(&data[36..38]) != 1
-        || be16(&data[38..40]) != 1
+        || be32(&data[32..36]) != if rgba16 { 3 } else { 1 }
+        || be16(&data[36..38]) != if rgba16 { 1 } else { 0 }
+        || tiles == 0
         || be32(&data[40..44]) != 0
         || data[44..52] != [0; 8]
-    {
-        return Err(invalid());
-    }
-    if &data[52..56] != b"FOR4"
+        || &data[52..56] != b"FOR4"
         || &data[60..64] != b"TBMP"
         || be32(&data[56..60]) as usize != data.len() - 60
-        || &data[64..68] != b"RGBA"
     {
         return Err(invalid());
     }
-    let count = (w as usize)
-        .checked_mul(h as usize)
-        .and_then(|n| n.checked_mul(8))
+    let pixel_count = (w as usize).checked_mul(h as usize).ok_or_else(invalid)?;
+    let bpp = if rgba16 { 8 } else { 3 };
+    let size = pixel_count
+        .checked_mul(bpp)
         .filter(|n| *n <= LIMIT)
         .ok_or_else(invalid)?;
-    if be32(&data[68..72]) as usize != count.checked_add(8).ok_or_else(invalid)?
-        || data.len() != 80usize.checked_add(count).ok_or_else(invalid)?
-        || be16(&data[72..74]) != 0
-        || be16(&data[74..76]) != 0
-        || u32::from(be16(&data[76..78])) != w - 1
-        || u32::from(be16(&data[78..80])) != h - 1
-    {
+    if tiles > pixel_count {
         return Err(invalid());
     }
-    let stride = w as usize * 8;
-    let mut rgba_be = vec![0u8; count];
-    for y in 0..h as usize {
-        let src = 80 + (h as usize - 1 - y) * stride;
-        let dst = y * stride;
-        for x in 0..w as usize {
-            let i = src + x * 8;
-            let o = dst + x * 8;
-            rgba_be[o..o + 8].copy_from_slice(&[
-                data[i + 6],
-                data[i + 7],
-                data[i + 4],
-                data[i + 5],
-                data[i + 2],
-                data[i + 3],
-                data[i],
-                data[i + 1],
-            ]);
+    let mut pixels = vec![0u8; size];
+    let mut covered = vec![false; pixel_count];
+    let mut pos = 64usize;
+    for tile_index in 0..tiles {
+        let header = data
+            .get(pos..pos.checked_add(16).ok_or_else(invalid)?)
+            .ok_or_else(invalid)?;
+        if &header[..4] != b"RGBA" {
+            return Err(invalid());
         }
+        let chunk = be32(&header[4..8]) as usize;
+        let x0 = be16(&header[8..10]) as usize;
+        let y0 = be16(&header[10..12]) as usize;
+        let x1 = be16(&header[12..14]) as usize;
+        let y1 = be16(&header[14..16]) as usize;
+        if x0 > x1 || y0 > y1 || x1 >= w as usize || y1 >= h as usize {
+            return Err(invalid());
+        }
+        let tile_w = x1 - x0 + 1;
+        let tile_h = y1 - y0 + 1;
+        let samples = tile_w
+            .checked_mul(tile_h)
+            .and_then(|n| n.checked_mul(bpp))
+            .ok_or_else(invalid)?;
+        let start = pos.checked_add(16).ok_or_else(invalid)?;
+        let end = start.checked_add(samples).ok_or_else(invalid)?;
+        let exact = samples.checked_add(8).ok_or_else(invalid)?;
+        // OIIO rounds the final chunk's declared length up, but omits its
+        // trailing padding bytes. Accept only that bounded final-tile form.
+        let rounded = exact.checked_add((4 - exact % 4) % 4).ok_or_else(invalid)?;
+        if chunk != exact && !(tile_index + 1 == tiles && end == data.len() && chunk == rounded) {
+            return Err(invalid());
+        }
+        let tile = data.get(start..end).ok_or_else(invalid)?;
+        for ty in 0..tile_h {
+            for tx in 0..tile_w {
+                let dest_pixel = (h as usize - 1 - (y0 + ty)) * w as usize + x0 + tx;
+                if std::mem::replace(&mut covered[dest_pixel], true) {
+                    return Err(invalid());
+                }
+                let src = (ty * tile_w + tx) * bpp;
+                let dst = dest_pixel * bpp;
+                if rgba16 {
+                    for channel in 0..4 {
+                        pixels[dst + channel * 2..dst + channel * 2 + 2].copy_from_slice(
+                            &tile[src + (3 - channel) * 2..src + (3 - channel) * 2 + 2],
+                        );
+                    }
+                } else {
+                    pixels[dst..dst + 3].copy_from_slice(&[
+                        tile[src + 2],
+                        tile[src + 1],
+                        tile[src],
+                    ]);
+                }
+            }
+        }
+        // FOR4 chunks are padded to a four-byte boundary; accept the historic
+        // unpadded final tile as well, but no unexamined bytes.
+        let padding = (4 - exact % 4) % 4;
+        let padded_end = end.checked_add(padding).ok_or_else(invalid)?;
+        pos = if end == data.len() {
+            end
+        } else {
+            if data
+                .get(end..padded_end)
+                .ok_or_else(invalid)?
+                .iter()
+                .any(|b| *b != 0)
+            {
+                return Err(invalid());
+            }
+            padded_end
+        };
     }
+    if pos != data.len() || covered.iter().any(|value| !value) {
+        return Err(invalid());
+    }
+    Ok((w, h, pixels))
+}
+
+/// Uncompressed 16-bit RGBA tiles; alpha association requires separate policy.
+pub fn decode_rgba16(data: &[u8]) -> io::Result<Rgba16Image> {
+    let (width, height, rgba_be) = decode_tiles(data, true)?;
     Ok(Rgba16Image {
-        width: w,
-        height: h,
+        width,
+        height,
         rgba_be,
     })
 }
-/// Reads a bounded byte slice. RGB samples are returned in top-to-bottom order.
+
+/// Uncompressed RGB8 tiles returned in top-to-bottom order.
 pub fn decode(data: &[u8]) -> io::Result<RgbImage> {
-    if data.len() < 80
-        || data.len() > LIMIT
-        || &data[..4] != b"FOR4"
-        || &data[8..12] != b"CIMG"
-        || be32(&data[4..8]) as usize != data.len() - 8
-        || &data[12..16] != b"TBHD"
-        || be32(&data[16..20]) != 32
-    {
-        return Err(invalid());
-    }
-    let w = be32(&data[20..24]);
-    let h = be32(&data[24..28]);
-    if w == 0
-        || h == 0
-        || w > 65536
-        || h > 65536
-        || be16(&data[28..30]) != 1
-        || be16(&data[30..32]) != 1
-        || be32(&data[32..36]) != 1
-        || be16(&data[36..38]) != 0
-        || be16(&data[38..40]) != 1
-        || be32(&data[40..44]) != 0
-        || data[44..52] != [0; 8]
-    {
-        return Err(invalid());
-    }
-    if &data[52..56] != b"FOR4"
-        || &data[60..64] != b"TBMP"
-        || be32(&data[56..60]) as usize != data.len() - 60
-        || &data[64..68] != b"RGBA"
-    {
-        return Err(invalid());
-    }
-    let n = (w as usize)
-        .checked_mul(h as usize)
-        .and_then(|v| v.checked_mul(3))
-        .filter(|v| *v <= LIMIT)
-        .ok_or_else(invalid)?;
-    let chunk = be32(&data[68..72]) as usize;
-    if chunk != n.checked_add(8).ok_or_else(invalid)?
-        || data.len() != 80usize.checked_add(n).ok_or_else(invalid)?
-        || be16(&data[72..74]) != 0
-        || be16(&data[74..76]) != 0
-        || u32::from(be16(&data[76..78])) != w - 1
-        || u32::from(be16(&data[78..80])) != h - 1
-    {
-        return Err(invalid());
-    }
-    let row = (w as usize) * 3;
-    let mut rgb = vec![0; n];
-    for y in 0..h as usize {
-        let source = 80 + (h as usize - 1 - y) * row;
-        let dest = y * row;
-        for x in 0..w as usize {
-            let i = source + x * 3;
-            let o = dest + x * 3;
-            rgb[o..o + 3].copy_from_slice(&[data[i + 2], data[i + 1], data[i]]);
-        }
-    }
-    Ok(RgbImage {
-        width: w,
-        height: h,
-        rgb,
-    })
+    let (width, height, rgb) = decode_tiles(data, false)?;
+    Ok(RgbImage { width, height, rgb })
 }
 /// Compare independently decoded samples to a top-down 8-bit RGB reference.
 pub fn verify(data: &[u8], width: u32, height: u32, rgb: &[u8]) -> io::Result<()> {
@@ -193,6 +184,153 @@ pub fn verify(data: &[u8], width: u32, height: u32, rgb: &[u8]) -> io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn real_multitile_rgba16_preserves_samples_and_alpha() {
+        use std::{fs, path::Path, sync::atomic::AtomicBool, time::Duration};
+        let root =
+            std::env::temp_dir().join(format!("jxl-iff-rgba-tiles-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let png = root.join("input.png");
+        let iff = root.join("source.iff");
+        let mut samples = Vec::new();
+        for y in 0..130u16 {
+            for x in 0..130u16 {
+                for value in [x * 251, y * 251, x ^ (y << 7), 65535 - x * 257] {
+                    samples.extend_from_slice(&value.to_be_bytes());
+                }
+            }
+        }
+        let mut writer = png::Encoder::new(fs::File::create(&png).unwrap(), 130, 130);
+        writer.set_color(png::ColorType::Rgba);
+        writer.set_depth(png::BitDepth::Sixteen);
+        writer
+            .write_header()
+            .unwrap()
+            .write_image_data(&samples)
+            .unwrap();
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("bin");
+        let cancel = AtomicBool::new(false);
+        crate::process_runner::run_tool(
+            &bin.join("oiiotool.exe"),
+            &[
+                "--no-autopremult".into(),
+                png.as_os_str().into(),
+                "-d".into(),
+                "uint16".into(),
+                "--compression".into(),
+                "none".into(),
+                "-o".into(),
+                iff.as_os_str().into(),
+            ],
+            &cancel,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let before = fs::read(&iff).unwrap();
+        assert!(be16(&before[38..40]) > 1);
+        assert_eq!(decode_rgba16(&before).unwrap().rgba_be, samples);
+        let stage = crate::iff_rgba16_conversion::convert(
+            &iff,
+            &root,
+            crate::iff_rgba16_conversion::Tools {
+                encoder: &bin.join("cjxl.exe"),
+                decoder: &bin.join("djxl.exe"),
+                inspector: &bin.join("jxlinfo.exe"),
+            },
+            crate::iff_inspection::IffColor::Srgb,
+            crate::iff_safe_preview::AlphaAssociation::Straight,
+            &cancel,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        drop(stage);
+        assert_eq!(fs::read(&iff).unwrap(), before);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn real_multitile_rgb_is_exact_and_converts_without_touching_source() {
+        use std::{fs, path::Path, sync::atomic::AtomicBool, time::Duration};
+        let root = std::env::temp_dir().join(format!("jxl-iff-tiles-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let ppm = root.join("source.ppm");
+        let iff = root.join("source.iff");
+        let mut samples = Vec::new();
+        for y in 0..129u32 {
+            for x in 0..129u32 {
+                samples.extend_from_slice(&[x as u8, y as u8, (x ^ y) as u8]);
+            }
+        }
+        let mut input = b"P6\n129 129\n255\n".to_vec();
+        input.extend_from_slice(&samples);
+        fs::write(&ppm, input).unwrap();
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("bin");
+        let cancel = AtomicBool::new(false);
+        crate::process_runner::run_tool(
+            &bin.join("oiiotool.exe"),
+            &[
+                ppm.as_os_str().into(),
+                "-d".into(),
+                "uint8".into(),
+                "--compression".into(),
+                "none".into(),
+                "-o".into(),
+                iff.as_os_str().into(),
+            ],
+            &cancel,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let bytes = fs::read(&iff).unwrap();
+        assert!(be16(&bytes[38..40]) > 1);
+        assert_eq!(decode(&bytes).unwrap().rgb, samples);
+        let mut overlap = bytes.clone();
+        let second = 64 + 8 + be32(&bytes[68..72]) as usize;
+        overlap[second + 8..second + 16].copy_from_slice(&bytes[72..80]);
+        assert!(decode(&overlap).is_err());
+        let mut hole = bytes.clone();
+        let mut last = 64usize;
+        for _ in 1..be16(&bytes[38..40]) {
+            let chunk = be32(&bytes[last + 4..last + 8]) as usize;
+            last += 8 + chunk + (4 - chunk % 4) % 4;
+        }
+        hole.truncate(last);
+        hole[38..40].copy_from_slice(&(be16(&bytes[38..40]) - 1).to_be_bytes());
+        let outer_size = (hole.len() - 8) as u32;
+        let bitmap_size = (hole.len() - 60) as u32;
+        hole[4..8].copy_from_slice(&outer_size.to_be_bytes());
+        hole[56..60].copy_from_slice(&bitmap_size.to_be_bytes());
+        assert!(decode(&hole).is_err());
+        assert!(decode(&bytes[..bytes.len() - 1]).is_err());
+        let destination = root.join("converted.jxl");
+        crate::iff_rgb_executor::convert(
+            &iff,
+            &destination,
+            &root,
+            &root.join("journal"),
+            crate::iff_rgb_executor::Tools {
+                encoder: &bin.join("cjxl.exe"),
+                decoder: &bin.join("djxl.exe"),
+                inspector: &bin.join("jxlinfo.exe"),
+            },
+            crate::iff_inspection::IffColor::Srgb,
+            &crate::resource_estimate::ResourceBudget::default(),
+            crate::resource_monitor::ResourceReserves::new(64, 128).unwrap(),
+            Duration::from_secs(30),
+            &cancel,
+        )
+        .unwrap();
+        assert!(destination.is_file());
+        assert_eq!(fs::read(&iff).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[cfg(windows)]
     #[test]
     fn real_asymmetric_rgba16_is_exact_and_ambiguous_layouts_fail_closed() {

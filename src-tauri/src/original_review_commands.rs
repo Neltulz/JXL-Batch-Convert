@@ -92,16 +92,23 @@ pub async fn review_original(
         if !fresh || history.contains_key(&(source_identity.device.clone(), source_identity.inode.clone())) {
             return Err("Recovered or unverified original history requires review; the original was retained.".into());
         }
-        let reviewed = registry.consume(&id, &reviewed).map_err(|_| "Review expired; review again.")?;
         let approval = ReviewApproval::acknowledge_move(&reviewed.receipt, &target, true).map_err(|_| "Move approval is invalid.")?;
         let cancel = AtomicBool::new(false);
         let eligibility = original_eligibility::assess(Some(&reviewed.receipt), Policy { action: Action::Move, keep_if_not_smaller: reviewed.keep_if_not_smaller }, Some(approval), &cancel).map_err(|_| "Source or verified output changed; review again.")?.ok_or("Original is retained because the output is not smaller.")?;
+        let reviewed = registry.consume(&id, &reviewed).map_err(|_| "Review expired; review again.")?;
         let (send, recv) = mpsc::channel();
         let result = tauri::async_runtime::block_on(runtime.move_original(&id, &reviewed.receipt, eligibility, &target, &cancel, &send));
         drop(send);
         let mut delivered = true;
         for notice in recv.try_iter() { delivered &= window.emit("conversion-event", &notice).is_ok(); }
-        let result = result.map_err(|_| "Move could not be completed; review the original and recovery records.")?;
+        let result = match result {
+            Ok(value) => value,
+            Err(_) => {
+                let keep = reviewed.keep_if_not_smaller;
+                registry.insert_retry(id.clone(), crate::original_action_retry::RetryReceipt::Reviewed(reviewed), crate::original_action_retry::RetryIntent::Move { destination: target, prepare_subfolder: false }, keep).map_err(|_| "Move failed; retry state unavailable. Review recovery records.")?;
+                return Err("Move could not be completed. Retry the same move from Original file review; the source and published JXL will be checked again.".into());
+            }
+        };
         Ok(serde_json::json!({"id":id,"fileId":id,"sourcePath":reviewed.receipt.source_path(),"outputPath":reviewed.receipt.destination,"destinationPath":target,"status":"moved","reasons":[],"message": if result.notification_delivered && delivered { "Original moved after explicit review." } else { "Original moved; refresh the queue." }}))
     }).await.map_err(|_| "Review worker failed.".to_owned())?
 }

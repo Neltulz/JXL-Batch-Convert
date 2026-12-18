@@ -127,7 +127,7 @@ fn verify_profile(
     Ok(())
 }
 
-fn verify_report(reference: &Reference, report: &str) -> io::Result<()> {
+pub(crate) fn verify_report(reference: &Reference, report: &str) -> io::Result<()> {
     verify_high_depth(report, reference.depth, None).map_err(invalid)?;
     if !verify_exact_orientation(report, 1) {
         return Err(invalid("TIFF output orientation differs"));

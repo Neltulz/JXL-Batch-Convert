@@ -233,6 +233,12 @@ mod original_review_commands;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod original_review_receipts;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod original_action_retry;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod original_retry_commands;
 #[allow(dead_code)]
 mod output_commit;
 #[allow(dead_code)]
@@ -550,7 +556,11 @@ pub fn run() {
         #[cfg(windows)]
         output_reveal_commands::reveal_saved_output,
         #[cfg(feature = "experimental-original-review")]
-        original_review_commands::review_original
+        original_review_commands::review_original,
+        #[cfg(feature = "experimental-original-review")]
+        original_retry_commands::list_retry_originals,
+        #[cfg(feature = "experimental-original-review")]
+        original_retry_commands::retry_original
     ]);
     #[cfg(all(
         windows,
@@ -643,6 +653,10 @@ pub fn run() {
         output_reveal_commands::reveal_saved_output,
         #[cfg(feature = "experimental-original-review")]
         original_review_commands::review_original,
+        #[cfg(feature = "experimental-original-review")]
+        original_retry_commands::list_retry_originals,
+        #[cfg(feature = "experimental-original-review")]
+        original_retry_commands::retry_original,
         iff_preview_commands::color_previews,
         iff_preview_commands::cancel_color_previews
     ]);

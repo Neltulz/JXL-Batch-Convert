@@ -88,9 +88,8 @@ export function installTauriBridge(): void {
     loadQueue: () => invoke("load_queue"),
     dismissOriginalReviews: (ids) =>
       invoke("dismiss_original_reviews", { ids }),
-    retryOriginal: async () => {
-      throw new Error('Retrying a recorded original-file action is unavailable. A verified session review can offer a new move.');
-    },
+    retryOriginal: (id) => invoke('retry_original', { id }),
+    listRetryOriginals: () => invoke('list_retry_originals'),
     reviewOriginal: (id, action) => invoke("review_original", { id, action }),
     recoverQueue: (includeInterrupted, excludeIds) =>
       invoke("recover_queue", { includeInterrupted, excludeIds }),

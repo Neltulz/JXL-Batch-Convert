@@ -28,7 +28,7 @@ impl Settings {
             "jpegFallback":true,"compareNearLossless":true,"appendNames":true,"filenameHdr":true,"filenameMode":true,"filenameBitDepth":true,"filenameColor":true,"filenameProgressive":true,"filenameNoise":true,"stripFilenameBrackets":true,"outputPrefix":"","outputSuffix":"",
             "copyOutputCreationTime":true,"copyOutputModifiedTime":true,"originalPrefix":"",
             "originalSuffix":"","originalAction":"keep","originalSubfolder":"_JXLBC_Originals",
-            "protectOriginals":true,"protectedOriginalAction":"keep","protectedUseConfiguredSubfolder":true,
+            "protectOriginals":true,"allowAssumedSrgbOriginalActions":false,"protectedOriginalAction":"keep","protectedUseConfiguredSubfolder":true,
             "protectedOriginalDestination":"configured","protectedCustomSubfolder":"_JXLBC_Originals",
             "archivePreset":"ultra","archiveThreads":2,"archiveThumbnail":true,"keepOriginalIfNotSmaller":true,
             "outputMode":"subfolder","outputDir":"","subfolder":"_JXLBC_Output","folderDefaultsVersion":1,
@@ -42,8 +42,9 @@ impl Settings {
     /// Accept only the complete current schema. Older settings require an explicit
     /// migration; missing fields never silently acquire potentially unsafe defaults.
     pub fn parse(mut value: Value) -> Result<Self, String> {
-        // Older saved settings lack these presentation-only preferences.
+        // Existing installations must explicitly opt into actions on untagged images.
         if let Some(object) = value.as_object_mut() {
+            object.entry("allowAssumedSrgbOriginalActions").or_insert(Value::Bool(false));
             object
                 .entry("density")
                 .or_insert(Value::String("comfortable".into()));
@@ -474,6 +475,18 @@ mod tests {
         assert_eq!(settings.0["protectedOriginalAction"], "keep");
         assert!(Settings::parse(serde_json::to_value(settings).unwrap()).is_ok());
         assert_eq!(Settings::defaults("", 1).0["maxJobs"], 1);
+    }
+    #[test]
+    fn untagged_original_actions_require_a_boolean_opt_in() {
+        let mut value = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+        let key = "allowAssumedSrgbOriginalActions";
+        assert_eq!(value[key], false);
+        value.as_object_mut().unwrap().remove(key);
+        assert_eq!(Settings::parse(value.clone()).unwrap().0[key], false);
+        value[key] = json!("true");
+        assert!(Settings::parse(value.clone()).is_err());
+        value[key] = json!(true);
+        assert_eq!(Settings::parse(value).unwrap().0[key], true);
     }
     #[test]
     fn old_settings_gain_filename_preferences_without_resetting_other_fields() {

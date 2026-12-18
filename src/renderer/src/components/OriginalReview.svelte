@@ -29,7 +29,7 @@
       </div>
     </div>
     <p class="hint">
-      Review original-file outcomes and interrupted actions. Retrying a recorded action is unavailable.
+      Retry failed actions from this session without reconverting. Each retry checks the original and published JXL again and keeps the original action and destination. Retries are available until the next batch or app restart. Restarted or uncertain actions require recovery review.
     </p>
     {#each reviews as { review: entry, canMove, session } (`${session}:${entry.id}`)}
       <article>
@@ -45,6 +45,13 @@
         {#if entry.destinationPath}<p>{entry.status === 'archived' ? 'Archive' : 'Preserved location'}: {entry.destinationPath}</p>{/if}
         {#if entry.stagingPath}<p>Recycle staging: {entry.stagingPath}</p>{/if}
         <p>Output: {entry.outputPath}</p>
+        {#if session && entry.retryAction}
+          <Button
+            disabled={model.originalReviewBusy}
+            tooltip="Retry this original action after checking both files again. No conversion runs. You will confirm the same action and destination."
+            onclick={() => model.retryOriginal(entry.id)}
+          >Retry original {entry.retryAction}…</Button>
+        {/if}
         {#if canMove}
           <Button
             disabled={model.originalReviewBusy}

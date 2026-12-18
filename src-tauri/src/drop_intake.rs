@@ -380,6 +380,66 @@ impl DropState {
             .cloned()
             .ok_or_else(|| "File is not in the authorized catalog.".to_owned())
     }
+    /// Restore a session retry's invalidated source without creating recovery
+    /// history. Existing recovery restrictions for the physical file survive.
+    #[cfg(windows)]
+    pub(crate) fn restore_retry_original(
+        &self,
+        id: &str,
+        path: &Path,
+        expected: &crate::source_identity::SourceIdentity,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        if uuid::Uuid::parse_str(id).is_err() || !path.is_absolute() {
+            return Err("Invalid original retry identity.".into());
+        }
+        let snapshot = crate::source_identity::SourceSnapshot::capture(path, cancel)
+            .map_err(|_| "Original retry source unavailable.")?;
+        if &snapshot.identity != expected {
+            return Err("Original retry source changed.".into());
+        }
+        let pin = snapshot
+            .pin_read_only(cancel)
+            .map_err(|_| "Original retry source cannot be pinned.")?;
+        let mut catalog = self
+            .catalog
+            .lock()
+            .map_err(|_| "File catalog unavailable.")?;
+        if catalog.mutation.is_some()
+            || !catalog.readers.is_empty()
+            || catalog.paths.contains_key(id)
+            || catalog.ids.contains_key(&catalog_key(path))
+        {
+            return Err("Original retry conflicts with the current catalog.".into());
+        }
+        let recovered = catalog
+            .recovered_history
+            .get(&(expected.device.clone(), expected.inode.clone()))
+            .cloned();
+        if recovered
+            .as_ref()
+            .is_some_and(|recorded| recorded != expected)
+        {
+            return Err("Recovered original identity changed; review it again.".into());
+        }
+        snapshot
+            .assert_unchanged(cancel)
+            .map_err(|_| "Original retry source changed.")?;
+        pin.assert_unchanged(cancel)
+            .map_err(|_| "Original retry source changed.")?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("Original retry cancelled.".into());
+        }
+        catalog.ids.insert(catalog_key(path), id.to_owned());
+        catalog.paths.insert(id.to_owned(), path.to_owned());
+        catalog
+            .relative_directories
+            .insert(id.to_owned(), PathBuf::new());
+        if let Some(recorded) = recovered {
+            catalog.recovered_identities.insert(id.to_owned(), recorded);
+        }
+        Ok(())
+    }
     /// Atomic private handoff. Every identity is pinned and rechecked before
     /// a single catalog mutation; callers must separately obtain user approval.
     #[cfg(windows)]
@@ -634,12 +694,17 @@ pub struct InputFile {
     relative_directory: String,
 }
 impl InputFile {
-    pub(crate) fn id(&self) -> &str { &self.id }
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
 }
 
 /// Project existing catalog entries for a renderer reload. This never registers
 /// a path or grants access; callers must run it off the async/UI thread.
-pub(crate) fn snapshot_catalog_files(state: &DropState, ids: &[String]) -> Result<Vec<InputFile>, String> {
+pub(crate) fn snapshot_catalog_files(
+    state: &DropState,
+    ids: &[String],
+) -> Result<Vec<InputFile>, String> {
     let mut files = Vec::with_capacity(ids.len());
     for id in ids {
         let (path, relative) = match state.resolve_queue_entry(id) {
@@ -650,9 +715,16 @@ pub(crate) fn snapshot_catalog_files(state: &DropState, ids: &[String]) -> Resul
         files.push(InputFile {
             id: id.clone(),
             path: display_path(&path),
-            name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            name: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
             directory: path.parent().map(display_path).unwrap_or_default(),
-            extension: path.extension().map(|v| format!(".{}", v.to_string_lossy())).unwrap_or_default(),
+            extension: path
+                .extension()
+                .map(|v| format!(".{}", v.to_string_lossy()))
+                .unwrap_or_default(),
             // Size is display-only. Conversion separately reopens and validates
             // its source, including when metadata is unavailable at reload.
             size: std::fs::metadata(&path).map(|v| v.len()).unwrap_or(0),
@@ -869,7 +941,8 @@ mod tests {
     }
     #[test]
     fn renderer_snapshot_resolves_only_existing_catalog_entries_without_granting() {
-        let root = std::env::temp_dir().join(format!("jxl-session-snapshot-{}", uuid::Uuid::new_v4()));
+        let root =
+            std::env::temp_dir().join(format!("jxl-session-snapshot-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let source = root.join("one.png");
         std::fs::write(&source, b"data").unwrap();

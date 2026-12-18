@@ -89,6 +89,7 @@ export class AppController {
   private liveFiles = new Map<string, InputFile>();
   private saveQueue = Promise.resolve();
   private capabilityRequest = 0;
+  private originalRetryRevision = 0;
   constructor() {
     this.settings.logPanelWidth = readLogPanelWidth(this.settings.logPanelWidth);
   }
@@ -661,19 +662,50 @@ export class AppController {
     this.sessionOriginalReviews = {};
   }
   async retryOriginal(id: string): Promise<void> {
-    await this.perform(async () => {
-      const updated = await window.desktop.retryOriginal(id);
-      this.originalReviews = this.originalReviews.map((entry) =>
-        entry.id === id ? updated : entry
-      );
-      this.applyOriginalLocation(updated);
-    });
+    if (this.running || this.originalReviewBusy) return;
+    this.originalRetryRevision++;
+    this.originalReviewBusy = true;
+    try {
+      await this.perform(async () => {
+        const updated = await window.desktop.retryOriginal(id);
+        this.originalReviews = this.originalReviews.map((entry) => entry.id === id ? updated : entry);
+        if (this.sessionOriginalReviews[id]) this.sessionOriginalReviews[id] = { review: updated, canMove: false };
+        this.applyOriginalLocation(updated);
+      });
+    } finally {
+      this.originalRetryRevision++;
+      this.originalReviewBusy = false;
+    }
+  }
+  async refreshOriginalRetries(): Promise<void> {
+    if (!window.desktop.listRetryOriginals || this.originalReviewBusy) return;
+    const session = this.sessionOriginalReviews;
+    const revision = ++this.originalRetryRevision;
+    try {
+      const entries = await window.desktop.listRetryOriginals();
+      if (this.running || this.originalReviewBusy || this.sessionOriginalReviews !== session || this.originalRetryRevision !== revision) return;
+      for (const entry of entries) {
+        const previous = this.sessionOriginalReviews[entry.id]?.review;
+        const review = previous?.retryAction
+          ? { ...entry, message: previous.message }
+          : previous?.status === 'blocked' || previous?.status === 'failed'
+            ? { ...entry, message: `${previous.message} ${entry.message}` }
+            : entry;
+        this.sessionOriginalReviews[review.id] = { review, canMove: false };
+        const result = this.results[review.fileId];
+        if (result) this.results[review.fileId] = { ...result, original: review };
+      }
+      if (entries.length) this.originalReviewOpen = true;
+    } catch (error) {
+      this.addLog('warning', `Could not load original action retries: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
   async reviewOriginal(
     id: string,
     action: 'move' | 'archive' | 'recycle' | 'delete'
   ): Promise<void> {
     if (this.running || this.originalReviewBusy) return;
+    this.originalRetryRevision++;
     this.originalReviewBusy = true;
     try {
       await this.perform(async () => {
@@ -690,7 +722,9 @@ export class AppController {
         }
       });
     } finally {
+      this.originalRetryRevision++;
       this.originalReviewBusy = false;
+      await this.refreshOriginalRetries();
     }
   }
   private applyOriginalLocation(review: OriginalReview): void {
@@ -948,6 +982,7 @@ export class AppController {
       this.cancelling = false;
       this.paused = false;
       this.summary = event.summary;
+      void this.refreshOriginalRetries();
       if (this.restoredReviewIds.length && !this.error)
         this.error = 'Some reloaded files have no verified outcome. Review recovery information, then remove and re-add them if appropriate.';
       if (this.clearSuccessful) {

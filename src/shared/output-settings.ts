@@ -41,6 +41,7 @@ export function resetOutputPage(settings: Settings, page: OutputPage): Settings 
         ...settings,
         originalAction: defaults.originalAction,
         originalSubfolder: defaults.originalSubfolder,
+        allowAssumedSrgbOriginalActions: defaults.allowAssumedSrgbOriginalActions,
         keepOriginalIfNotSmaller: defaults.keepOriginalIfNotSmaller
       };
     case 'protected-originals':

@@ -105,6 +105,7 @@ export const settingsSchema = z
     archiveThreads: z.number().int().min(1).max(16).default(2),
     archiveThumbnail: z.boolean().default(true),
     keepOriginalIfNotSmaller: z.boolean().default(true),
+    allowAssumedSrgbOriginalActions: z.boolean().default(false),
     outputMode: z.enum(['original', 'specific', 'subfolder']),
     outputDir: z.string().max(32767),
     folderDefaultsVersion: z.literal(1).default(1),

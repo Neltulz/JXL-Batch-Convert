@@ -184,7 +184,9 @@ fn record(
     item: &DeferredOriginalAction,
 ) -> io::Result<()> {
     let receipt = item.receipt.commit();
-    let policy = if item.receipt.is_png() {
+    let policy = if item.receipt.is_raster() {
+        if item.delete { "verified-raster-delete" } else { "verified-raster-move" }
+    } else if item.receipt.is_png() {
         if item.delete { "verified-png-delete" } else { "verified-png-move" }
     } else if item.delete {
         "verified-jpeg-delete"
@@ -225,6 +227,9 @@ pub fn run_post_conversion(
         let file_id = job.file_id.clone();
         let id = uuid::Uuid::new_v4().to_string();
         if let Err(error) = record(&journal, journal_root, &id, "pending", &job) {
+            if !cancel.load(std::sync::atomic::Ordering::Acquire) {
+                job.retain_for_retry(coordinator)?;
+            }
             report(
                 &file_id,
                 Outcome::Review(format!("Could not record pending action: {error}")),
@@ -247,6 +252,7 @@ pub fn run_post_conversion(
                 Ok(_guards) => tauri::async_runtime::block_on(job.run(runtime, cancel, notice)),
             }
         };
+        let retry = matches!(&outcome, Outcome::Review(_)) && !cancel.load(std::sync::atomic::Ordering::Acquire);
         let phase = match &outcome {
             Outcome::Moved => "moved",
             Outcome::Deleted => "deleted",
@@ -259,6 +265,7 @@ pub fn run_post_conversion(
             f.write_all(serde_json::to_vec(&serde_json::json!({"version":1,"id":id,"phase":phase,"recovery":"review-only"})).map_err(io::Error::other)?.as_slice())?;
             f.sync_all()
         })();
+        if retry { job.retain_for_retry(coordinator)?; }
         if let Err(error) = status {
             report(
                 &file_id,
@@ -347,8 +354,13 @@ pub enum Outcome {
     Review(String),
 }
 impl DeferredOriginalAction {
+    fn retain_for_retry(self, coordinator: &crate::batch_coordinator::BatchCoordinator) -> io::Result<()> {
+        use crate::original_action_retry::{RetryIntent, RetryReceipt};
+        let intent = if self.delete { RetryIntent::Delete } else { RetryIntent::Move { destination: self.destination, prepare_subfolder: true } };
+        coordinator.review_receipts().insert_retry(self.file_id, RetryReceipt::Verified(self.receipt), intent, self.keep_if_not_smaller)
+    }
     pub async fn run(
-        self,
+        &self,
         runtime: &MoveRuntime,
         cancel: &AtomicBool,
         notice: &Sender<MoveNotice>,
@@ -378,6 +390,11 @@ impl DeferredOriginalAction {
                 Ok(_) => Outcome::Deleted,
                 Err(error) => Outcome::Review(error.to_string()),
             };
+        }
+        match self.destination.try_exists() {
+            Ok(true) => return Outcome::Review("Original destination already exists; no file was overwritten. Resolve the collision, then retry this action.".into()),
+            Err(error) => return Outcome::Review(error.to_string()),
+            Ok(false) => (),
         }
         match runtime
             .move_original(
@@ -486,7 +503,8 @@ fn valid_deferred_record(v: &serde_json::Value, id: &str, phase: &str) -> bool {
     if object.len() != 12
         || !matches!(
             v["policy"].as_str(),
-            Some("verified-jpeg-move" | "verified-jpeg-delete" | "verified-png-move" | "verified-png-delete")
+            Some("verified-jpeg-move" | "verified-jpeg-delete" | "verified-png-move" | "verified-png-delete"
+                | "verified-raster-move" | "verified-raster-delete")
         )
         || !v["keepIfNotSmaller"].is_boolean()
         || !v["fileId"]
@@ -596,6 +614,7 @@ mod tests {
             .unwrap();
         coordinator.drain(batch).unwrap();
         assert!(matches!(result_rx.recv().unwrap(), Outcome::Review(_)));
+        assert!(coordinator.review_receipts().retry_entries().unwrap().is_empty());
         assert_eq!(std::fs::read(&source).unwrap(), b"original fixture");
         assert_eq!(
             review_deferred(&journal).unwrap()[0].1,

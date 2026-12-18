@@ -63,6 +63,7 @@ export interface Settings {
   archiveThreads: number;
   archiveThumbnail: boolean;
   keepOriginalIfNotSmaller: boolean;
+  allowAssumedSrgbOriginalActions: boolean;
   outputMode: 'original' | 'specific' | 'subfolder';
   outputDir: string;
   subfolder: string;
@@ -220,6 +221,7 @@ export interface OriginalReview {
   status: 'pending' | 'kept' | 'moved' | 'archived' | 'recycled' | 'deleted' | 'blocked' | 'failed';
   reasons: string[];
   message: string;
+  retryAction?: 'move' | 'recycle' | 'delete';
 }
 export interface OriginalActionResult {
   type: 'original-action-result';
@@ -400,6 +402,7 @@ export interface DesktopApi {
   loadQueue(): Promise<{ intake: IntakeResult; settings: Settings } | null>;
   dismissOriginalReviews(ids: string[]): Promise<void>;
   retryOriginal(id: string): Promise<OriginalReview>;
+  listRetryOriginals(): Promise<OriginalReview[]>;
   reviewOriginal(
     id: string,
     action: 'move' | 'archive' | 'recycle' | 'delete'

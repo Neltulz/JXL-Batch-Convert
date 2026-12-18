@@ -84,7 +84,9 @@ export function fileWarnings(
         'Floating-point or fixed-point JPEG XR requires Auto output bit depth; this file will be rejected with the current override.'
       );
   } else if (['.tga', '.icb', '.vda', '.vst'].includes(extension)) {
-    warning('TGA metadata', 'Extension and developer data may not be preserved. The original is kept.');
+    warning('TGA metadata', settings?.allowAssumedSrgbOriginalActions && settings.assumeUntaggedSrgb && settings.originalAction !== 'keep'
+      ? 'Only simple, exactly verified TGA images without extension or developer data can qualify for original actions.'
+      : 'Extension and developer data may not be preserved. The original is kept.');
   }
   if (stillExtensions.has(extension)) {
     if (metadata?.width && metadata.height && metadata.width * metadata.height > 64 * 1024 * 1024)
@@ -113,7 +115,7 @@ export function fileWarnings(
       `The selected output reduces precision from ${metadata.bitDepth} to ${outputBitDepth} bits per channel.`
     );
   }
-  if (metadata?.hasIcc)
+  if (metadata?.hasIcc && !['.tif', '.tiff'].includes(extension))
     warning(
       'Color profile',
       'Embedded profile preservation is not verified byte for byte; review color and metadata in the output.'
