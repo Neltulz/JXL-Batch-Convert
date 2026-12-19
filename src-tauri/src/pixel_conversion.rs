@@ -1366,6 +1366,7 @@ fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Re
     let (mut dimensions, mut srgb, mut data_started, mut data_ended, mut end) =
         (None, false, false, false, false);
     let (mut indexed, mut palette_entries, mut transparency, mut physical) = (false, None, false, false);
+    let mut gamma = false;
     while offset < data.len() {
         if data.len() - offset < 12 {
             return Err(invalid("Truncated PNG chunk"));
@@ -1419,6 +1420,15 @@ fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Re
             {
                 srgb = true
             }
+            b"gAMA"
+                if dimensions.is_some()
+                    && !gamma
+                    && !data_started
+                    && palette_entries.is_none()
+                    && body == 45455u32.to_be_bytes() =>
+            {
+                gamma = true;
+            }
             b"PLTE"
                 if indexed
                     && (srgb || assume_untagged)
@@ -1466,6 +1476,9 @@ fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Re
     }
     if !end || !data_ended {
         return Err(invalid("PNG is incomplete"));
+    }
+    if gamma && !srgb {
+        return Err(invalid("PNG gamma metadata requires an sRGB tag"));
     }
     let (width, height, depth, alpha_channel, gray, _) =
         dimensions.ok_or_else(|| invalid("PNG dimensions missing"))?;
@@ -1888,6 +1901,36 @@ fn convert_png_with_budget(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn png_gamma_must_match_srgb_and_not_be_duplicated() {
+        let root = std::env::temp_dir().join(format!("png-gamma-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        for (name, tagged, values, accepted) in [
+            ("standard", true, vec![45455u32], true),
+            ("conflicting", true, vec![50000u32], false),
+            ("duplicate", true, vec![45455u32, 45455], false),
+            ("untagged", false, vec![45455u32], false),
+        ] {
+            let path = root.join(format!("{name}.png"));
+            let mut file = File::create(&path).unwrap();
+            let mut encoder = png::Encoder::new(&mut file, 1, 1);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            if tagged {
+                encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+            }
+            let mut writer = encoder.write_header().unwrap();
+            for gamma in values {
+                writer.write_chunk(png::chunk::ChunkType(*b"gAMA"), &gamma.to_be_bytes()).unwrap();
+            }
+            writer.write_image_data(&[1, 2, 3]).unwrap();
+            drop(writer);
+            drop(file);
+            assert_eq!(inspect_png(&path, true).is_ok(), accepted, "{name}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[cfg(windows)]
     #[test]
     #[ignore = "requires explicitly selected read-only source and empty destination"]

@@ -49,6 +49,34 @@ fn open_lock(root: &Path, initialize: bool) -> io::Result<AdmissionLease> {
 mod tests {
     use super::*;
     #[test]
+    fn installer_and_nested_uninstaller_exclude_batch_in_both_directions() {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+
+        let root =
+            std::env::temp_dir().join(format!("jxl-installer-lock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        // Mirror the CreateFileW arguments in nsis/batch-guard.nsh.
+        let guard = || {
+            OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(root.join("batch-admission-v1.lock"))
+        };
+        let batch = acquire(&root).unwrap();
+        assert!(guard().is_err());
+        drop(batch);
+        let installer = guard().unwrap();
+        let uninstaller = guard().unwrap();
+        assert!(acquire(&root).is_err());
+        drop(uninstaller);
+        assert!(acquire(&root).is_err());
+        drop(installer);
+        assert!(acquire(&root).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn concurrent_admission_is_denied_and_restart_can_acquire() {
         let root =
             std::env::temp_dir().join(format!("jxl-admission-lock-{}", uuid::Uuid::new_v4()));

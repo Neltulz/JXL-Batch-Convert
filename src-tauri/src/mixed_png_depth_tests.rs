@@ -34,6 +34,7 @@ fn mixed_png_depths_and_text_convert_while_unsupported_metadata_fails_individual
         ),
         ("indexed", png::ColorType::Indexed, png::BitDepth::Eight),
         ("metadata", png::ColorType::Grayscale, png::BitDepth::Eight),
+        ("srgb-gamma", png::ColorType::Rgb, png::BitDepth::Eight),
         ("unknown-chunk", png::ColorType::Rgb, png::BitDepth::Eight),
     ] {
         let path = root.join(format!("{name}.png"));
@@ -71,6 +72,10 @@ fn mixed_png_depths_and_text_convert_while_unsupported_metadata_fails_individual
                     .unwrap();
             }
             let mut writer = enc.write_header().unwrap();
+            if name == "srgb-gamma" {
+                writer.write_chunk(png::chunk::ChunkType(*b"gAMA"), &45455u32.to_be_bytes()).unwrap();
+                writer.write_chunk(png::chunk::ChunkType(*b"pHYs"), &[0, 0, 0x0e, 0xc4, 0, 0, 0x0e, 0xc4, 1]).unwrap();
+            }
             if name == "unknown-chunk" {
                 writer
                     .write_chunk(png::chunk::ChunkType(*b"vpAg"), b"private metadata")

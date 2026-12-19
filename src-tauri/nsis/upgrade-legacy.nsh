@@ -1,3 +1,5 @@
+!include "${__FILEDIR__}\batch-guard.nsh"
+
 ; Replace the former per-user Tauri prototype while preserving its app data.
 ; Only run the uninstaller at the known default location. A customized or
 ; inconsistent registration requires manual removal rather than guessing.
