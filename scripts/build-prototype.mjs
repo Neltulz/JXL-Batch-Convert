@@ -12,7 +12,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
 const normal = JSON.parse(readFileSync(path.join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
 const prototype = JSON.parse(readFileSync(path.join(root, 'src-tauri/tauri.prototype.conf.json'), 'utf8'));
-if (prototype.version !== pkg.version || normal.version !== pkg.version || prototype.identifier === normal.identifier || normal.bundle.active !== false || prototype.bundle.useLocalToolsDir !== true || !prototype.productName.includes('Prototype')) {
+if (prototype.version !== pkg.version || normal.version !== pkg.version || prototype.identifier !== 'com.creepios.jxlbatchconvert.prototype' || normal.bundle.active !== false || prototype.bundle.useLocalToolsDir !== true || prototype.productName !== 'JXL Batch Convert') {
   throw new Error('Prototype isolation or version configuration is invalid.');
 }
 const target = path.join(root, 'target', 'prototype-builds', randomUUID());

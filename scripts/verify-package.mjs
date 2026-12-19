@@ -14,7 +14,7 @@ const tauri = JSON.parse(await readFile(join(root, 'src-tauri/tauri.conf.json'),
 if (packageInfo.version !== tauri.version) throw new Error('Tauri and package versions differ.');
 if (process.argv[3] === '--prototype') {
   const prototype = JSON.parse(await readFile(join(root, 'src-tauri/tauri.prototype.conf.json'), 'utf8'));
-  if (prototype.version !== packageInfo.version || prototype.identifier === tauri.identifier || !prototype.productName.includes('Prototype') || tauri.bundle.active !== false || prototype.bundle.useLocalToolsDir !== true)
+  if (prototype.version !== packageInfo.version || prototype.identifier !== 'com.creepios.jxlbatchconvert.prototype' || prototype.productName !== 'JXL Batch Convert' || tauri.bundle.active !== false || prototype.bundle.useLocalToolsDir !== true)
     throw new Error('Prototype version or isolation is invalid.');
 }
 const required = [
