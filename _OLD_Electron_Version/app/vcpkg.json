@@ -1,6 +1,0 @@
-{
-  "name": "jxl-batch-native",
-  "version-string": "1.0.0",
-  "builtin-baseline": "a883d1219da1209e38c5bec577673ae309788a89",
-  "dependencies": ["openexr", "libjxl", { "name": "openimageio", "features": ["tools"] }]
-}

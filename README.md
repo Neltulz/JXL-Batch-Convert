@@ -30,8 +30,6 @@ If a file is missing or changed, check its location and choose **Refresh origina
 
 The Windows prototype installer is created in the `installers` folder when you build the app. A public download will appear on the project's GitHub releases page when one is published.
 
-The earlier Electron version is still available in [_OLD_Electron_Version](_OLD_Electron_Version/README.md) for features that haven't yet made it into the new version.
-
 ## Building from source
 
 On Windows, install Node.js, Rust, the Windows C++ build tools, and the Tauri prerequisites. Run `npm ci`, then `npm run tools:install` to set up the image tools. Use `Run-JXL-Dev.cmd` to start the development version.
