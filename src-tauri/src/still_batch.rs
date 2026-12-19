@@ -124,7 +124,7 @@ pub async fn execute(
             },
         );
         let converted = crate::near_comparison::select(comparison, &mut destination, cancel,
-            encode(encoding)?, || encode(&crate::near_comparison::lossless(encoding)?))?;
+            || encode(encoding), || encode(&crate::near_comparison::lossless(encoding)?))?;
 
         if control.is_cancelled() || cancel.load(Ordering::Acquire) {
             return Err(io::Error::new(

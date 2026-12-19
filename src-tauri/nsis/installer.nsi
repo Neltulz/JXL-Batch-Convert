@@ -347,6 +347,20 @@ Function PageLeaveReinstall
   ${EndIf}
 
   reinst_uninstall:
+    ; Version 0.2.26's uninstaller mistakenly rejects normal profile folders.
+    ; Upgrade it in place so that its broken uninstaller cannot block the fix.
+    ${If} $WixMode != 1
+      ReadRegStr $5 SHCTX "${UNINSTKEY}" "DisplayVersion"
+      ${If} $5 == "0.2.26"
+        ReadRegStr $5 SHCTX "${MANUPRODUCTKEY}" ""
+        ${If} $5 == ""
+        ${OrIf} $5 != $INSTDIR
+          MessageBox MB_ICONSTOP "Version 0.2.26 must be updated in its existing installation folder. Select that folder and try again."
+          Abort
+        ${EndIf}
+        Goto reinst_done
+      ${EndIf}
+    ${EndIf}
     ; Older uninstallers can kill running processes before PREINSTALL.
     !insertmacro JxlGuardStart
     HideWindow

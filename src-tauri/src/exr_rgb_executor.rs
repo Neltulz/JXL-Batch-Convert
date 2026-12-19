@@ -186,11 +186,10 @@ pub(crate) async fn convert_inner_lossy(
     let comparing = comparison.is_some();
     let encode = |settings| prepare_encoded(source, destination, scratch, journal, tools, color, budget, reserves,
         timeout, cancel, settings, comparing);
-    let near = encode(Some(encoding))?;
     let selected = if let Some(comparison) = comparison {
-        let winner = comparison.choose(near, || encode(None), destination, cancel)?;
+        let winner = comparison.encode(|| encode(Some(encoding)), || encode(None), destination, cancel)?;
         (winner, comparison.plan.target)
-    } else { (Winner::Near(near), destination) };
+    } else { (Winner::Near(encode(Some(encoding))?), destination) };
     drop(source_guard);
     match selected {
         (Winner::Near(stage), _) => crate::output_commit::commit_lossy_exr(

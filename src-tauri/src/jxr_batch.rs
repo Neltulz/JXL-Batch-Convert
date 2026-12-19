@@ -92,6 +92,7 @@ pub async fn execute(
             temporary_bytes: 40 * 1024 * 1024,
             output_bytes: crate::near_comparison::output_budget(40 * 1024 * 1024, comparing),
         };
+        let needed = crate::near_comparison::pair_resources(needed, comparison.as_deref());
         let _reservation = budget.reserve(needed, cancel, |required, active| {
             crate::resource_monitor::probe_resources(
                 output,
@@ -162,7 +163,7 @@ pub async fn execute(
             )
         };
         let converted = crate::near_comparison::select(comparison, &mut destination, cancel,
-            encode(encoding)?, || encode(encoding.pixel_lossless()))?;
+            || encode(encoding), || encode(encoding.pixel_lossless()))?;
         pin.assert_unchanged(cancel)?;
         drop(_reservation);
         drop((pin, snapshot));

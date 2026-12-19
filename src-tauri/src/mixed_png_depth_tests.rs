@@ -193,7 +193,7 @@ fn untagged_requires_checkpointed_assumption_and_is_labeled() {
     let mut paths = HashMap::new();
     let mut originals = HashMap::new();
     let mut ids = Vec::new();
-    for (name, kind) in [("untagged", 0u8), ("tagged", 1), ("conflicting", 2)] {
+    for (name, kind) in [("untagged", 0u8), ("tagged", 1), ("conflicting", 2), ("gamma-only", 3)] {
         let path = root.join(format!("{name}.png"));
         {
             let mut file = fs::File::create(&path).unwrap();
@@ -206,10 +206,19 @@ fn untagged_requires_checkpointed_assumption_and_is_labeled() {
             if kind == 2 {
                 enc.set_source_gamma(png::ScaledFloat::new(0.5));
             }
+            if kind == 3 {
+                enc.set_source_gamma(png::ScaledFloat::new(0.45455));
+                enc.add_text_chunk("Comment".into(), "gamma-only fixture".into()).unwrap();
+            }
             enc.write_header()
                 .unwrap()
                 .write_image_data(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120])
                 .unwrap();
+        }
+        if kind == 3 {
+            if let Some(source) = std::env::var_os("JXL_TEST_GAMMA_PNG") {
+                fs::copy(source, &path).unwrap();
+            }
         }
         let id = uuid::Uuid::new_v4().to_string();
         originals.insert(id.clone(), fs::read(&path).unwrap());
@@ -246,10 +255,13 @@ fn untagged_requires_checkpointed_assumption_and_is_labeled() {
         decoder: &decoder,
     };
     let cancel = AtomicBool::new(false);
-    for assume in [false, true] {
+    for (assume, distance) in [(false, 0), (true, 0), (true, 1)] {
         v["assumeUntaggedSrgb"] = json!(assume);
+        v["distance"] = json!(distance);
+        v["mathMode"] = json!(if distance == 0 { "modular" } else { "vardct" });
+        v["forceVardct"] = json!(distance != 0);
         let settings = Settings::parse(v.clone()).unwrap();
-        let checkpoint = root.join(format!("{assume}.json"));
+        let checkpoint = root.join(format!("{assume}-{distance}.json"));
         let mut choices = crate::per_file_settings::Choices::default();
         choices.encoding.insert(
             ids[0].clone(),
@@ -319,6 +331,12 @@ fn untagged_requires_checkpointed_assumption_and_is_labeled() {
             report.results.items[2],
             Some(crate::batch_scheduler::JobResult::Failure(_))
         ));
+        if assume {
+            assert!(matches!(report.results.items[3], Some(crate::batch_scheduler::JobResult::Success(_))), "{:?}", saved.results[&ids[3]]);
+            assert_eq!(saved.results[&ids[3]]["sourceColor"], "sRGB-assumed");
+        } else {
+            assert!(matches!(report.results.items[3], Some(crate::batch_scheduler::JobResult::Failure(_))));
+        }
     }
     for (id, path) in &paths {
         assert_eq!(fs::read(path).unwrap(), originals[id]);

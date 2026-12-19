@@ -23,6 +23,15 @@ mod windows {
         static CURRENT: RefCell<Option<(Batch, PathBuf, Option<PathBuf>)>> = const { RefCell::new(None) };
     }
 
+    /// Carry the current job's workspace into its scoped second encoder.
+    pub(crate) fn inherit<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+        let binding = CURRENT.with(|slot| slot.borrow().clone());
+        move || match binding {
+            Some((batch, source, journal)) => batch.prepare(source, journal, work),
+            None => work(),
+        }
+    }
+
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -236,7 +245,7 @@ mod windows {
 
 #[cfg(windows)]
 pub(crate) use windows::{
-    create_jxl, current_source_drive, track_directory, track_file, track_intermediate, track_mutable_file,
+    create_jxl, current_source_drive, inherit, track_directory, track_file, track_intermediate, track_mutable_file,
     track_unfinished_intermediate, Batch,
 };
 

@@ -74,7 +74,7 @@ it('returns to near lossless after using quality shortcuts', () => {
   expect(model.settings.preset).toBe('custom');
   flushSync(() => shortcut('Near lossless').click());
   expect(model.settings.preset).toBe('near-lossless');
-  expect(root.textContent).toContain('Near-lossless comparison');
+  expect(root.textContent).toContain('Lossless comparison');
   expect([...root.querySelectorAll('option')].some((option) => option.value === 'screenshot')).toBe(false);
 });
 
@@ -102,6 +102,7 @@ it('does not reactivate a preset after explicitly choosing Custom and changing u
 it('shows the effective JPEG pixel comparison and restores the saved fallback when disabled', () => {
   const model = new AppController();
   model.settings = applyPreset(model.settings, 'near-lossless');
+  model.settings.compareNearLossless = true;
   const root = render(EncodingSettings, {
     get settings() { return model.settings; }, disabled: false,
     onchange: (settings: Settings) => { model.settings = settings; }
@@ -112,7 +113,7 @@ it('shows the effective JPEG pixel comparison and restores the saved fallback wh
   const jpeg = [...root.querySelectorAll<HTMLSelectElement>('select')].find(select =>
     [...select.options].some(option => option.value === 'fallback')
   )!;
-  expect(jpeg.disabled).toBe(true);
+  expect(jpeg.disabled).toBe(false);
   expect(jpeg.value).toBe('encode');
   expect(model.settings.jpegFallback).toBe(true);
   flushSync(() => { model.settings.compareNearLossless = false; });

@@ -2,6 +2,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { flushSync } from 'svelte';
 import EncodingSettings from '../../src/renderer/src/components/EncodingSettings.svelte';
 import { AppController } from '../../src/renderer/src/lib/controller.svelte';
+import { defaultSettings } from '../../src/shared/settings';
+import { settingsSchema } from '../../src/shared/settings-schema';
 import { hideTooltip } from '../../src/renderer/src/components/ui/overlays/no-lag-tooltip';
 import { cleanup, installPopoverStub, render } from './helpers';
 
@@ -9,6 +11,16 @@ afterEach(async () => {
   hideTooltip(undefined, true);
   await cleanup();
   vi.restoreAllMocks();
+});
+
+it('defaults comparison off and migrates old settings without turning it on', () => {
+  const settings = defaultSettings();
+  expect(settings.compareNearLossless).toBe(false);
+  expect(settings.compareLosslessThresholdPercent).toBe(1);
+  const { compareLosslessThresholdPercent: _, ...legacy } = settings;
+  expect(settingsSchema.parse({ ...legacy, compareNearLossless: true }).compareNearLossless).toBe(false);
+  expect(settingsSchema.parse({ ...settings, compareNearLossless: true }).compareNearLossless).toBe(true);
+  expect(settingsSchema.safeParse({ ...settings, compareLosslessThresholdPercent: 11 }).success).toBe(false);
 });
 
 it('shows the recommended effort and CPU-aware automatic settings', () => {
@@ -33,7 +45,7 @@ it('shows the recommended effort and CPU-aware automatic settings', () => {
   restorePopover();
 });
 
-it('explains which files are compared and that equal sizes favor lossless', () => {
+it('explains the comparison and the longer compression time', () => {
   const restorePopover = installPopoverStub();
   const model = new AppController();
   const root = render(EncodingSettings, {
@@ -41,22 +53,22 @@ it('explains which files are compared and that equal sizes favor lossless', () =
     disabled: false,
     onchange: vi.fn()
   });
-  const help = root.querySelector<HTMLElement>('[aria-label="About near-lossless comparison"]')!;
+  const help = root.querySelector<HTMLElement>('[aria-label="About lossless comparison"]')!;
   const label = help.closest('section')?.querySelector('label:has(input[type="checkbox"])');
   expect(label?.textContent?.trim()).toBe(
-    'Compare both versions and keep the lossless one if it’s the same size or smaller'
+    'Prefer lossless when file sizes are close'
   );
   flushSync(() => help.focus());
   const explanation = document.querySelector('.no-lag-tooltip-body')?.textContent;
-  expect(explanation).toContain('encodes each file twice, once near lossless and once pixel lossless');
-  expect(explanation).toContain('keeps the smaller file and chooses pixel lossless if the sizes match');
-  expect(explanation).toContain('extra time and temporary disk space');
+  expect(explanation).toContain('once at the chosen quality and once pixel lossless');
+  expect(explanation).toContain('within the allowed size increase');
+  expect(explanation).toContain('compression take much longer');
   expect(explanation).toContain('IFF comparison supports RGB8');
   hideTooltip(undefined, true);
   restorePopover();
 });
 
-it('disables comparison outside the Near lossless preset, preserves its setting and keeps help available', () => {
+it('allows comparison for lossy presets, provides a threshold, and disables it for lossless', () => {
   const restorePopover = installPopoverStub();
   const model = new AppController();
   const root = render(EncodingSettings, {
@@ -76,26 +88,29 @@ it('disables comparison outside the Near lossless preset, preserves its setting 
     });
   const section = () =>
     [...root.querySelectorAll('h3')]
-      .find((heading) => heading.textContent === 'Near-lossless comparison')?.closest('section');
+      .find((heading) => heading.textContent === 'Lossless comparison')?.closest('section');
   const checkbox = () => section()?.querySelector<HTMLInputElement>('input[type="checkbox"]');
 
   expect(section()).toBeDefined();
-  expect(checkbox()?.disabled).toBe(true);
-  const help = section()!.querySelector<HTMLElement>('[aria-label="About near-lossless comparison"]')!;
-  flushSync(() => help.focus());
-  expect(document.querySelector('.no-lag-tooltip-body')?.textContent).toContain('Near lossless preset');
-  selectPreset('near-lossless');
   expect(checkbox()?.disabled).toBe(false);
-  expect(checkbox()?.checked).toBe(true);
+  expect(checkbox()?.checked).toBe(false);
+  const help = section()!.querySelector<HTMLElement>('[aria-label="About lossless comparison"]')!;
+  flushSync(() => help.focus());
+  expect(document.querySelector('.no-lag-tooltip-body')?.textContent).toContain('pixel lossless');
+  const threshold = () => section()!.querySelector<HTMLInputElement>('[aria-label="Allow lossless to be larger (%) slider"]')!;
+  expect(threshold().disabled).toBe(true);
   flushSync(() => checkbox()!.click());
-  expect(model.settings.compareNearLossless).toBe(false);
+  expect(model.settings.compareNearLossless).toBe(true);
+  expect(threshold().disabled).toBe(false);
+  flushSync(() => { threshold().value = '3'; threshold().dispatchEvent(new Event('input', { bubbles: true })); threshold().dispatchEvent(new Event('change', { bubbles: true })); });
+  expect(model.settings.compareLosslessThresholdPercent).toBe(3);
 
   selectPreset('lossless');
   expect(checkbox()?.disabled).toBe(true);
-  expect(model.settings.compareNearLossless).toBe(false);
+  expect(model.settings.compareNearLossless).toBe(true);
 
   selectPreset('near-lossless');
-  expect(checkbox()?.checked).toBe(false);
+  expect(checkbox()?.checked).toBe(true);
   hideTooltip(undefined, true);
   restorePopover();
 });

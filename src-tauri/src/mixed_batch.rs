@@ -791,10 +791,8 @@ pub(crate) fn run_resolved_observed<
                 }
             }
         };
-        if !unsupported && saved.settings["preset"] == "near-lossless" && saved.settings["compareNearLossless"] == true {
-            if matches!(job, MixedJob::Jpeg(_) | MixedJob::Raster(_)) {
-                return Err(io::Error::new(io::ErrorKind::Unsupported, "Comparison requires two pixel encodes."));
-            }
+        if !unsupported && !matches!(job, MixedJob::Jpeg(_) | MixedJob::Raster(_))
+            && crate::near_comparison::enabled(&saved.settings, saved_override.as_ref().and_then(|s| s.encoding.as_ref())) {
             let relative = if saved.settings["outputMode"] == "specific" {
                 resolve_relative.ok_or_else(|| io::Error::other("Missing source layout"))?(job.id())?
             } else { PathBuf::new() };
@@ -900,6 +898,10 @@ pub(crate) fn run_resolved_observed<
     let child_cancel = AtomicBool::new(false);
     let failure = Mutex::new(None);
     let budget = ResourceBudget::default();
+    let cpu = crate::near_comparison::CpuPlan::new(
+        &saved.settings, workers, jobs.len(), !validated_lossless.is_empty(),
+        std::thread::available_parallelism().map(usize::from).unwrap_or(1),
+    );
     let results = std::thread::scope(|scope| {
         scope.spawn(|| {
             resource_monitor::monitor(&done, &child_cancel, cancel, control, &failure, || {
@@ -1001,6 +1003,10 @@ pub(crate) fn run_resolved_observed<
                     }
                 } else { None };
                 let selected = effective_encoding.as_ref().unwrap_or(encoding);
+                let balanced = if validated_lossless.contains_key(job.id()) && matches!(job, MixedJob::Png(_)) {
+                    cpu.encoder_threads.map(|threads| selected.with_threads(threads))
+                } else { None };
+                let selected = balanced.as_ref().unwrap_or(selected);
                 // These decoders/verification pipelines intentionally use one
                 // encoder thread. Automatic balancing may choose that safer
                 // value per format; an explicit manual choice is not changed.
@@ -1013,11 +1019,6 @@ pub(crate) fn run_resolved_observed<
                 let actual = single_thread.as_ref().unwrap_or(selected);
                 #[cfg(not(windows))]
                 let actual = selected;
-                if validated_lossless.contains_key(job.id()) && actual.encoder().distance <= 0.0 {
-                    let reason = "Comparison requires a positive near-lossless distance.";
-                    let name = job.source().file_name().and_then(|s| s.to_str()).unwrap_or("source");
-                    return Outcome::Failure { error: io::Error::new(io::ErrorKind::Unsupported, reason), record: serde_json::json!({"name": name, "status": "error", "message": reason}) };
-                }
                 let supports_advanced = match &job {
                     MixedJob::Png(_) | MixedJob::Jpeg(_) | MixedJob::Unsupported(_) => true,
                     #[cfg(windows)]
@@ -1133,6 +1134,8 @@ pub(crate) fn run_resolved_observed<
                 } else { false };
                 let mut comparison = validated_lossless.get(&retry_id).map(|(base, target)| crate::near_comparison::Comparison {
                     plan: png_batch::ComparisonPlan { base, target, checkpoint, id: &retry_id, rename_new: saved.settings["existingAction"] == "rename-new" },
+                    threshold_percent: saved.settings["compareLosslessThresholdPercent"].as_u64().unwrap_or(1) as u8,
+                    parallel: cpu.parallel,
                     sizes: None, occupied: false,
                 });
                 let fixed_lossless_effort = matches!(job.source().extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase().as_str(), "avif" | "exr");
@@ -1411,6 +1414,7 @@ pub(crate) fn run_resolved_observed<
                         record["nearLosslessBytes"] = serde_json::json!(near);
                         record["pixelLosslessBytes"] = serde_json::json!(lossless);
                         record["comparisonWon"] = serde_json::json!(comparison.won());
+                        record["compareLosslessThresholdPercent"] = serde_json::json!(comparison.threshold_percent);
                         if comparison.won() {
                             record["distance"] = serde_json::json!(0);
                             record["encoding"] = serde_json::json!("pixel-lossless");
@@ -1429,7 +1433,7 @@ pub(crate) fn run_resolved_observed<
         };
         checkpointed_batch::run_phased_observed(
             items,
-            workers,
+            cpu.workers,
             control,
             checkpoint,
             |job: MixedJob, _| {

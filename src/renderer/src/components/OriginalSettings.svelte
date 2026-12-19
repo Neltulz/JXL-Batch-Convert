@@ -2,7 +2,7 @@
   import type { AppController } from '../lib/controller.svelte';
   import type { Settings } from '../../../shared/types';
   import { defaultSettings } from '../../../shared/settings';
-  import { settingsSchema } from '../../../shared/settings-schema';
+  import { settingsObjectSchema } from '../../../shared/settings-schema';
   import { resetOutputPage, type OutputPage } from '../../../shared/output-settings';
   import { settingsGroupReset } from '../../../shared/settings-group-reset';
   import { Checkbox, Select, TextInput } from './ui/controls';
@@ -245,7 +245,7 @@
                   required
                   onchange={(event) => {
                     const value = event.currentTarget.value;
-                    if (settingsSchema.shape.originalSubfolder.safeParse(value).success)
+                    if (settingsObjectSchema.shape.originalSubfolder.safeParse(value).success)
                       update(
                         custom ? { protectedCustomSubfolder: value } : { originalSubfolder: value }
                       );

@@ -127,6 +127,7 @@ pub(crate) async fn convert_inner(
         temporary_bytes: LIMIT as u64,
         output_bytes: crate::near_comparison::output_budget(LIMIT as u64, comparison.is_some()),
     };
+    let estimate = crate::near_comparison::pair_resources(estimate, comparison.as_deref());
     let _reservation = budget.reserve(estimate, cancel, |needed, active| {
         probe_resources(directory, journal, needed, active, reserves)?;
         probe_resources(scratch, journal, needed, active, reserves)
@@ -212,7 +213,7 @@ pub(crate) async fn convert_inner(
     };
     let mut destination = destination.to_owned();
     let Candidate { stage, verified, lossy } = crate::near_comparison::select(comparison, &mut destination,
-        cancel, encode(distance, effort, modular)?, || encode(0.0, effort, true))?;
+        cancel, || encode(distance, effort, modular), || encode(0.0, effort, true))?;
     input_snapshot.assert_unchanged(cancel)?;
     verified.assert_unchanged(cancel)?;
     source_snapshot.assert_unchanged(cancel)?;
@@ -392,7 +393,7 @@ mod tests {
                 base: &out, target: &out, checkpoint: &checkpoint,
                 id: "fixture", rename_new: false,
             },
-            sizes: None, occupied: false,
+            threshold_percent: 0, parallel: true, sizes: None, occupied: false,
         };
         let result = crate::publication_phase::single(convert_inner(
             &source, &out, &root, &journal,
@@ -447,7 +448,7 @@ mod tests {
             let mut choice = crate::near_comparison::Comparison {
                 plan: crate::png_batch::ComparisonPlan { base: &lossless_path, target: &lossless_path,
                     checkpoint: &store, id: &id, rename_new: false },
-                sizes: None, occupied: false,
+                threshold_percent: 0, parallel: true, sizes: None, occupied: false,
             };
             let receipt = crate::publication_phase::single(convert_inner(
                 input, &near_path, &root, &journal,

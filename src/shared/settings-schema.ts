@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const settingsSchema = z
+export const settingsObjectSchema = z
   .object({
     density: z.enum(['compact', 'comfortable', 'spacious']).default('comfortable'),
     fontScalePercent: z.number().int().min(100).max(130).default(100),
@@ -38,7 +38,8 @@ export const settingsSchema = z
     noise: z.boolean(),
     noiseIso: z.number().finite().min(0).max(100000),
     jpegFallback: z.boolean(),
-    compareNearLossless: z.boolean().default(true),
+    compareNearLossless: z.boolean().default(false),
+    compareLosslessThresholdPercent: z.number().int().min(0).max(10).default(1),
     appendNames: z.boolean(),
     filenameHdr: z.boolean().default(true),
     filenameMode: z.boolean().default(true),
@@ -124,3 +125,13 @@ export const settingsSchema = z
     theme: z.enum(['dark', 'light', 'system'])
   })
   .strict();
+
+// Comparison previously applied only to the near-lossless preset. Migrating
+// older settings as enabled would silently broaden it to other presets.
+export const settingsSchema = z.preprocess((value) => {
+  if (value && typeof value === 'object' && !Array.isArray(value) &&
+      !Object.prototype.hasOwnProperty.call(value, 'compareLosslessThresholdPercent')) {
+    return { ...value, compareNearLossless: false };
+  }
+  return value;
+}, settingsObjectSchema);

@@ -6,8 +6,6 @@ import { isConvertibleFormat, stillExtensions } from './file-warnings';
 // A failed admission stops every file, even when only one input conflicts.
 export function admissionIssue(file: InputFile, s: Settings): string | undefined {
   const ext = file.extension.toLowerCase();
-  if (s.preset === 'near-lossless' && s.compareNearLossless && isJpeg(ext) && (!s.forceVardct || s.distance <= 0))
-    return 'JPEG comparison requires near-lossless pixel re-encoding with forced VarDCT.';
   if (s.noise && ext !== '.png') {
     if (!isJpeg(ext)) return 'Turn off photon noise or use only PNG and JPEG files.';
     if (!s.forceVardct && s.outputBitDepth === 'auto')
@@ -68,7 +66,7 @@ export function formatIssue(file: InputFile, s: Settings, details?: FileDetails)
   const modular = !s.forceVardct && s.mathMode === 'modular';
   const vardct = s.forceVardct && s.mathMode === 'vardct';
   if (['.iff', '.exr', '.avif'].includes(ext)) {
-    const comparing = s.preset === 'near-lossless' && s.compareNearLossless;
+    const comparing = s.compareNearLossless && distance > 0;
     if (comparing && ext === '.iff' && file.iffAlpha)
       return 'RGBA16 IFF requires lossless conversion. Turn off comparison and choose Modular, distance 0 and effort 4.';
     if (comparing && (!single || depth !== 'auto' || !vardct || distance < 0.1 || distance > 5 || effort > 9))

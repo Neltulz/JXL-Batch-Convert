@@ -131,6 +131,7 @@ pub(crate) async fn convert(
         .ok_or_else(|| io::Error::other("Missing output directory"))?;
     let mut estimate = resources(reserves);
     estimate.output_bytes = crate::near_comparison::output_budget(estimate.output_bytes, comparison.is_some());
+    let estimate = crate::near_comparison::pair_resources(estimate, comparison.as_deref());
     let _reservation = budget.reserve(estimate, cancel, |job, active| {
         probe_resources(output_dir, journal, job, active, reserves)?;
         probe_resources(scratch, journal, job, active, reserves)
@@ -201,9 +202,8 @@ pub(crate) async fn convert(
     );
     let mut destination = destination.to_owned();
     let mut lossy = encoding.lossy;
-    let near = encode(encoding)?;
     let (stage, verified) = if let Some(comparison) = comparison {
-        match comparison.choose(near, || encode(AvifEncoding { distance: 0.0, effort: 4, lossy: false }), &destination, cancel)? {
+        match comparison.encode(|| encode(encoding), || encode(AvifEncoding { distance: 0.0, effort: 4, lossy: false }), &destination, cancel)? {
             crate::near_comparison::Winner::Near(stage) => stage,
             crate::near_comparison::Winner::Lossless(stage) => {
                 destination = comparison.plan.target.to_owned();
@@ -211,7 +211,7 @@ pub(crate) async fn convert(
                 stage
             }
         }
-    } else { near };
+    } else { encode(encoding)? };
     drop(_reservation);
     drop(prepared);
     let (stage, verified, snapshot) =

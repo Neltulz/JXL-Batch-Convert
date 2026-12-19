@@ -1144,6 +1144,9 @@ impl PngEncoding {
         self.assume_untagged_srgb = assume;
         self
     }
+    pub(crate) fn with_threads(&self, threads: i32) -> Self {
+        Self { threads, ..self.clone() }
+    }
     pub fn assumes_untagged_srgb(&self) -> bool {
         self.assume_untagged_srgb
     }
@@ -1477,9 +1480,6 @@ fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Re
     if !end || !data_ended {
         return Err(invalid("PNG is incomplete"));
     }
-    if gamma && !srgb {
-        return Err(invalid("PNG gamma metadata requires an sRGB tag"));
-    }
     let (width, height, depth, alpha_channel, gray, _) =
         dimensions.ok_or_else(|| invalid("PNG dimensions missing"))?;
     let has_alpha = alpha_channel || transparency;
@@ -1499,6 +1499,30 @@ fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Re
         },
         assumed,
     ))
+}
+
+// A gamma-only PNG has no color primaries. When the user explicitly chooses
+// the sRGB assumption, feed cjxl the same PNG without that gamma chunk so the
+// encoder uses sRGB instead of constructing a gamma-only output profile. The
+// actual source remains untouched and is still used for sample verification.
+fn assumed_srgb_png_without_gamma(source: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    let mut data = Vec::new();
+    File::open(source)?.take(limit + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > limit || !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(invalid("Invalid or oversized PNG"));
+    }
+    let mut offset = 8usize;
+    while offset + 12 <= data.len() {
+        let len = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
+        let end = offset.checked_add(12).and_then(|v| v.checked_add(len))
+            .filter(|v| *v <= data.len()).ok_or_else(|| invalid("Invalid PNG chunk length"))?;
+        if &data[offset + 4..offset + 8] == b"gAMA" {
+            data.drain(offset..end);
+            return Ok(Some(data));
+        }
+        offset = end;
+    }
+    Ok(None)
 }
 
 /// Check text chunk framing without decompressing or interpreting metadata.
@@ -1793,7 +1817,7 @@ fn convert_png_with_budget(
     if expected.is_some_and(|identity| *identity != snapshot.identity) {
         return Err(invalid("Source changed since it was added to the batch"));
     }
-    let (info, _) = inspect_png_bounded(source, encoding.assumes_untagged_srgb(), limits.encoded as u64)?;
+    let (info, assumed_srgb) = inspect_png_bounded(source, encoding.assumes_untagged_srgb(), limits.encoded as u64)?;
     let output_depth = encoding.encoder().output_bit_depth.resolve(info.depth);
     #[cfg(windows)]
     let _source_pin = snapshot.pin_read_only(cancelled)?;
@@ -1801,23 +1825,25 @@ fn convert_png_with_budget(
     let stage = crate::batch_staging::create_jxl(destination_dir, journal_dir)?;
     let stage_path = stage.path().to_owned();
     let perform = || -> io::Result<VerifiedStage> {
-        encode_bounded(
-            tools.encoder,
-            encoder_arguments(
-                source,
-                Path::new("-"),
-                encoding.encoder(),
-                encoding.threads(),
-                false,
-            )
-            .into_iter()
-            .map(Into::into)
-            .collect(),
-            cancelled,
-            deadline,
-            &stage,
-            output_limit,
-        )?;
+        let normalized = if assumed_srgb { assumed_srgb_png_without_gamma(source, limits.encoded as u64)? } else { None };
+        if let Some(png) = normalized {
+            #[cfg(windows)]
+            {
+                let args = encoder_arguments(Path::new("-"), Path::new("-"), encoding.encoder(), encoding.threads(), false)
+                    .into_iter().map(Into::into).collect::<Vec<_>>();
+                let remaining = deadline.checked_duration_since(Instant::now()).filter(|v| !v.is_zero())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "PNG encoding deadline expired"))?;
+                crate::stage_process::encode_from_png(tools.encoder, &args, &png, &stage,
+                    output_limit.unwrap_or(16 * 1024 * 1024), cancelled, remaining).map_err(io::Error::other)?;
+            }
+            #[cfg(not(windows))]
+            { let _ = png; return Err(io::Error::new(io::ErrorKind::Unsupported, "Streaming stages require Windows")); }
+        } else {
+            encode_bounded(tools.encoder,
+                encoder_arguments(source, Path::new("-"), encoding.encoder(), encoding.threads(), false)
+                    .into_iter().map(Into::into).collect(),
+                cancelled, deadline, &stage, output_limit)?;
+        }
         let verified = stage.capture_after_encoding(cancelled)?;
         if verified.identity().size == 0 {
             return Err(invalid("Encoder produced empty output"));
@@ -1910,7 +1936,7 @@ mod tests {
             ("standard", true, vec![45455u32], true),
             ("conflicting", true, vec![50000u32], false),
             ("duplicate", true, vec![45455u32, 45455], false),
-            ("untagged", false, vec![45455u32], false),
+            ("untagged", false, vec![45455u32], true),
         ] {
             let path = root.join(format!("{name}.png"));
             let mut file = File::create(&path).unwrap();
@@ -1928,6 +1954,10 @@ mod tests {
             drop(writer);
             drop(file);
             assert_eq!(inspect_png(&path, true).is_ok(), accepted, "{name}");
+            if name == "untagged" {
+                assert!(inspect_png(&path, false).is_err());
+                assert!(inspect_png(&path, true).unwrap().1);
+            }
         }
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -67,7 +67,10 @@ export function plannedFilename(file: InputFile, s: Settings): string | undefine
 }
 
 export function comparisonFilename(file: InputFile, s: Settings): string | undefined {
-  if (s.preset !== 'near-lossless' || !s.compareNearLossless) return;
+  const distance = (file.extension.toLowerCase() === '.iff' || file.extension.toLowerCase() === '.exr')
+    ? file.encodingOverrides?.distance ?? s.distance : s.distance;
+  if (!s.compareNearLossless || distance <= 0 ||
+      (jpeg.test(file.extension.toLowerCase()) && !s.forceVardct && s.outputBitDepth === 'auto')) return;
   const ext = file.extension.toLowerCase();
   const effort = ext === '.exr' || ext === '.avif' ? 4 : file.encodingOverrides?.effort ?? s.effort;
   return plannedFilename({ ...file, encodingOverrides: undefined }, {
@@ -88,7 +91,7 @@ export function duplicateOutputs(files: InputFile[], s: Settings): Set<string> {
     const names = [plannedFilename(file, s), comparisonFilename(file, s)];
     // Replacement admission also reserves the lossless transcode fallback.
     if ((s.existingAction === 'overwrite' || s.existingAction === 'rename-old') &&
-        !(s.preset === 'near-lossless' && s.compareNearLossless) &&
+        !(s.distance > 0 && s.compareNearLossless) &&
         jpeg.test(file.extension.toLowerCase()) && s.jpegFallback && s.forceVardct &&
         (s.distance > 0 || s.preset === 'lossless') && s.outputBitDepth === 'auto') {
       names.push(plannedFilename(file, { ...s, appendNames: true, forceVardct: false, effort: 7 }));

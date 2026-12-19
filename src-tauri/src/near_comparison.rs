@@ -6,7 +6,54 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+pub(crate) fn enabled(
+    settings: &serde_json::Value,
+    per_file: Option<&crate::per_file_settings::EncodingOverride>,
+) -> bool {
+    settings["compareNearLossless"] == true
+        && per_file
+            .and_then(|v| v.distance)
+            .or_else(|| settings["distance"].as_f64())
+            .is_some_and(|d| d > 0.0)
+}
+
+pub(crate) struct CpuPlan {
+    pub workers: usize,
+    pub parallel: bool,
+    pub encoder_threads: Option<i32>,
+}
+
+impl CpuPlan {
+    pub fn new(
+        settings: &serde_json::Value,
+        workers: usize,
+        files: usize,
+        comparing: bool,
+        logical: usize,
+    ) -> Self {
+        let manual = settings["encoderThreads"].as_u64().map(|n| n as usize);
+        if !comparing || logical < 2 || manual.is_some_and(|threads| threads < 2) {
+            return Self {
+                workers,
+                parallel: false,
+                encoder_threads: None,
+            };
+        }
+        // Each active comparison has two encoders. Respect the manual per-job
+        // thread budget, or divide available cores among the active pairs.
+        let slots = workers.min(files.max(1)).min(logical / 2);
+        let per_encoder = manual.map_or(logical / (2 * slots), |n| n / 2).clamp(1, 64);
+        Self {
+            workers: slots.min((logical / (2 * per_encoder)).max(1)),
+            parallel: true,
+            encoder_threads: Some(per_encoder as i32),
+        }
+    }
+}
+
 pub(crate) struct Comparison<'a> {
+    pub threshold_percent: u8,
+    pub parallel: bool,
     pub plan: ComparisonPlan<'a>,
     pub sizes: Option<(u64, u64)>,
     pub occupied: bool,
@@ -51,12 +98,73 @@ pub(crate) enum Winner<N, L> {
     Lossless(L),
 }
 
+/// Whole-job reservations already include both output files. Concurrent
+/// candidates also need room for both decoders and scratch files.
+pub(crate) fn pair_resources(
+    mut needed: crate::resource_estimate::JobResources,
+    comparison: Option<&Comparison<'_>>,
+) -> crate::resource_estimate::JobResources {
+    if comparison.is_some_and(|c| c.parallel) {
+        needed.memory_bytes = needed.memory_bytes.saturating_mul(2);
+        needed.temporary_bytes = needed.temporary_bytes.saturating_mul(2);
+    }
+    needed
+}
+
+fn prefer_lossless(lossy: u64, exact: u64, percent: u8) -> bool {
+    u128::from(exact) * 100 <= u128::from(lossy) * (100 + u128::from(percent))
+}
+
 impl Comparison<'_> {
     pub fn won(&self) -> bool {
-        self.sizes.is_some_and(|(near, lossless)| lossless <= near)
+        self.sizes
+            .is_some_and(|(near, lossless)| prefer_lossless(near, lossless, self.threshold_percent))
     }
 
-    pub fn choose<N: Candidate, L: Candidate>(
+    pub fn encode<N: Candidate, L: Candidate + Send>(
+        &mut self,
+        encode_lossy: impl FnOnce() -> io::Result<N>,
+        encode_lossless: impl FnOnce() -> io::Result<L> + Send,
+        destination: &Path,
+        cancel: &AtomicBool,
+    ) -> io::Result<Winner<N, L>> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Comparison cancelled",
+            ));
+        }
+        if !self.parallel {
+            return self.choose(encode_lossy()?, encode_lossless, destination, cancel);
+        }
+        #[cfg(windows)]
+        let encode_lossless = crate::batch_staging::inherit(encode_lossless);
+        let (near, exact) = std::thread::scope(|scope| -> io::Result<_> {
+            let worker = std::thread::Builder::new()
+                .name("jxl-pixel-lossless".into())
+                .spawn_scoped(scope, encode_lossless)?;
+            let near = encode_lossy();
+            let exact = worker
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("Lossless encoder stopped")));
+            Ok((near, exact))
+        })?;
+        // Drain both workers before cleanup, even if one failed or was cancelled.
+        match (near, exact) {
+            (Ok(near), Ok(exact)) => self.select_verified(near, exact, destination, cancel),
+            (Ok(stage), Err(error)) => {
+                stage.discard_candidate()?;
+                Err(error)
+            }
+            (Err(error), Ok(stage)) => {
+                stage.discard_candidate()?;
+                Err(error)
+            }
+            (Err(error), Err(_)) => Err(error),
+        }
+    }
+
+    fn choose<N: Candidate, L: Candidate>(
         &mut self,
         near: N,
         alternative: impl FnOnce() -> io::Result<L>,
@@ -78,6 +186,26 @@ impl Comparison<'_> {
             Err(error) => {
                 near.discard_candidate()?;
                 return Err(error);
+            }
+        };
+        self.select_verified(near, lossless, destination, cancel)
+    }
+
+    fn select_verified<N: Candidate, L: Candidate>(
+        &mut self,
+        near: N,
+        lossless: L,
+        destination: &Path,
+        cancel: &AtomicBool,
+    ) -> io::Result<Winner<N, L>> {
+        let check = || {
+            if cancel.load(Ordering::Acquire) {
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Comparison cancelled",
+                ))
+            } else {
+                Ok(())
             }
         };
         self.sizes = Some((near.bytes(), lossless.bytes()));
@@ -121,17 +249,17 @@ impl Comparison<'_> {
     }
 }
 
-pub(crate) fn select<T: Candidate>(
+pub(crate) fn select<T: Candidate + Send>(
     comparison: Option<&mut Comparison<'_>>,
     destination: &mut std::path::PathBuf,
     cancel: &AtomicBool,
-    near: T,
-    encode_lossless: impl FnOnce() -> io::Result<T>,
+    encode_lossy: impl FnOnce() -> io::Result<T>,
+    encode_lossless: impl FnOnce() -> io::Result<T> + Send,
 ) -> io::Result<T> {
     let Some(comparison) = comparison else {
-        return Ok(near);
+        return encode_lossy();
     };
-    match comparison.choose(near, encode_lossless, destination, cancel)? {
+    match comparison.encode(encode_lossy, encode_lossless, destination, cancel)? {
         Winner::Near(stage) => Ok(stage),
         Winner::Lossless(stage) => {
             *destination = comparison.plan.target.to_owned();
@@ -180,6 +308,112 @@ mod tests {
     }
 
     #[test]
+    fn threshold_is_inclusive_and_uses_the_lossy_size_as_denominator() {
+        assert!(prefer_lossless(10_000, 10_100, 1));
+        assert!(!prefer_lossless(10_000, 10_101, 1));
+        assert!(prefer_lossless(10_000, 10_000, 0));
+        assert!(!prefer_lossless(99, 100, 1));
+        assert!(prefer_lossless(u64::MAX, u64::MAX, 10));
+    }
+
+    #[test]
+    fn comparison_threads_respect_job_and_cpu_caps() {
+        let auto = serde_json::json!({"encoderThreads": "auto"});
+        let single = CpuPlan::new(&auto, 8, 1, true, 16);
+        assert_eq!((single.workers, single.encoder_threads), (1, Some(8)));
+        let many = CpuPlan::new(&auto, 12, 32, true, 8);
+        assert_eq!((many.workers, many.encoder_threads), (4, Some(1)));
+        let manual = serde_json::json!({"encoderThreads": 3});
+        assert_eq!(
+            CpuPlan::new(&manual, 4, 4, true, 8).encoder_threads,
+            Some(1)
+        );
+        assert!(!CpuPlan::new(&serde_json::json!({"encoderThreads": 1}), 4, 4, true, 8).parallel);
+        assert!(!CpuPlan::new(&auto, 4, 4, true, 1).parallel);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parallel_candidates_share_staging_and_clean_up_on_error_or_cancellation() {
+        use std::{fs, sync::mpsc, time::Duration};
+        let root = std::env::temp_dir().join(format!("compare-thread-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("input.png");
+        fs::write(&source, b"source").unwrap();
+        let journal = root.join("journal");
+        let target = root.join("output.jxl");
+        let checkpoint = crate::checkpoint::QueueCheckpoint::new(root.join("queue.json"));
+        for mode in ["success", "cancel", "failed lossy", "failed exact"] {
+            let batch = crate::batch_staging::Batch::default();
+            let workspace = batch.scratch(&source).unwrap();
+            let cancel = AtomicBool::new(false);
+            let mut choice = Comparison {
+                plan: ComparisonPlan {
+                    base: &target,
+                    target: &target,
+                    checkpoint: &checkpoint,
+                    id: "pair",
+                    rename_new: false,
+                },
+                sizes: None,
+                occupied: false,
+                threshold_percent: 1,
+                parallel: true,
+            };
+            let cancel_ref = &cancel;
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (ack_tx, ack_rx) = mpsc::channel();
+            let stage = |length| {
+                let output = crate::batch_staging::create_jxl(&root, &journal)?;
+                assert_eq!(output.path().parent(), Some(workspace.as_path()));
+                output.write_bounded(&vec![1; length], 1024, &cancel)?;
+                let verified = output.capture_after_encoding(&cancel)?;
+                Ok((output, verified))
+            };
+            let result = batch.prepare(source.clone(), Some(journal.clone()), || {
+                choice.encode(
+                    || {
+                        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        let first = if mode == "failed lossy" {
+                            Err(io::Error::other(mode))
+                        } else {
+                            stage(100)
+                        };
+                        ack_tx.send(()).unwrap();
+                        first
+                    },
+                    move || {
+                        ready_tx.send(()).unwrap();
+                        ack_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        if mode == "failed exact" {
+                            return Err(io::Error::other(mode));
+                        }
+                        let result = stage(101);
+                        if mode == "cancel" {
+                            cancel_ref.store(true, Ordering::Release);
+                        }
+                        result
+                    },
+                    &target,
+                    &cancel,
+                )
+            });
+            if mode == "success" {
+                let Winner::Lossless(candidate) = result.unwrap() else {
+                    panic!("1% boundary must select lossless")
+                };
+                candidate.discard_candidate().unwrap();
+            } else {
+                assert!(result.is_err(), "{mode}");
+            }
+            assert!(batch.finish().is_none());
+            assert!(!workspace.exists());
+            assert!(!target.exists());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn equal_bytes_favor_lossless_and_only_the_loser_is_discarded() {
         for (near_bytes, lossless_bytes) in [(13, 13), (12, 13), (14, 13)] {
             let target = std::env::temp_dir().join("shared.jxl");
@@ -192,6 +426,8 @@ mod tests {
                     id: "candidate",
                     rename_new: false,
                 },
+                threshold_percent: 0,
+                parallel: false,
                 sizes: None,
                 occupied: false,
             };
@@ -227,6 +463,8 @@ mod tests {
                     id: "candidate",
                     rename_new: false,
                 },
+                threshold_percent: 0,
+                parallel: false,
                 sizes: None,
                 occupied: false,
             };

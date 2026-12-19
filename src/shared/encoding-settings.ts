@@ -19,7 +19,8 @@ export function resetEncodingPage(
         distance: defaults.distance,
         showQuality: defaults.showQuality,
         effort: defaults.effort,
-        compareNearLossless: defaults.compareNearLossless
+        compareNearLossless: defaults.compareNearLossless,
+        compareLosslessThresholdPercent: defaults.compareLosslessThresholdPercent
       };
     case 'cpu':
       return {

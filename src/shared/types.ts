@@ -37,6 +37,7 @@ export interface Settings {
   noiseIso: number;
   jpegFallback: boolean;
   compareNearLossless: boolean;
+  compareLosslessThresholdPercent: number;
   appendNames: boolean;
   filenameHdr: boolean;
   filenameMode: boolean;

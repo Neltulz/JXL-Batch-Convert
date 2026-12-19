@@ -54,6 +54,9 @@
   const onlyJpegInputs = $derived(
     files.length > 0 && files.every((file) => /\.(?:jpe?g|jpe|jfif)$/i.test(file.name))
   );
+  const comparisonAvailable = $derived(
+    settings.distance > 0 || files.some((file) => (file.encodingOverrides?.distance ?? 0) > 0)
+  );
   const noAlphaInputs = $derived(
     files.length > 0 &&
       files.every(
@@ -264,22 +267,35 @@
                   onchange={(distance) => update({ distance })}
                 />
               </div>
-              <div class="comparison-section" class:inactive={settings.preset !== 'near-lossless'}>
+              <div class="comparison-section" class:inactive={!comparisonAvailable}>
                 <SettingsGroup
-                  title="Near-lossless comparison"
+                  title="Lossless comparison"
                   help={{
                     heading: 'Compare output file sizes',
-                    text: 'With this option on, the Near lossless preset encodes each file twice, once near lossless and once pixel lossless. It keeps the smaller file and chooses pixel lossless if the sizes match. This takes extra time and temporary disk space. JPEG comparison uses decoded pixels and skips the JPEG reconstruction fallback. IFF comparison supports RGB8, not RGBA16. Source format and verification limits still apply.',
-                    footer: 'Recommended: on.',
-                    tone: 'positive'
+                    text: 'Encode eligible images twice: once at the chosen quality and once pixel lossless. Keep the lossless version when it is smaller or within the allowed size increase. This can make compression take much longer and uses extra temporary disk space. JPEG reconstruction is not compared. IFF comparison supports RGB8, not RGBA16. Format and verification limits still apply.',
+                    footer: 'Default: off.'
                   }}
                 >
                   <SettingsRow>
                     <Checkbox
-                      label="Compare both versions and keep the lossless one if it’s the same size or smaller"
+                      label="Prefer lossless when file sizes are close"
                       checked={settings.compareNearLossless}
-                      disabled={disabled || settings.preset !== 'near-lossless'}
+                      disabled={disabled || !comparisonAvailable}
                       oncheckedchange={(compareNearLossless) => onchange({ ...settings, compareNearLossless })}
+                    />
+                  </SettingsRow>
+                  <SettingsRow>
+                    <SliderField
+                      horizontal
+                      label="Allow lossless to be larger (%)"
+                      value={settings.compareLosslessThresholdPercent}
+                      min={0}
+                      max={10}
+                      step={1}
+                      resetValue={defaults.compareLosslessThresholdPercent}
+                      describeValue={(value) => `${value}%`}
+                      disabled={disabled || !comparisonAvailable || !settings.compareNearLossless}
+                      onvaluechange={(compareLosslessThresholdPercent) => update({ compareLosslessThresholdPercent })}
                     />
                   </SettingsRow>
                 </SettingsGroup>

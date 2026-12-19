@@ -25,6 +25,8 @@ fn run_comparison(
         decoder: tools.decoder,
     };
     let checkpoint = root.join("comparison.json");
+    let threshold = raw["compareLosslessThresholdPercent"].as_u64().unwrap();
+    let distance = raw["distance"].as_f64().unwrap();
     let settings = Settings::parse(raw).unwrap();
     let before: Vec<_> = sources.iter().map(|p| fs::read(p).unwrap()).collect();
     run_resolved_observed(
@@ -57,14 +59,18 @@ fn run_comparison(
             let near = result["nearLosslessBytes"].as_u64().unwrap();
             let exact = result["pixelLosslessBytes"].as_u64().unwrap();
             let output = Path::new(result["outputPath"].as_str().unwrap());
-            assert_eq!(fs::metadata(output).unwrap().len(), near.min(exact));
-            assert_eq!(result["comparisonWon"], exact <= near);
-            assert_eq!(result["encoding"] == "pixel-lossless", exact <= near);
+            let prefer_exact = exact <= near + near * threshold / 100;
+            assert_eq!(
+                fs::metadata(output).unwrap().len(),
+                if prefer_exact { exact } else { near }
+            );
+            assert_eq!(result["comparisonWon"], prefer_exact);
+            assert_eq!(result["encoding"] == "pixel-lossless", prefer_exact);
             assert_eq!(
                 result["distance"].as_f64().unwrap(),
-                if exact <= near { 0.0 } else { 0.1 }
+                if prefer_exact { 0.0 } else { distance }
             );
-            if exact <= near {
+            if prefer_exact {
                 assert_eq!(file["losslessOutput"], result["outputPath"]);
             }
         }
@@ -355,6 +361,30 @@ fn real_near_comparison_mixed_formats_publishes_one_verified_output_per_file() {
         fs::read_dir(occupied.parent().unwrap()).unwrap().count(),
         good.len() + 1
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn default_vardct_compares_pixel_lossless_without_a_near_lossless_preset() {
+    let root = std::env::temp_dir().join(format!("jxl-compare-default-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let path = root.join("default.png");
+    {
+        let mut encoder = png::Encoder::new(fs::File::create(&path).unwrap(), 32, 32);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[100; 32 * 32 * 3])
+            .unwrap();
+    }
+    let mut raw = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+    raw["compareNearLossless"] = json!(true);
+    raw["compareLosslessThresholdPercent"] = json!(5);
+    let results = run_comparison(&root, &[path], raw);
+    assert_eq!(results[0]["status"], "success", "{results:?}");
+    assert_eq!(results[0]["compareLosslessThresholdPercent"], 5);
     fs::remove_dir_all(root).unwrap();
 }
 

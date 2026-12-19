@@ -54,7 +54,6 @@ it('reviews a mixed queue before submission and cancels without changing prior r
 });
 
 it.each<[string, Partial<Settings>, string]>([
-  ['a.jpg', { preset: 'near-lossless', forceVardct: false }, 'comparison'],
   ['a.gif', { noise: true }, 'photon noise'],
   ['a.jpe', { noise: true, forceVardct: false }, 'pixel re-encoding'],
   ['a.wdp', {}, 'JPEG XR'],
@@ -360,19 +359,30 @@ it.each<Partial<Settings>>([
 
 it('preflights the supported pixel pipelines with comparison enabled', async () => {
   const { model } = batch(['a.jpg', 'b.webp', 'c.gif', 'd.bmp', 'e.png', 'f.jxl', 'g.exr',
-    'h.iff', 'i.tiff', 'j.avif', 'k.heic', 'l.ppm', 'm.tga'], { preset: 'near-lossless', distance: 0.1 });
+    'h.iff', 'i.tiff', 'j.avif', 'k.heic', 'l.ppm', 'm.tga'], { preset: 'near-lossless', distance: 0.1, compareNearLossless: true });
   await model.start();
   expect(model.preflight).toMatchObject({ ready: 13, unsupported: 0, blockers: [] });
 });
 
 it('detects collisions between lossless candidates even when requested efforts differ', async () => {
   const { model } = batch(['same.exr', 'same.ppm'], {
-    preset: 'near-lossless', distance: 0.1, existingAction: 'skip', effort: 4,
+    preset: 'near-lossless', distance: 0.1, compareNearLossless: true, existingAction: 'skip', effort: 4,
     filenameColor: false
   });
   model.files[0].encodingOverrides = { effort: 7 };
   model.files[0].reviewedSourceIdentity = { device: '1', inode: '2', size: 12, modified: '3', changed: '4', sha256: 'a'.repeat(64) };
   expect(plannedFilename(model.files[0], model.settings)).not.toBe(plannedFilename(model.files[1], model.settings));
+  await model.start();
+  expect(model.preflight?.blockers.length).toBeGreaterThan(0);
+});
+
+it('checks the lossless candidate for the default lossy preset', async () => {
+  const { model } = batch(['same.exr', 'same.ppm'], {
+    preset: 'default', distance: 1, compareNearLossless: true, existingAction: 'skip', effort: 4,
+    filenameColor: false
+  });
+  model.files[0].encodingOverrides = { effort: 7 };
+  model.files[0].reviewedSourceIdentity = { device: '1', inode: '2', size: 12, modified: '3', changed: '4', sha256: 'a'.repeat(64) };
   await model.start();
   expect(model.preflight?.blockers.length).toBeGreaterThan(0);
 });

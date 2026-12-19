@@ -25,7 +25,7 @@ impl Settings {
             "minFreeMemoryMiB":512,"estimatedJobMemoryMiB":512,"mathMode":"vardct",
             "forceVardct":true,"progressive":false,"fasterDecoding":0,"alphaDistance":0,
             "keepInvisible":true,"groupOrder":"auto","buffering":"auto","noise":false,"noiseIso":100,
-            "jpegFallback":true,"compareNearLossless":true,"appendNames":true,"filenameHdr":true,"filenameMode":true,"filenameBitDepth":true,"filenameColor":true,"filenameProgressive":true,"filenameNoise":true,"stripFilenameBrackets":true,"outputPrefix":"","outputSuffix":"",
+            "jpegFallback":true,"compareNearLossless":false,"compareLosslessThresholdPercent":1,"appendNames":true,"filenameHdr":true,"filenameMode":true,"filenameBitDepth":true,"filenameColor":true,"filenameProgressive":true,"filenameNoise":true,"stripFilenameBrackets":true,"outputPrefix":"","outputSuffix":"",
             "copyOutputCreationTime":true,"copyOutputModifiedTime":true,"originalPrefix":"",
             "originalSuffix":"","originalAction":"keep","originalSubfolder":"_JXLBC_Originals",
             "protectOriginals":true,"allowAssumedSrgbOriginalActions":false,"protectedOriginalAction":"keep","protectedUseConfiguredSubfolder":true,
@@ -50,7 +50,14 @@ impl Settings {
                 .or_insert(Value::String("comfortable".into()));
             object.entry("fontScalePercent").or_insert(Value::from(100));
             object.entry("reduceMotion").or_insert(Value::Bool(false));
-            for key in ["filenameHdr", "filenameMode", "filenameBitDepth", "filenameColor", "filenameProgressive", "filenameNoise", "stripFilenameBrackets", "compareNearLossless"] {
+            // The former option was enabled by default but only affected one preset.
+            // Expanding it to every lossy conversion requires a new opt-in.
+            if !object.contains_key("compareLosslessThresholdPercent") {
+                object.insert("compareNearLossless".into(), Value::Bool(false));
+                object.insert("compareLosslessThresholdPercent".into(), Value::from(1));
+            }
+            object.entry("compareNearLossless").or_insert(Value::Bool(false));
+            for key in ["filenameHdr", "filenameMode", "filenameBitDepth", "filenameColor", "filenameProgressive", "filenameNoise", "stripFilenameBrackets"] {
                 object.entry(key).or_insert(Value::Bool(true));
             }
         }
@@ -81,6 +88,7 @@ impl Settings {
             ("fileQueueHeight", 140, 10000),
             ("fileQueueWidth", 280, 10000),
             ("effort", 1, 11),
+            ("compareLosslessThresholdPercent", 0, 10),
             ("maxJobs", 1, 32),
             ("manualEncoderThreads", 0, 64),
             ("encoderTimeoutMinutes", 1, 1440),
@@ -475,6 +483,25 @@ mod tests {
         assert_eq!(settings.0["protectedOriginalAction"], "keep");
         assert!(Settings::parse(serde_json::to_value(settings).unwrap()).is_ok());
         assert_eq!(Settings::defaults("", 1).0["maxJobs"], 1);
+    }
+    #[test]
+    fn comparison_is_opt_in_and_validates_the_percentage() {
+        let mut value = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+        assert_eq!(value["compareNearLossless"], false);
+        assert_eq!(value["compareLosslessThresholdPercent"], 1);
+        value["compareNearLossless"] = json!(true);
+        value.as_object_mut().unwrap().remove("compareLosslessThresholdPercent");
+        let old = Settings::parse(value.clone()).unwrap();
+        assert_eq!(old.0["compareNearLossless"], false);
+        assert_eq!(old.0["compareLosslessThresholdPercent"], 1);
+        for threshold in [json!(0), json!(1), json!(10)] {
+            value["compareLosslessThresholdPercent"] = threshold;
+            assert_eq!(Settings::parse(value.clone()).unwrap().0["compareNearLossless"], true);
+        }
+        for invalid in [json!(-1), json!(11), json!(1.5), json!("1")] {
+            value["compareLosslessThresholdPercent"] = invalid;
+            assert!(Settings::parse(value.clone()).is_err());
+        }
     }
     #[test]
     fn untagged_original_actions_require_a_boolean_opt_in() {

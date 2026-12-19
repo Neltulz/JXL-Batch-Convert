@@ -29,9 +29,10 @@ it.each(['default', 'near-lossless'] as const)('mounts quality controls after lo
   expect(panel).not.toBeNull();
   const headings = [...panel.querySelectorAll('h3')].map((heading) => heading.textContent);
   expect(headings).toEqual(expect.arrayContaining(['Image settings', 'Quality', 'Encoding effort']));
-  expect(headings).toContain('Near-lossless comparison');
-  const comparison = [...panel.querySelectorAll('h3')].find((heading) => heading.textContent === 'Near-lossless comparison')!.closest('section')!;
-  expect(comparison.querySelector<HTMLInputElement>('input[type="checkbox"]')?.disabled).toBe(preset !== 'near-lossless');
+  expect(headings).toContain('Lossless comparison');
+  const comparison = [...panel.querySelectorAll('h3')].find((heading) => heading.textContent === 'Lossless comparison')!.closest('section')!;
+  expect(comparison.querySelector<HTMLInputElement>('input[type="checkbox"]')?.disabled).toBe(false);
+  expect(comparison.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(false);
   expect(panel.querySelector('[aria-label="Quality shortcuts"]')).not.toBeNull();
   expect(panel.querySelector('[aria-label="Effort slider"]')).not.toBeNull();
 });

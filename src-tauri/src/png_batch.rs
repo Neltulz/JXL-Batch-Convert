@@ -476,6 +476,7 @@ pub(crate) async fn execute_job(
         estimate.output_bytes = estimate.output_bytes.max(1024 * 1024);
         let per_output = estimate.output_bytes;
         estimate.output_bytes = crate::near_comparison::output_budget(per_output, comparison.is_some());
+        let estimate = crate::near_comparison::pair_resources(estimate, comparison.as_deref());
         let _reservation = budget.reserve(estimate, child_cancel, |needed, active| {
             if control.is_cancelled() {
                 return Err(io::Error::new(
@@ -504,13 +505,9 @@ pub(crate) async fn execute_job(
             encoding,
             Some(per_output),
         ) };
-        let stage = encode(encoding)?;
-        if child_cancel.load(Ordering::Relaxed) || control.is_cancelled() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "Batch cancelled"));
-        }
         let mut destination = job.destination.clone();
         let selected = crate::near_comparison::select(
-            comparison.as_deref_mut(), &mut destination, child_cancel, stage,
+            comparison.as_deref_mut(), &mut destination, child_cancel, || encode(encoding),
             || encode(&crate::near_comparison::lossless(encoding)?),
         )?;
         let winning_lossless = comparison.as_ref().is_some_and(|c| c.won());
@@ -551,7 +548,7 @@ pub(crate) async fn execute_job(
         Ok((receipt, assumed_srgb, winning_lossless)) => {
             let destination = receipt.destination.clone();
             let message = if winning_lossless {
-                "Pixel lossless was selected because its file was the same size as or smaller than the near-lossless file."
+                "Pixel lossless was selected within the configured size limit."
             } else {
                 "Converted."
             };

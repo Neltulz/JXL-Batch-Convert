@@ -589,11 +589,6 @@ fn run_resolved_observed_with_layout<
             extension,
         });
     }
-    let compare_near = raw_settings["preset"] == "near-lossless" && raw_settings["compareNearLossless"] == true;
-    if compare_near && inputs.iter().any(|input| matches!(input.extension.as_str(), "jpg" | "jpeg" | "jpe" | "jfif"))
-        && (!encoding.encoder().force_vardct || encoding.encoder().distance <= 0.0) {
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "JPEG comparison requires near-lossless pixel re-encoding with forced VarDCT."));
-    }
     if raw_settings["noise"] == true && inputs.iter().any(|input| !matches!(input.extension.as_str(), "png" | "jpg" | "jpeg" | "jpe" | "jfif")) {
         return Err(io::Error::new(io::ErrorKind::Unsupported,
             "Photon noise is currently supported for PNG and JPEG input only."));
@@ -855,8 +850,10 @@ fn run_resolved_observed_with_layout<
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "JXL output cannot replace its source; choose Rename new or another output folder."));
             }
         }
-        let lossless_plan = if compare_near && !unsupported {
-            let per_file = choices.encoding.get(id).and_then(|v| v.as_ref());
+        let per_file = choices.encoding.get(id).and_then(|v| v.as_ref());
+        let compare = crate::near_comparison::enabled(&raw_settings, per_file)
+            && (!is_jpeg || is_lossy_jfif);
+        let lossless_plan = if compare && !unsupported {
             let base_lossless = crate::mixed_output_plan::pixel_lossless_base(&source, global, per_file, &relative, choices.colors.get(id).and_then(|v| v.as_ref()), avif_depth)?;
             if base_lossless == base { Some((base_lossless, destination.clone())) }
             else {
@@ -876,7 +873,7 @@ fn run_resolved_observed_with_layout<
         } else { None };
         if replace && !unsupported {
             replacements.capture(id, &destination, cancel)?;
-            if !compare_near && is_jfif && (is_lossy_jfif || raw_settings["preset"] == "lossless") && raw_settings["jpegFallback"] == true && raw_settings["outputBitDepth"] == "auto" {
+            if !compare && is_jfif && (is_lossy_jfif || raw_settings["preset"] == "lossless") && raw_settings["jpegFallback"] == true && raw_settings["outputBitDepth"] == "auto" {
                 let fallback = crate::mixed_output_plan::jpeg_fallback_base(&source, global, &relative)?;
                 if fallback != destination {
                     crate::mixed_output_plan::choose(&fallback, false, &mut outputs)?;
@@ -2788,7 +2785,7 @@ mod tests {
             if expect_near {
                 assert_eq!(message, "Converted.");
             } else {
-                assert!(message.contains("the same size as or smaller than the near-lossless file"));
+                assert!(message.contains("within the configured size limit"));
             }
         }
         if source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jxl")) {

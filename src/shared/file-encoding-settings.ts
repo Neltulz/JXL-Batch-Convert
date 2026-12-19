@@ -1,13 +1,13 @@
 import { z } from 'zod';
-import { settingsSchema } from './settings-schema';
+import { settingsObjectSchema } from './settings-schema';
 import { effectiveColorSettings } from './color-interpretation';
 import type { FileEncodingSettings, InputFile, Settings } from './types';
 
 export const fileEncodingSettingsSchema = z
   .object({
-    distance: settingsSchema.shape.distance.optional(),
-    effort: settingsSchema.shape.effort.optional(),
-    outputBitDepth: settingsSchema.shape.outputBitDepth.removeDefault().optional()
+    distance: settingsObjectSchema.shape.distance.optional(),
+    effort: settingsObjectSchema.shape.effort.optional(),
+    outputBitDepth: settingsObjectSchema.shape.outputBitDepth.removeDefault().optional()
   })
   .strict();
 export const encodingOverridesSchema = z

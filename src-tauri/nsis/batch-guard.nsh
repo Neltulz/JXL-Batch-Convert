@@ -19,7 +19,7 @@ Var JxlDevelopmentLock
     ${EndIf}
   ${Else}
     IntOp $7 $7 & 0x410 ; DIRECTORY | REPARSE_POINT
-    ${If} $7 != 0x10
+    ${If} $7 != 16
       Goto jxl_busy
     ${EndIf}
     System::Call 'kernel32::CreateFileW(w "$APPDATA\${id}\batch-admission-v1.lock", i 0x80000000, i 5, p 0, i 4, i 0x00200000, p 0) p.r9'
@@ -42,6 +42,9 @@ Var JxlDevelopmentLock
   Push $7
   Push $8
   Push $9
+  jxl_again:
+  StrCpy $JxlReleaseLock -1
+  StrCpy $JxlDevelopmentLock -1
   !insertmacro JxlGuardProfile "${BUNDLEID}" $JxlReleaseLock
   !insertmacro JxlGuardProfile "com.creepios.jxlbatchconvert" $JxlDevelopmentLock
 
@@ -70,9 +73,10 @@ Var JxlDevelopmentLock
   Goto jxl_ready
 
   jxl_busy:
+    !insertmacro JxlGuardEnd
     IfSilent jxl_stop
     StrCmp $PassiveMode 1 jxl_stop
-    MessageBox MB_ICONSTOP "${PRODUCTNAME} has a batch or another operation in progress, or setup could not confirm it is idle. The app will stay open. Wait for the operation to finish and try again."
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${PRODUCTNAME} has a batch or another operation in progress, or setup could not confirm it is idle. The app will stay open. Wait for the operation to finish, then select Retry." IDRETRY jxl_again
   jxl_stop:
     SetErrorLevel 1
     Quit

@@ -126,8 +126,6 @@ pub(crate) async fn execute(
             &job.expected_identity,
             comparing,
         );
-        let stage = encode(encoding)?;
-        ancillary_metadata = stage.ancillary_metadata;
         let stage = if let Some(comparison) = comparison {
             let candidate = || {
                 let mut exact = encoding.clone();
@@ -137,9 +135,10 @@ pub(crate) async fn execute(
                 exact.noise = false;
                 encode(&exact)
             };
-            match comparison.choose(stage, candidate, &job.destination, cancel)? {
+            match comparison.encode(|| encode(encoding), candidate, &job.destination, cancel)? {
                 crate::near_comparison::Winner::Near(stage) => stage,
                 crate::near_comparison::Winner::Lossless(stage) => {
+                    ancillary_metadata = stage.ancillary_metadata;
                     let plan = &comparison.plan;
                     let mut update = |old: &Path, new: &Path| plan.checkpoint.revise_active_output(plan.id, old, new);
                     let retry = if plan.rename_new { Some(crate::output_commit::RenameRetry {
@@ -151,7 +150,8 @@ pub(crate) async fn execute(
                     return Ok(crate::mixed_batch::MixedReceipt::LossyJfif(Some(receipt)));
                 }
             }
-        } else { stage };
+        } else { encode(encoding)? };
+        ancillary_metadata = stage.ancillary_metadata;
         if let Some(plan) = fallback.filter(|_| matches!(encoding.output_bit_depth, OutputBitDepth::Auto)
             && stage.verified.identity().size > stage.source.identity.size) {
             let destination = crate::mixed_output_plan::choose(
