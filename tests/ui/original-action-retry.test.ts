@@ -63,7 +63,7 @@ it('loads retry capabilities from the backend while historical records stay revi
   const root = render(OriginalReview, { model });
   expect(model.sessionOriginalReviews['source-id'].review.retryAction).toBe('recycle');
   expect([...root.querySelectorAll('button')].filter((button) => button.textContent?.includes('Retry original'))).toHaveLength(1);
-  expect(root.textContent).toContain('Restarted or uncertain actions require recovery review');
+  expect(root.textContent).toContain('Saved actions remain in Recovery across batches and restarts');
 });
 
 it('ignores stale retry listings after a new session or during conversion', async () => {
@@ -114,4 +114,104 @@ it('keeps the newest retry listing when responses arrive out of order', async ()
   finish([review('move')]);
   await older;
   expect(model.sessionOriginalReviews['source-id'].review.retryAction).toBe('delete');
+});
+
+it('loads saved retries on startup in Recovery without changing files or starting conversion', async () => {
+  const model = new AppController();
+  const saved: Review = { ...review(), id: 'commit-id', retryStorage: 'restored', keepIfNotSmaller: true };
+  const retryOriginal = vi.fn();
+  const startBatch = vi.fn();
+  const listRetryOriginals = vi.fn().mockResolvedValue([saved]);
+  api({
+    bootstrap: vi.fn().mockResolvedValue({ settings: model.settings, info: model.info, originalReviews: [{ ...saved, id: 'old-review' }] }),
+    listRetryOriginals, retryOriginal, startBatch
+  });
+  await model.initialize();
+  await vi.waitFor(() => expect(model.sessionOriginalReviews[saved.id]).toBeDefined());
+  const { default: RecoveryPanel } = await import('../../src/renderer/src/components/files/RecoveryPanel.svelte');
+  const root = render(RecoveryPanel, { model });
+  expect(root.textContent).toContain('Saved from an earlier batch or session');
+  expect(root.textContent).toContain('Keep the original unless the JXL is smaller');
+  expect(root.textContent).toContain(saved.destinationPath);
+  expect(root.querySelectorAll('.original-review article')).toHaveLength(1);
+  expect(listRetryOriginals).toHaveBeenCalledTimes(1);
+  expect(retryOriginal).not.toHaveBeenCalled();
+  expect(startBatch).not.toHaveBeenCalled();
+});
+
+it('merges a saved action with the current failure, then removes retry after an uncertain attempt', async () => {
+  const model = new AppController();
+  const failure: Review = { ...review(), retryAction: undefined, message: 'Destination occupied.' };
+  const saved: Review = { ...review(), id: 'commit-id', retryStorage: 'saved' };
+  const interrupted: Review = { ...saved, retryStorage: 'interrupted', retryAction: undefined, message: 'Check both paths.' };
+  const dismissOriginalReviews = vi.fn().mockResolvedValue(undefined);
+  const retryOriginal = vi.fn().mockRejectedValue('May have completed');
+  api({ listRetryOriginals: vi.fn().mockResolvedValueOnce([saved]).mockResolvedValue([interrupted]), retryOriginal, dismissOriginalReviews });
+  model.sessionOriginalReviews[failure.id] = { review: failure, canMove: false };
+  await model.refreshOriginalRetries();
+  const root = render(OriginalReview, { model, recovery: true });
+  expect(root.querySelectorAll('article')).toHaveLength(1);
+  expect(root.textContent).toContain('Current batch · Saved for later');
+  expect(root.textContent).toContain('Destination occupied.');
+  await model.retryOriginal(saved.id);
+  flushSync();
+  expect(retryOriginal).toHaveBeenCalledWith('commit-id');
+  expect(root.textContent).toContain('Interrupted · Review only');
+  expect(root.textContent).not.toContain('Retry original move');
+  expect(root.textContent).toContain('Check both paths.');
+  await model.dismissOriginalReviews([saved.id]);
+  expect(dismissOriginalReviews).toHaveBeenCalledWith([saved.id]);
+  expect(model.sessionOriginalReviews[saved.id]).toBeUndefined();
+});
+
+it.each(['restored', 'saved'] as const)('does not replace a later publication with a %s retry reusing the catalog ID and output path', async (retryStorage) => {
+  const model = new AppController();
+  const saved: Review = { ...review('delete'), id: 'old-commit-id', retryStorage };
+  api({
+    listRetryOriginals: vi.fn().mockResolvedValueOnce([saved]).mockResolvedValue([]),
+    retryOriginal: vi.fn().mockResolvedValue({ ...saved, status: 'deleted', retryStorage: undefined, retryAction: undefined })
+  });
+  const later = { name: 'photo.png', status: 'success' as const, publicationId: 'later-commit', outputPath: saved.outputPath,
+    original: { ...saved, retryAction: undefined, message: 'Later publication review.' } };
+  model.results[saved.fileId] = later;
+  model.previousResults = [
+    { name: 'photo.png', status: 'success', publicationId: saved.id, outputPath: saved.outputPath },
+    { name: 'photo.png', status: 'success', publicationId: 'another-commit', outputPath: saved.outputPath }
+  ];
+  model.archivedQueues = [{ id: 'archive', path: 'archive.json', files: [], results: [...model.previousResults] }];
+  await model.refreshOriginalRetries();
+  expect(model.results[saved.fileId]).toEqual(later);
+  expect(model.sessionOriginalReviews[saved.id].review.retryAction).toBe('delete');
+  await model.retryOriginal(saved.id);
+  expect(model.results[saved.fileId]).toEqual(later);
+  expect(model.sessionOriginalReviews[saved.id].review.status).toBe('deleted');
+  expect(model.previousResults[0].original?.status).toBe('deleted');
+  expect(model.previousResults[1].original).toBeUndefined();
+  expect(model.archivedQueues[0].results?.[0].original?.status).toBe('deleted');
+  expect(model.archivedQueues[0].results?.[1].original).toBeUndefined();
+});
+
+it('updates a current result only for the completed publication', async () => {
+  const model = new AppController();
+  const saved: Review = { ...review(), id: 'commit-id', retryStorage: 'restored' };
+  api({ listRetryOriginals: vi.fn().mockResolvedValue([]), retryOriginal: vi.fn().mockResolvedValue({ ...saved, status: 'moved', retryAction: undefined }) });
+  model.sessionOriginalReviews[saved.id] = { review: saved, canMove: false };
+  model.results[saved.fileId] = { name: 'photo.png', status: 'success', publicationId: saved.id, outputPath: saved.outputPath };
+  await model.retryOriginal(saved.id);
+  expect(model.results[saved.fileId].original?.status).toBe('moved');
+});
+
+it.each([true, false])('uses backend publication identity for a session retry (matching publication: %s)', async (samePublication) => {
+  const model = new AppController();
+  const pending: Review = { ...review(), publicationId: 'original-commit', retryStorage: 'session' };
+  const completed: Review = { ...pending, status: 'moved', retryAction: undefined };
+  api({ listRetryOriginals: vi.fn().mockResolvedValueOnce([pending]).mockResolvedValue([]), retryOriginal: vi.fn().mockResolvedValue(completed) });
+  const current = { name: 'photo.png', status: 'success' as const, publicationId: samePublication ? pending.publicationId : 'later-commit',
+    outputPath: pending.outputPath, original: { ...pending, message: 'Current review.' } };
+  model.results[pending.fileId] = current;
+  await model.refreshOriginalRetries();
+  if (!samePublication) expect(model.results[pending.fileId]).toEqual(current);
+  await model.retryOriginal(pending.id);
+  if (samePublication) expect(model.results[pending.fileId].original?.status).toBe('moved');
+  else expect(model.results[pending.fileId]).toEqual(current);
 });

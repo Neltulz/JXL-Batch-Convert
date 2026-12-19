@@ -167,6 +167,7 @@ pub(crate) fn delete_observed(
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
+    receipt.mutation_possible.store(true, std::sync::atomic::Ordering::Release);
     hook(DeletePoint::AfterDisposition).map_err(|e| {
         io::Error::new(
             e.kind(),

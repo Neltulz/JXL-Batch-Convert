@@ -97,15 +97,29 @@ pub async fn review_original(
         let eligibility = original_eligibility::assess(Some(&reviewed.receipt), Policy { action: Action::Move, keep_if_not_smaller: reviewed.keep_if_not_smaller }, Some(approval), &cancel).map_err(|_| "Source or verified output changed; review again.")?.ok_or("Original is retained because the output is not smaller.")?;
         let reviewed = registry.consume(&id, &reviewed).map_err(|_| "Review expired; review again.")?;
         let (send, recv) = mpsc::channel();
-        let result = tauri::async_runtime::block_on(runtime.move_original(&id, &reviewed.receipt, eligibility, &target, &cancel, &send));
+        let intent = crate::original_action_retry::RetryIntent::Move {
+            destination: target.clone(),
+            prepare_subfolder: false,
+        };
+        let result = crate::original_retry_store::plan(
+            &id, &reviewed.receipt, None, &intent, reviewed.keep_if_not_smaller,
+        ).and_then(|_| tauri::async_runtime::block_on(runtime.move_original(
+            &id, &reviewed.receipt, eligibility, &target, &cancel, &send,
+        )));
+        if result.is_ok() {
+            let _ = crate::original_retry_store::close_plan(&reviewed.receipt);
+        }
         drop(send);
         let mut delivered = true;
         for notice in recv.try_iter() { delivered &= window.emit("conversion-event", &notice).is_ok(); }
         let result = match result {
             Ok(value) => value,
             Err(_) => {
+                if reviewed.receipt.mutation_possible.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err("Move may have completed. Inspect recovery records before taking further action.".into());
+                }
                 let keep = reviewed.keep_if_not_smaller;
-                registry.insert_retry(id.clone(), crate::original_action_retry::RetryReceipt::Reviewed(reviewed), crate::original_action_retry::RetryIntent::Move { destination: target, prepare_subfolder: false }, keep).map_err(|_| "Move failed; retry state unavailable. Review recovery records.")?;
+                registry.insert_retry(id.clone(), crate::original_action_retry::RetryReceipt::Reviewed(reviewed), intent, keep).map_err(|_| "Move failed; retry state unavailable. Review recovery records.")?;
                 return Err("Move could not be completed. Retry the same move from Original file review; the source and published JXL will be checked again.".into());
             }
         };

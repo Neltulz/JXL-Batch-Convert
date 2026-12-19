@@ -6,7 +6,7 @@ type PrivateController = {
   applyOriginalLocation(review: OriginalReview): void;
   applyOriginalLocations(reviews: OriginalReview[]): void;
 };
-it('bulk recovery matches sequential original-location updates including chained moves', () => {
+it.each([false, true])('bulk recovery matches sequential original-location updates including chained moves (publication metadata: %s)', (publicationMetadata) => {
   const create = () => {
     const model = new AppController();
     model.files = [
@@ -29,8 +29,8 @@ it('bulk recovery matches sequential original-location updates including chained
     ];
     model.selectedId = 'two';
     model.results = {
-      one: { name: 'one.png', status: 'success' },
-      two: { name: 'two.png', status: 'success' }
+      one: { name: 'one.png', status: 'success', publicationId: publicationMetadata ? 'publication-one' : undefined },
+      two: { name: 'two.png', status: 'success', publicationId: publicationMetadata ? 'publication-two' : undefined }
     };
     return model;
   };
@@ -74,4 +74,8 @@ it('bulk recovery matches sequential original-location updates including chained
   expect(JSON.parse(JSON.stringify(bulk.files))).toEqual(JSON.parse(JSON.stringify(sequential.files)));
   expect(JSON.parse(JSON.stringify(bulk.results))).toEqual(JSON.parse(JSON.stringify(sequential.results)));
   expect(bulk.selectedId).toBe(sequential.selectedId);
+  expect(bulk.files.map((file) => file.path)).toEqual(['E:\\later\\one.png']);
+  expect(bulk.results.one.original?.id).toBe('a');
+  expect(bulk.results.two.original?.id).toBe('c');
+  expect(bulk.selectedId).toBe('');
 });

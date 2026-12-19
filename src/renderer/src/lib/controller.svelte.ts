@@ -29,6 +29,15 @@ export interface LogEntry {
   level: string;
   message: string;
 }
+function matchesOriginalPublication(result: ConversionResult, review: OriginalReview): boolean {
+  // A publication ID takes precedence over a legacy review ID. Catalog IDs
+  // and output paths can both be reused by a later conversion.
+  const publicationId = review.publicationId ?? review.id;
+  const resultPublicationId = result.publicationId ?? result.original?.publicationId;
+  return resultPublicationId
+    ? resultPublicationId === publicationId
+    : !review.publicationId && result.original?.id === review.id;
+}
 export class AppController {
   settings = $state<Settings>(defaultSettings());
   info = $state<AppInfo>({
@@ -62,6 +71,7 @@ export class AppController {
   originalReviews = $state<OriginalReview[]>([]);
   sessionOriginalReviews = $state<Record<string, { review: OriginalReview; canMove: boolean }>>({});
   originalReviewOpen = $state(true);
+  checkingOriginalRetries = $state(false);
   originalReviewBusy = $state(false);
   archivedQueues = $state<ArchivedQueue[]>([]);
   archivedReview = $state<{ id: string; review: ArchivedQueueReview } | null>(null);
@@ -126,6 +136,7 @@ export class AppController {
       this.error = initial.info.warning ?? '';
       this.ready = true;
       console.info('[JXL] Application ready');
+      void this.refreshOriginalRetries();
       void this.refreshEncoderCapabilities();
     });
   }
@@ -496,6 +507,7 @@ export class AppController {
     const { files, settings: s } = plan;
     this.error = '';
     this.sessionOriginalReviews = {};
+    this.checkingOriginalRetries = false;
     this.summary = null;
     this.completed = 0;
     this.staged = 0;
@@ -520,6 +532,7 @@ export class AppController {
       this.sessionPendingIds = [];
       this.error = error instanceof Error ? error.message : typeof error === 'string' && error.trim() ? error : 'Could not start conversion.';
       this.addLog('error', `Batch could not start: ${this.error}`);
+      void this.refreshOriginalRetries();
     }
   }
   get startableFiles(): InputFile[] {
@@ -647,6 +660,10 @@ export class AppController {
           await window.desktop.dismissOriginalReviews(group);
           const dismissed = new Set(group);
           this.originalReviews = this.originalReviews.filter((entry) => !dismissed.has(entry.id));
+          for (const id of group) {
+            if (this.sessionOriginalReviews[id]?.review.retryStorage === 'interrupted')
+              delete this.sessionOriginalReviews[id];
+          }
         }
       });
     } finally {
@@ -656,48 +673,65 @@ export class AppController {
   dismissSessionOriginalReview(id: string): void {
     delete this.sessionOriginalReviews[id];
   }
-  async dismissAllOriginalReviews(): Promise<void> {
+  async dismissAllOriginalReviews(includeEarlier = true): Promise<void> {
     if (this.originalReviewBusy) return;
-    await this.dismissOriginalReviews(this.originalReviews.map((entry) => entry.id));
-    this.sessionOriginalReviews = {};
+    const interrupted = Object.values(this.sessionOriginalReviews)
+      .filter(({ review }) => includeEarlier && review.retryStorage === 'interrupted')
+      .map(({ review }) => review.id);
+    await this.dismissOriginalReviews([...new Set([...this.originalReviews.map((entry) => entry.id), ...interrupted])]);
+    for (const [id, { review }] of Object.entries(this.sessionOriginalReviews)) {
+      if (review.retryStorage === 'interrupted' || (!includeEarlier && review.retryStorage === 'restored')) continue;
+      delete this.sessionOriginalReviews[id];
+    }
   }
   async retryOriginal(id: string): Promise<void> {
     if (this.running || this.originalReviewBusy) return;
     this.originalRetryRevision++;
     this.originalReviewBusy = true;
+    this.checkingOriginalRetries = false;
+    const saved = this.sessionOriginalReviews[id]?.review.retryStorage;
     try {
       await this.perform(async () => {
         const updated = await window.desktop.retryOriginal(id);
         this.originalReviews = this.originalReviews.map((entry) => entry.id === id ? updated : entry);
         if (this.sessionOriginalReviews[id]) this.sessionOriginalReviews[id] = { review: updated, canMove: false };
-        this.applyOriginalLocation(updated);
+        this.applyOriginalLocation(updated, 'retry');
       });
     } finally {
       this.originalRetryRevision++;
       this.originalReviewBusy = false;
+      if (saved) await this.refreshOriginalRetries();
     }
   }
   async refreshOriginalRetries(): Promise<void> {
-    if (!window.desktop.listRetryOriginals || this.originalReviewBusy) return;
+    if (!window.desktop?.listRetryOriginals || this.originalReviewBusy || this.running) return;
+    this.checkingOriginalRetries = true;
     const session = this.sessionOriginalReviews;
     const revision = ++this.originalRetryRevision;
     try {
       const entries = await window.desktop.listRetryOriginals();
       if (this.running || this.originalReviewBusy || this.sessionOriginalReviews !== session || this.originalRetryRevision !== revision) return;
+      const returned = new Set(entries.map((entry) => entry.id));
+      for (const { review } of Object.values(session)) {
+        if (review.retryStorage && !returned.has(review.id)) delete session[review.id];
+      }
       for (const entry of entries) {
-        const previous = this.sessionOriginalReviews[entry.id]?.review;
-        const review = previous?.retryAction
-          ? { ...entry, message: previous.message }
-          : previous?.status === 'blocked' || previous?.status === 'failed'
-            ? { ...entry, message: `${previous.message} ${entry.message}` }
-            : entry;
-        this.sessionOriginalReviews[review.id] = { review, canMove: false };
-        const result = this.results[review.fileId];
-        if (result) this.results[review.fileId] = { ...result, original: review };
+        const current = entry.retryStorage !== 'restored' && entry.retryStorage !== 'interrupted';
+        const previous = current ? session[entry.fileId]?.review : undefined;
+        const merge = previous && !previous.retryStorage && !previous.retryAction &&
+          previous.sourcePath === entry.sourcePath && previous.outputPath === entry.outputPath;
+        const review = merge ? { ...entry, message: `${previous.message} ${entry.message}` } : entry;
+        if (merge && entry.fileId !== entry.id) delete session[entry.fileId];
+        session[entry.id] = { review, canMove: false };
+        const result = this.results[entry.fileId];
+        if (current && result && matchesOriginalPublication(result, review))
+          this.results[entry.fileId] = { ...result, original: review };
       }
       if (entries.length) this.originalReviewOpen = true;
     } catch (error) {
       this.addLog('warning', `Could not load original action retries: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      if (this.originalRetryRevision === revision) this.checkingOriginalRetries = false;
     }
   }
   async reviewOriginal(
@@ -727,21 +761,20 @@ export class AppController {
       await this.refreshOriginalRetries();
     }
   }
-  private applyOriginalLocation(review: OriginalReview): void {
-    const updated = (result: ConversionResult): ConversionResult =>
-      result.original?.id === review.id ? { ...result, original: review } : result;
-    this.previousResults = this.previousResults.map(updated);
+  private applyOriginalLocation(review: OriginalReview, mode: 'review' | 'retry' = 'review'): void {
+    // Journal/manual review IDs describe original-file actions, while retries
+    // must target the exact publication even when a catalog ID has been reused.
+    const updated = (result: ConversionResult, fileId?: string): ConversionResult =>
+      (mode === 'retry' ? matchesOriginalPublication(result, review)
+        : fileId === review.fileId || result.original?.id === review.id)
+        ? { ...result, original: review } : result;
+    this.previousResults = this.previousResults.map((result) => updated(result));
     this.archivedQueues = this.archivedQueues.map((archive) => ({
       ...archive,
-      results: archive.results?.map(updated)
+      results: archive.results?.map((result) => updated(result))
     }));
     this.results = Object.fromEntries(
-      Object.entries(this.results).map(([id, result]) => [
-        id,
-        id === review.fileId || result.original?.id === review.id
-          ? { ...result, original: review }
-          : result
-      ])
+      Object.entries(this.results).map(([id, result]) => [id, updated(result, id)])
     );
     const matches = (file: InputFile): boolean =>
       file.id === review.fileId || file.path.toLowerCase() === review.sourcePath.toLowerCase();
@@ -973,6 +1006,7 @@ export class AppController {
       this.cancelling = false;
       this.paused = false;
       this.holdUnverifiedSessionFiles();
+      void this.refreshOriginalRetries();
       this.error = 'The previous conversion stopped unexpectedly. Review recovery information before retrying unresolved files.';
     }
     if (event.type === 'finished') {

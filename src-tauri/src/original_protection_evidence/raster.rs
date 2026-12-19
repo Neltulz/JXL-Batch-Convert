@@ -14,6 +14,11 @@ use std::{
 pub(crate) struct PendingRaster(Box<CommitReceipt>);
 
 impl PendingRaster {
+    #[cfg(windows)]
+    pub(crate) fn publication_id(&self) -> Option<&str> {
+        crate::original_retry_store::id(&self.0).ok()
+    }
+
     pub(crate) fn new(receipt: CommitReceipt) -> Self {
         Self(Box::new(receipt))
     }
@@ -43,7 +48,7 @@ impl AutomaticReceipt {
         }
         Ok(Self {
             commit: *slot.take().unwrap().0,
-            kind: VerifiedKind::Raster,
+            kind: VerifiedKind::Raster { allow_assumed },
         })
     }
 }
@@ -235,7 +240,7 @@ fn check_tiff_tags(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn verify(
+pub(super) fn verify(
     commit: &CommitReceipt,
     decoder: &Path,
     inspector: &Path,

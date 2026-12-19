@@ -242,6 +242,7 @@ pub(crate) fn move_from_receipt_observed(
             return Err(io::Error::last_os_error());
         }
     }
+    receipt.mutation_possible.store(true, std::sync::atomic::Ordering::Release);
     observe(MovePoint::AfterRename).map_err(|e| {
         io::Error::new(
             e.kind(),

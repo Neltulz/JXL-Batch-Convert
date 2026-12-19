@@ -223,7 +223,7 @@ impl MoveRuntime {
         .await
     }
     /// Private permanent delete. The approval must be for Delete and is never
-    /// resumed from a journal; no IPC entry point calls this method.
+    /// resumed automatically. Confirmed retries must supply fresh eligibility.
     pub async fn delete_original(
         &self,
         file_id: &str,

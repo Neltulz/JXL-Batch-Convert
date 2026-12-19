@@ -226,7 +226,12 @@ pub fn run_post_conversion(
     for job in jobs {
         let file_id = job.file_id.clone();
         let id = uuid::Uuid::new_v4().to_string();
-        if let Err(error) = record(&journal, journal_root, &id, "pending", &job) {
+        let intent = if job.delete { crate::original_action_retry::RetryIntent::Delete } else {
+            crate::original_action_retry::RetryIntent::Move { destination: job.destination.clone(), prepare_subfolder: true }
+        };
+        if let Err(error) = record(&journal, journal_root, &id, "pending", &job).and_then(|_| {
+            crate::original_retry_store::plan(&file_id, job.receipt.commit(), Some(job.receipt.verification()), &intent, job.keep_if_not_smaller)
+        }) {
             if !cancel.load(std::sync::atomic::Ordering::Acquire) {
                 job.retain_for_retry(coordinator)?;
             }
@@ -252,6 +257,10 @@ pub fn run_post_conversion(
                 Ok(_guards) => tauri::async_runtime::block_on(job.run(runtime, cancel, notice)),
             }
         };
+        if !matches!(&outcome, Outcome::Review(_)) {
+            // A failed completion sync leaves the plan visible for manual review.
+            let _ = crate::original_retry_store::close_plan(receipt);
+        }
         let retry = matches!(&outcome, Outcome::Review(_)) && !cancel.load(std::sync::atomic::Ordering::Acquire);
         let phase = match &outcome {
             Outcome::Moved => "moved",

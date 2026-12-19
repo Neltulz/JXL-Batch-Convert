@@ -20,7 +20,7 @@ fn fixture(
     verified: bool,
 ) -> (PathBuf, Arc<DropState>, String, MoveRuntime, RetryEntry) {
     let root = std::env::temp_dir().join(format!("jxl-action-retry-{}", uuid::Uuid::new_v4()));
-    fs::create_dir(&root).unwrap();
+    assert!(crate::recovered_registry::prepare_new_profile(&root).unwrap());
     let source = root.join("source.png");
     fs::write(&source, b"original source pixels").unwrap();
     let cancel = AtomicBool::new(false);
@@ -57,6 +57,7 @@ fn fixture(
         RetryReceipt::Published(receipt)
     };
     let entry = RetryEntry {
+        durable: false,
         receipt,
         intent: intent(&root),
         keep_if_not_smaller: false,
@@ -297,7 +298,7 @@ fn all_retry_actions_refuse_changed_source_or_published_output_and_cancellation(
 }
 
 #[test]
-fn retry_registry_is_session_only_bounded_by_id_and_cleared_by_new_batch() {
+fn retry_registry_clears_session_handles_while_saved_evidence_survives() {
     let (root, _, id, _, entry) = fixture(
         |root| RetryIntent::Move {
             destination: root.join("moved.png"),
@@ -315,6 +316,10 @@ fn retry_registry_is_session_only_bounded_by_id_and_cleared_by_new_batch() {
     registry.clear().unwrap();
     assert!(registry.get_retry(&id).is_err());
     assert!(registry.finish_retry(&id, &pending).is_err());
+    let saved = crate::original_retry_store::list(&root.join("journal"), &root.join("djxl.exe"), &registry).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].retry_storage,Some("restored"));
+    assert!(saved[0].keep_if_not_smaller);
     assert!(root.join("output.jxl").is_file());
     fs::remove_dir_all(root).unwrap();
 }
@@ -457,3 +462,6 @@ fn recycle_retry_completes_with_bundled_native_helper_after_spawn_failure() {
         fs::remove_dir_all(root).unwrap();
     });
 }
+
+#[path = "original_retry_restart_tests.rs"]
+mod restart;

@@ -281,6 +281,10 @@ impl BatchAdapter {
             session: Arc::new(Mutex::new(RendererSession::default())),
         }
     }
+    #[cfg(windows)]
+    pub(crate) fn retry_decoder(&self) -> PathBuf {
+        self.paths.decoder.clone()
+    }
     /// Private action coordination shares this exact batch gate and catalog.
     #[cfg(windows)]
     pub(crate) fn move_dependencies(&self) -> (Arc<BatchCoordinator>, Arc<DropState>, PathBuf) {

@@ -290,6 +290,8 @@ pub struct RecoveryReview {
 
 #[derive(Debug)]
 pub struct CommitReceipt {
+    #[cfg(windows)]
+    pub(crate) mutation_possible: AtomicBool,
     pub intent_path: PathBuf,
     pub completion_path: PathBuf,
     pub destination: PathBuf,
@@ -667,6 +669,25 @@ impl JxrSdrReceipt {
     }
 }
 impl CommitReceipt {
+    /// Only authenticated failure evidence may bind a publication back to a retry.
+    #[cfg(windows)]
+    pub(crate) fn for_retry(proof: &crate::original_retry_store::Authenticated, journal: &Path) -> io::Result<Self> {
+        let intent_path = record_path(journal, proof.id(), "intent");
+        let review = review_intent(&intent_path)?;
+        let intent = review.intent;
+        let completion_path = record_path(journal, &intent.id, "committed");
+        let marker: CompletionMarker = read_record(&journal_io::LockedDirectory::open(journal)?, &completion_path)?;
+        if !review.completion_marker_present || review.collision_marker_present
+            || marker.id != intent.id || marker.version != 1 || marker.source_identity != intent.source_identity
+            || !same_verified_output(&marker.output_identity, &intent.stage_identity)
+            || !proof.matches(&intent, &marker.output_identity) {
+            return Err(invalid("Published conversion evidence changed"));
+        }
+        Ok(Self { intent_path, completion_path, destination: intent.destination, source_path: intent.source,
+            source_identity: intent.source_identity, stage_identity: intent.stage_identity,
+            output_identity: marker.output_identity, mutation_possible: AtomicBool::new(false) })
+    }
+
     pub(crate) fn archive_evidence(&self) -> ArchiveEvidence {
         ArchiveEvidence::from_commit(self)
     }
@@ -1414,6 +1435,8 @@ fn commit_parts_with_retry<F: FnMut(CommitPoint) -> io::Result<()>>(
             )
         })?;
         Ok(CommitReceipt {
+            #[cfg(windows)]
+            mutation_possible: AtomicBool::new(false),
             intent_path: intent_path.clone(),
             completion_path,
             destination: destination.clone(),

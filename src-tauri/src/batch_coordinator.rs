@@ -581,9 +581,24 @@ impl BatchCoordinator {
                     )?;
                     for (index, receipt) in protected_moves {
                         let retry_destination = context.policy.protected_destination(receipt.source_path());
-                        let result = tauri::async_runtime::block_on(context.runtime.move_protected(
-                            &request.ids[index], &receipt, &context.policy, cancel, &notices,
-                        ));
+                        let result = retry_destination.as_ref()
+                            .map_err(|e| io::Error::other(e.to_string()))
+                            .and_then(|destination| {
+                                let intent = crate::original_action_retry::RetryIntent::Move {
+                                    destination: destination.clone(),
+                                    prepare_subfolder: true,
+                                };
+                                crate::original_retry_store::plan(
+                                    &request.ids[index], &receipt, None, &intent,
+                                    context.policy.keep_if_not_smaller,
+                                )?;
+                                tauri::async_runtime::block_on(context.runtime.move_protected(
+                                    &request.ids[index], &receipt, &context.policy, cancel, &notices,
+                                ))
+                            });
+                        if result.is_ok() {
+                            let _ = crate::original_retry_store::close_plan(&receipt);
+                        }
                         let (status, message, destination) = match result {
                             Ok(Some(path)) => ("moved", "Protected original moved.".to_owned(), Some(path)),
                             Ok(None) => ("kept", "Protected original retained by size policy.".to_owned(), None),
@@ -599,15 +614,25 @@ impl BatchCoordinator {
                         emit(ProgressKind::OriginalAction { index, status, message, destination, can_move: false });
                     }
                     for (index, verified) in recycle {
-                        let result = tauri::async_runtime::block_on(context.runtime.recycle_verified(
-                            &request.ids[index], &verified, &request.decoder, context.policy.keep_if_not_smaller, cancel, &notices,
-                        ));
+                        let intent = crate::original_action_retry::RetryIntent::Recycle {
+                            decoder: request.decoder.clone(),
+                        };
+                        let result = crate::original_retry_store::plan(
+                            &request.ids[index], verified.commit(), Some(verified.verification()),
+                            &intent, context.policy.keep_if_not_smaller,
+                        ).and_then(|_| tauri::async_runtime::block_on(context.runtime.recycle_verified(
+                            &request.ids[index], &verified, &request.decoder,
+                            context.policy.keep_if_not_smaller, cancel, &notices,
+                        )));
+                        if result.is_ok() {
+                            let _ = crate::original_retry_store::close_plan(verified.commit());
+                        }
                         let (status, message, destination) = match result {
                             Ok(Some(stage)) => ("recycled", "Windows reported recycling the original. Restore returns it to the staging location.".into(), Some(stage)),
                             Ok(None) => ("kept", "Original retained by size policy.".to_owned(), None),
                             Err(error) => {
                                 if !cancel.load(Ordering::Acquire) {
-                                    receipts.insert_retry(request.ids[index].clone(), crate::original_action_retry::RetryReceipt::Verified(verified), crate::original_action_retry::RetryIntent::Recycle { decoder: request.decoder.clone() }, context.policy.keep_if_not_smaller)?;
+                                    receipts.insert_retry(request.ids[index].clone(), crate::original_action_retry::RetryReceipt::Verified(verified), intent, context.policy.keep_if_not_smaller)?;
                                 }
                                 ("review", format!("Recycle requires review. Check staging records and the Recycle Bin: {error}"), None)
                             },
@@ -1602,6 +1627,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(checkpoint.settings["originalAction"], "move");
+        assert!(checkpoint.results.values().all(|result| {
+            result["publicationId"].as_str().is_some_and(|id|
+                root.join("journal").join(format!("{id}.committed.json")).is_file())
+        }));
         assert!(
             crate::original_auto_move::review_deferred(&root.join("journal"))
                 .unwrap()

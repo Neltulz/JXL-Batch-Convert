@@ -88,7 +88,12 @@ impl ReceiptRegistry {
         intent: crate::original_action_retry::RetryIntent,
         keep_if_not_smaller: bool,
     ) -> io::Result<()> {
-        let entry = crate::original_action_retry::RetryEntry {
+        if receipt.commit().mutation_possible.load(std::sync::atomic::Ordering::Acquire) {
+            // The transaction or helper may already have moved or removed it.
+            return Ok(());
+        }
+        let mut entry = crate::original_action_retry::RetryEntry {
+            durable: false,
             receipt,
             intent,
             keep_if_not_smaller,
@@ -104,6 +109,7 @@ impl ReceiptRegistry {
         if entries.len() >= 10_000 || entries.contains_key(&id) {
             return Err(io::Error::other("Retry receipt capacity or duplicate ID"));
         }
+        entry.durable = crate::original_retry_store::save(&id, &entry).is_ok();
         entries.insert(id, Arc::new(entry));
         Ok(())
     }

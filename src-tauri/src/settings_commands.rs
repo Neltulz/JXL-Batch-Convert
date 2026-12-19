@@ -313,6 +313,8 @@ fn inventory_recovery(directory: &Path) -> io::Result<RecoveryInventory> {
     let locked = crate::output_commit::journal_io::LockedDirectory::open(directory)?;
     let entries = std::fs::read_dir(directory)?;
     let mut inventory = RecoveryInventory::default();
+    #[cfg(windows)]
+    let outcomes = crate::original_retry_store::Outcomes::open(&directory.join("batch-journal"));
     let mut reviews_seen = HashSet::new();
     let mut archive_bytes = 0usize;
     for entry in entries {
@@ -343,7 +345,10 @@ fn inventory_recovery(directory: &Path) -> io::Result<RecoveryInventory> {
             }
             for (id, result) in &checkpoint.results {
                 let result = reviewed_result(result)?;
+                // Keep dismissal keys stable when the displayed action changes.
                 let key = crate::history_visibility::result_key(id, &result)?;
+                #[cfg(windows)]
+                let result = outcomes.reconcile(id, checkpoint.identities.get(id), result);
                 inventory.previous_results.push((key, result));
             }
             inventory.counts = Some(
@@ -383,8 +388,13 @@ fn inventory_recovery(directory: &Path) -> io::Result<RecoveryInventory> {
                 serde_json::to_value(&assessment.entries).map_err(|_| invalid_recovery())?;
             let results = checkpoint
                 .results
-                .values()
-                .map(reviewed_result)
+                .iter()
+                .map(|(_file_id, result)| {
+                    let result = reviewed_result(result)?;
+                    #[cfg(windows)]
+                    let result = outcomes.reconcile(_file_id, checkpoint.identities.get(_file_id), result);
+                    Ok(result)
+                })
                 .collect::<io::Result<Vec<_>>>()?;
             inventory.archived_queues.push(json!({"id":id,"path":entry.path(),"files":files,"results":results,"recoveryEntries":entries}));
         } else if name == "batch-journal" || name == "batch-scratch" {
@@ -568,7 +578,7 @@ mod provenance_inventory_test {
     }
 }
 
-fn build_bootstrap(
+pub(crate) fn build_bootstrap(
     service: &SettingsService,
     version: &str,
     maximized: bool,
@@ -1166,6 +1176,7 @@ fn hide_original_reviews(directory: &Path, ids: Vec<String>) -> Result<(), Strin
         .map(|id| {
             keys.get(&id)
                 .cloned()
+                .or_else(|| crate::original_retry_store::interruption_key(&directory.join("batch-journal"), &id).ok())
                 .ok_or("Original review is unavailable. Refresh recovery history.")
         })
         .collect::<Result<Vec<_>, _>>()?;

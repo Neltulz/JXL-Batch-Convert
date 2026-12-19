@@ -260,10 +260,11 @@ pub(crate) struct AutomaticReceipt {
     commit: CommitReceipt,
     kind: VerifiedKind,
 }
-enum VerifiedKind {
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) enum VerifiedKind {
     Jpeg,
-    Png,
-    Raster,
+    Png { allow_assumed: bool },
+    Raster { allow_assumed: bool },
 }
 impl From<crate::jpeg_batch::JpegReceipt> for AutomaticReceipt {
     fn from(value: crate::jpeg_batch::JpegReceipt) -> Self {
@@ -274,6 +275,54 @@ impl From<crate::jpeg_batch::JpegReceipt> for AutomaticReceipt {
     }
 }
 impl AutomaticReceipt {
+    pub(crate) fn verification(&self) -> VerifiedKind {
+        self.kind
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn for_retry(
+        commit: CommitReceipt,
+        proof: &crate::original_retry_store::Authenticated,
+        decoder: &std::path::Path,
+        cancel: &AtomicBool,
+    ) -> io::Result<Self> {
+        let kind = proof.verification()
+            .ok_or_else(|| io::Error::other("Missing preservation verification"))?;
+        let receipt = Self { commit, kind };
+        receipt.recheck_preservation(decoder, cancel)?;
+        Ok(receipt)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn recheck_preservation(
+        &self,
+        decoder: &std::path::Path,
+        cancel: &AtomicBool,
+    ) -> io::Result<()> {
+        let commit = self.commit();
+        let inspector = decoder.with_file_name("jxlinfo.exe");
+        match self.kind {
+            VerifiedKind::Png { allow_assumed } => {
+                verify_png(commit, decoder, &inspector, allow_assumed, cancel)
+            }
+            VerifiedKind::Raster { allow_assumed } => {
+                raster::verify(commit, decoder, &inspector, allow_assumed, cancel)
+            }
+            VerifiedKind::Jpeg => {
+                let (pins, _) = assess_content(commit, false, cancel)?;
+                if !crate::jpeg_reconstruction::verify(
+                    &commit.destination,
+                    decoder,
+                    commit.source_identity(),
+                    cancel,
+                    std::time::Duration::from_secs(60),
+                )? {
+                    return Err(io::Error::other("JPEG reconstruction is not byte-exact"));
+                }
+                pins.revalidate(cancel)
+            }
+        }
+    }
     pub fn commit(&self) -> &CommitReceipt {
         &self.commit
     }
@@ -281,11 +330,11 @@ impl AutomaticReceipt {
         self.commit
     }
     pub fn is_png(&self) -> bool {
-        matches!(self.kind, VerifiedKind::Png)
+        matches!(self.kind, VerifiedKind::Png { .. })
     }
 
     pub fn is_raster(&self) -> bool {
-        matches!(self.kind, VerifiedKind::Raster)
+        matches!(self.kind, VerifiedKind::Raster { .. })
     }
 
     pub fn png(
@@ -298,7 +347,7 @@ impl AutomaticReceipt {
         if verify_png(&commit, decoder, inspector, allow_assumed, cancel).is_ok() {
             Ok(Self {
                 commit,
-                kind: VerifiedKind::Png,
+                kind: VerifiedKind::Png { allow_assumed },
             })
         } else {
             Err(commit)

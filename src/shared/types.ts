@@ -213,6 +213,7 @@ export interface BatchSummary {
 }
 export interface OriginalReview {
   id: string;
+  publicationId?: string;
   fileId: string;
   sourcePath: string;
   outputPath: string;
@@ -222,6 +223,8 @@ export interface OriginalReview {
   reasons: string[];
   message: string;
   retryAction?: 'move' | 'recycle' | 'delete';
+  retryStorage?: 'session' | 'saved' | 'restored' | 'interrupted';
+  keepIfNotSmaller?: boolean;
 }
 export interface OriginalActionResult {
   type: 'original-action-result';
@@ -238,6 +241,7 @@ export interface AuthorizedDrop {
   position: { x: number; y: number };
 }
 export interface ConversionResult {
+  publicationId?: string;
   name: string;
   status: string;
   message?: string;

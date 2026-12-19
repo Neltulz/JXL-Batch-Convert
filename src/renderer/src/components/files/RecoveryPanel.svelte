@@ -4,6 +4,7 @@
   import Disclosure from '../ui/layout/Disclosure.svelte';
   import RecoveryEntries from './RecoveryEntries.svelte';
   import RecycleRecovery from './RecycleRecovery.svelte';
+  import OriginalReview from '../OriginalReview.svelte';
   import SavedResults from './SavedResults.svelte';
 
   let { model }: { model: AppController } = $props();
@@ -13,7 +14,8 @@
 </script>
 
 <section aria-label="Batch recovery and history">
-  {#if !model.recoverableQueue && !model.recoveryEntries.length && !model.previousResults.length && !model.archivedQueues.length && !model.recycleReviews?.length}
+  <OriginalReview {model} recovery />
+  {#if !model.checkingOriginalRetries && !Object.keys(model.sessionOriginalReviews ?? {}).length && !model.originalReviews?.length && !model.recoverableQueue && !model.recoveryEntries.length && !model.previousResults.length && !model.archivedQueues.length && !model.recycleReviews?.length}
     <p class="hint">No previous batches to review.</p>
   {/if}
   {#if model.info.recoveryRegistryState === 'not-initialized'}

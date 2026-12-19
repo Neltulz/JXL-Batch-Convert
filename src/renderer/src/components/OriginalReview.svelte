@@ -2,14 +2,34 @@
   import type { AppController } from '../lib/controller.svelte';
   import { Button } from './ui/controls';
   import ConfirmDialog from './ui/overlays/ConfirmDialog.svelte';
-  let { model }: { model: AppController } = $props();
+  let { model, recovery = false }: { model: AppController; recovery?: boolean } = $props();
   let selected = $state<{ id: string; path: string }>();
+  const active = $derived(Object.values(model.sessionOriginalReviews ?? {}));
+  const activeIds = $derived(new Set(active.map(({ review }) => review.id)));
+  const savedPairs = $derived(new Set(active.filter(({ review }) => review.retryStorage)
+    .map(({ review }) => JSON.stringify([review.fileId, review.sourcePath, review.outputPath]))));
+  const storageLabels = {
+    interrupted: 'Interrupted · Review only',
+    restored: 'Saved from an earlier batch or session',
+    saved: 'Current batch · Saved for later',
+    session: 'Current batch only · Could not save for later'
+  };
   const reviews = $derived([
-    ...Object.values(model.sessionOriginalReviews).map((entry) => ({ ...entry, session: true })),
-    ...model.originalReviews.map((review) => ({ review, canMove: false, session: false }))
+    ...active.filter(({ review }) => recovery || (review.retryStorage !== 'restored' && review.retryStorage !== 'interrupted'))
+      .map((entry) => ({ ...entry, session: true })),
+    ...(model.originalReviews ?? []).filter((review) => !activeIds.has(review.id) &&
+      !savedPairs.has(JSON.stringify([review.fileId, review.sourcePath, review.outputPath])))
+      .map((review) => ({ review, canMove: false, session: false }))
   ]);
 </script>
 
+{#if recovery && !model.running}
+  <Button disabled={model.checkingOriginalRetries || model.originalReviewBusy}
+    tooltip="Recheck saved actions and show temporarily hidden retries. This does not change any files."
+    onclick={() => model.refreshOriginalRetries()}>
+    {model.checkingOriginalRetries ? 'Checking original files…' : 'Refresh original actions'}
+  </Button>
+{/if}
 {#if !model.running && reviews.length && !model.originalReviewOpen}
   <Button onclick={() => (model.originalReviewOpen = true)}>
     Open original file review ({reviews.length})
@@ -23,28 +43,32 @@
         <Button
           disabled={model.originalReviewBusy}
           tooltip="Hide these review entries and keep all files and recovery records."
-          onclick={() => model.dismissAllOriginalReviews()}
+          onclick={() => model.dismissAllOriginalReviews(recovery)}
         >Dismiss all</Button>
         <Button onclick={() => (model.originalReviewOpen = false)}>Close review</Button>
       </div>
     </div>
     <p class="hint">
-      Retry failed actions from this session without reconverting. Each retry checks the original and published JXL again and keeps the original action and destination. Retries are available until the next batch or app restart. Restarted or uncertain actions require recovery review.
+      Retry failed actions without reconverting. You’ll confirm the original action and destination before both files are checked again. Saved actions remain in Recovery across batches and restarts. Uncertain actions require review.
     </p>
     {#each reviews as { review: entry, canMove, session } (`${session}:${entry.id}`)}
       <article>
         <div class="review-entry-heading">
-          <strong>{entry.status}: {entry.sourcePath}</strong>
+          <strong>{entry.status}: {entry.sourcePath || 'Saved action unavailable'}</strong>
           <Button
             disabled={model.originalReviewBusy}
             tooltip="Hide this review entry and keep its files and recovery record."
-            onclick={() => session ? model.dismissSessionOriginalReview(entry.id) : model.dismissOriginalReviews([entry.id])}
-          >Dismiss</Button>
+            onclick={() => session && entry.retryStorage !== 'interrupted' ? model.dismissSessionOriginalReview(entry.id) : model.dismissOriginalReviews([entry.id])}
+          >{entry.retryStorage && entry.retryStorage !== 'interrupted' ? 'Hide until refresh' : 'Dismiss'}</Button>
         </div>
+        {#if entry.retryStorage}
+          <p class="hint">{storageLabels[entry.retryStorage]}</p>
+          {#if entry.keepIfNotSmaller}<p>Keep the original unless the JXL is smaller.</p>{/if}
+        {/if}
         <p>{entry.message}</p>
-        {#if entry.destinationPath}<p>{entry.status === 'archived' ? 'Archive' : 'Preserved location'}: {entry.destinationPath}</p>{/if}
+        {#if entry.destinationPath}<p>{entry.status === 'archived' ? 'Archive' : entry.retryStorage ? 'Move destination' : 'Preserved location'}: {entry.destinationPath}</p>{/if}
         {#if entry.stagingPath}<p>Recycle staging: {entry.stagingPath}</p>{/if}
-        <p>Output: {entry.outputPath}</p>
+        {#if entry.outputPath}<p>Output: {entry.outputPath}</p>{/if}
         {#if session && entry.retryAction}
           <Button
             disabled={model.originalReviewBusy}

@@ -349,6 +349,24 @@ pub enum MixedReceipt {
     IffRgba16(Option<crate::output_commit::IffRgba16Receipt>),
 }
 impl MixedReceipt {
+    /// Correlate saved results with one publication, even if another batch uses
+    /// the same catalog ID and destination. This identifier grants no authority.
+    #[cfg(windows)]
+    fn publication_id(&self) -> Option<&str> {
+        match self {
+            Self::PixelLosslessComparison(inner) => inner.publication_id(),
+            Self::Jpeg(value) => crate::original_retry_store::id(value.commit()).ok(),
+            Self::Png(Some(v)) | Self::PngLosslessComparison(Some(v)) | Self::Raster(Some(v))
+            | Self::Exr(Some(v)) | Self::Iff(Some(v)) => crate::original_retry_store::id(v).ok(),
+            Self::Webp(Some(v)) => v.pending.as_ref()?.publication_id(),
+            Self::Tga(Some(v)) => v.pending.as_ref()?.publication_id(),
+            Self::BmpPixel(Some(v)) => v.pending.as_ref()?.publication_id(),
+            Self::Gif(Some(v)) => v.pending.as_ref()?.publication_id(),
+            Self::Tiff(Some(v)) => v.pending.as_ref()?.publication_id(),
+            _ => None,
+        }
+    }
+
     fn verified_sizes(&self) -> Option<(u64, u64)> {
         let receipt = match self {
             Self::Skipped => None,
@@ -427,6 +445,10 @@ fn record_outcome_retention(
     match outcome {
         Outcome::Success { value, mut record } => {
             record_retention(&mut record, enabled, value.verified_sizes());
+            #[cfg(windows)]
+            if let (Some(object), Some(id)) = (record.as_object_mut(), value.publication_id()) {
+                object.insert("publicationId".into(), id.into());
+            }
             if auto_move && matches!(&value, MixedReceipt::Jpeg(_)
                 | MixedReceipt::Png(Some(_)) | MixedReceipt::PngLosslessComparison(Some(_))) {
                 if let Some(object) = record.as_object_mut() {

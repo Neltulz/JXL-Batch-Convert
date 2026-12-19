@@ -133,6 +133,7 @@ fn start(helper: &Path, receipt: &CommitReceipt, stage: &Path) -> io::Result<Gua
         .stderr(Stdio::null())
         .creation_flags(0x0800_0000 | 0x0000_0004)
         .spawn()?;
+    receipt.mutation_possible.store(true, std::sync::atomic::Ordering::Release);
     if let Err(e) = job.assign_and_resume(&child) {
         let _ = child.kill();
         let _ = child.wait();

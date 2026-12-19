@@ -380,7 +380,12 @@ impl DropState {
             .cloned()
             .ok_or_else(|| "File is not in the authorized catalog.".to_owned())
     }
-    /// Restore a session retry's invalidated source without creating recovery
+    #[cfg(windows)]
+    pub(crate) fn retry_catalog_id(&self, path: &Path, fallback: &str) -> Result<String, String> {
+        let catalog = self.catalog.lock().map_err(|_| "File catalog unavailable.")?;
+        Ok(catalog.ids.get(&catalog_key(path)).cloned().unwrap_or_else(|| fallback.to_owned()))
+    }
+    /// Restore a retry's missing catalog entry without creating recovery
     /// history. Existing recovery restrictions for the physical file survive.
     #[cfg(windows)]
     pub(crate) fn restore_retry_original(

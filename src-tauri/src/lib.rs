@@ -237,6 +237,10 @@ mod original_review_receipts;
 #[allow(dead_code)]
 mod original_action_retry;
 #[cfg(windows)]
+mod original_retry_store;
+#[cfg(windows)]
+mod original_retry_service;
+#[cfg(windows)]
 #[allow(dead_code)]
 mod original_retry_commands;
 #[allow(dead_code)]

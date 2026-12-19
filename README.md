@@ -20,6 +20,12 @@ The current version is a **prototype**. Some image formats, unusual files, and s
 
 **Originals are kept by default.** Moving, recycling, and deleting originals are available only when the app can verify that it is safe to do so. Files with unsupported or uncertain content are kept or handled according to your protected-original settings. Recycled files are first placed in a staging folder; restoring one from the Recycle Bin returns it there.
 
+### Retry an original file action
+
+Open **Recovery** to review failed moves, recycling, or deletions. Saved actions survive later batches and restarts under the same Windows account. Select **Retry original…** and confirm the action. The app checks both files again and keeps the original destination and size rule without reconverting. A move never overwrites an existing file.
+
+If a file is missing or changed, check its location and choose **Refresh original actions**. Interrupted actions may have already completed. Check the listed paths and any recycle staging records before dismissing them. Older records without verification evidence remain review-only.
+
 ## Installation
 
 The Windows prototype installer is created in the `installers` folder when you build the app. A public download will appear on the project's GitHub releases page when one is published.

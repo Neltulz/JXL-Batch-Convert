@@ -1,4 +1,4 @@
-//! Session-only retry capabilities. Journals and renderer paths never create one.
+//! Original action retry. Only session receipts or authenticated failures can enter.
 //! Failed attempts retain the original policy; every attempt obtains fresh pins.
 use crate::{
     original_move_coordinator::{MoveNotice, MoveRuntime},
@@ -47,6 +47,7 @@ impl RetryIntent {
     }
 }
 pub struct RetryEntry {
+    pub durable: bool,
     pub receipt: RetryReceipt,
     pub intent: RetryIntent,
     pub keep_if_not_smaller: bool,
@@ -55,6 +56,8 @@ pub struct RetryEntry {
 #[serde(rename_all = "camelCase")]
 pub struct RetryReview {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publication_id: Option<String>,
     pub file_id: String,
     pub source_path: PathBuf,
     pub output_path: PathBuf,
@@ -66,14 +69,66 @@ pub struct RetryReview {
     pub reasons: Vec<String>,
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_storage: Option<&'static str>,
+    pub keep_if_not_smaller: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_action: Option<&'static str>,
 }
 
 #[cfg(test)]
 #[path = "original_action_retry_tests.rs"]
 mod tests;
+impl RetryReview {
+    pub fn unavailable(id: &str) -> Self {
+        let message = "Saved original action could not be verified. Inspect recovery records. No action is available.";
+        Self {
+            id: id.into(),
+            publication_id: None,
+            file_id: String::new(),
+            source_path: PathBuf::new(),
+            output_path: PathBuf::new(),
+            destination_path: None,
+            staging_path: None,
+            status: "blocked",
+            reasons: vec![],
+            message: message.into(),
+            retry_storage: Some("restored"),
+            keep_if_not_smaller: false,
+            retry_action: None,
+        }
+    }
+}
 impl RetryEntry {
-    /// A session capability may repair a catalog entry invalidated by a failed
+    fn pin_files(
+        &self,
+        cancel: &AtomicBool,
+    ) -> io::Result<crate::original_eligibility::Eligibility> {
+        let receipt = self.receipt.commit();
+        let parent = receipt
+            .source_path()
+            .parent()
+            .ok_or_else(|| io::Error::other("Source folder unavailable"))?;
+        crate::original_eligibility::assess_protected_move(
+            receipt,
+            parent,
+            self.keep_if_not_smaller,
+            cancel,
+        )?
+        .ok_or_else(|| io::Error::other("Original retained by size policy"))
+    }
+    pub fn check_files(&self, cancel: &AtomicBool) -> io::Result<()> {
+        self.pin_files(cancel).map(drop)
+    }
+    pub fn check_review(&self, review: &mut RetryReview, cancel: &AtomicBool) {
+        if let Err(error) = self.check_files(cancel) {
+            review.retry_action = None;
+            review.message = format!(
+                "Original {} needs review. Check the original and published JXL. {error}",
+                self.intent.action()
+            );
+        }
+    }
+    /// A verified retry may repair a catalog entry invalidated by a failed
     /// action, but only while the exact original and JXL still pass fresh checks.
     /// A staged/missing/replaced source never passes this path.
     pub fn restore_catalog(
@@ -90,33 +145,47 @@ impl RetryEntry {
                 Err(io::Error::other("Original source path changed"))
             };
         }
-        let parent = receipt
-            .source_path()
-            .parent()
-            .ok_or_else(|| io::Error::other("Source folder unavailable"))?;
-        let _pins = crate::original_eligibility::assess_protected_move(
-            receipt,
-            parent,
-            self.keep_if_not_smaller,
-            cancel,
-        )?
-        .ok_or_else(|| io::Error::other("Original retained by size policy"))?;
+        let _pins = self.pin_files(cancel)?;
         catalog
             .restore_retry_original(id, receipt.source_path(), receipt.source_identity(), cancel)
             .map_err(io::Error::other)
     }
     pub fn review(&self, id: &str) -> RetryReview {
         let receipt = self.receipt.commit();
+        let message = format!(
+            "The original {} failed. Retry checks the same source and published JXL again without converting.",
+            self.intent.action()
+        );
         RetryReview {
-            id: id.into(), file_id: id.into(), source_path: receipt.source_path().to_owned(),
+            id: id.into(),
+            publication_id: crate::original_retry_store::id(receipt).ok().map(str::to_owned),
+            file_id: id.into(),
+            source_path: receipt.source_path().to_owned(),
             output_path: receipt.destination.clone(),
-            destination_path: match &self.intent { RetryIntent::Move { destination, .. } => Some(destination.clone()), _ => None },
-            staging_path: None, status: "blocked", reasons: vec![],
-            message: format!("The original {} failed. Retry checks the same source and published JXL again without converting.", self.intent.action()),
+            destination_path: match &self.intent {
+                RetryIntent::Move { destination, .. } => Some(destination.clone()),
+                _ => None,
+            },
+            staging_path: None,
+            status: "blocked",
+            reasons: vec![],
+            message,
+            retry_storage: Some("session"),
+            keep_if_not_smaller: self.keep_if_not_smaller,
             retry_action: Some(self.intent.action()),
         }
     }
     pub fn validate_intent(&self) -> io::Result<()> {
+        if self
+            .receipt
+            .commit()
+            .mutation_possible
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(io::Error::other(
+                "Original action may have completed. Review recovery records.",
+            ));
+        }
         match (&self.receipt, &self.intent) {
             (RetryReceipt::Verified(_), _) | (_, RetryIntent::Move { .. }) => Ok(()),
             _ => Err(io::Error::new(
@@ -210,6 +279,7 @@ impl RetryEntry {
             }
         }
         review.retry_action = None;
+        review.retry_storage = None;
         review.message = format!(
             "Original {} completed after fresh source and JXL verification.",
             self.intent.action()

@@ -32,6 +32,10 @@ pub fn inventory(root: &Path, journal: bool) -> io::Result<Vec<Value>> {
         let name = name.to_str().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "Invalid batch artifact name")
         })?;
+        // The retry inventory validates and presents its own records.
+        if journal && name == "original-retries" && LockedDirectory::open(&path).is_ok() {
+            continue;
+        }
         let kind = if !journal {
             "Retained scratch artifact"
         } else if name.ends_with(".json") {
