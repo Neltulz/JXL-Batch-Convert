@@ -192,20 +192,7 @@ pub fn inspect_photo(path: &Path, approved_srgb: &Path) -> io::Result<PhotoEvide
         std::fs::File::open(approved_srgb)?
             .take((MAX_PROFILE + 1) as u64)
             .read_to_end(&mut approved)?;
-        // Windows' standard sRGB IEC61966-2.1 profile is also widespread in
-        // JPEGs. Identify the exact profile, not its editable description.
-        use sha2::{Digest, Sha256};
-        const WINDOWS_SRGB_SHA256: [u8; 32] = [
-            0x2b, 0x3a, 0xa1, 0x64, 0x57, 0x79, 0xa9, 0xe6, 0x34, 0x74, 0x4f, 0xaf,
-            0x9b, 0x01, 0xe9, 0x10, 0x2b, 0x0c, 0x9b, 0x88, 0xfd, 0x6d, 0xec, 0xed,
-            0x79, 0x34, 0xdf, 0x86, 0xb9, 0x49, 0xaf, 0x7e,
-        ];
-        // The ICC header's rendering intent can differ without changing the
-        // profile's color definition. Accept only the two observed intents.
-        let mut windows_candidate = profile.bytes().to_vec();
-        let known_windows_profile = windows_candidate.len() == 3144
-            && matches!(&windows_candidate[64..68], [0, 0, 0, 0] | [0, 0, 0, 1])
-            && { windows_candidate[67] = 0; Sha256::digest(&windows_candidate).as_slice() == WINDOWS_SRGB_SHA256 };
+        let known_windows_profile = crate::srgb_profile::is_windows_srgb(profile.bytes());
         windows_srgb = known_windows_profile;
         if profile.bytes() != validate(approved)?.bytes()
             && !known_windows_profile
@@ -268,7 +255,7 @@ pub fn inspect_photo(path: &Path, approved_srgb: &Path) -> io::Result<PhotoEvide
         }
         pos = end;
     }
-    if !jfif && adobe_ycbcr {
+    if !jfif && (adobe_ycbcr || exif.is_some()) {
         // The strict frame parser expects a JFIF marker. Synthesize it only in
         // the inspection buffer for an Adobe YCbCr image; the source is never changed.
         cleaned.splice(2..2, [0xff,0xe0,0x00,0x10,b'J',b'F',b'I',b'F',0,1,1,0,0,1,0,1,0,0]);

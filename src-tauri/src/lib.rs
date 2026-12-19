@@ -267,6 +267,7 @@ mod png_metadata;
 #[allow(dead_code)]
 #[allow(dead_code)]
 mod png_samples;
+mod srgb_profile;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod polled_pipe;
@@ -564,7 +565,9 @@ pub fn run() {
         #[cfg(feature = "experimental-original-review")]
         original_retry_commands::list_retry_originals,
         #[cfg(feature = "experimental-original-review")]
-        original_retry_commands::retry_original
+        original_retry_commands::retry_original,
+        #[cfg(feature = "experimental-original-review")]
+        original_retry_commands::retry_original_moves
     ]);
     #[cfg(all(
         windows,
@@ -661,6 +664,8 @@ pub fn run() {
         original_retry_commands::list_retry_originals,
         #[cfg(feature = "experimental-original-review")]
         original_retry_commands::retry_original,
+        #[cfg(feature = "experimental-original-review")]
+        original_retry_commands::retry_original_moves,
         iff_preview_commands::color_previews,
         iff_preview_commands::cancel_color_previews
     ]);

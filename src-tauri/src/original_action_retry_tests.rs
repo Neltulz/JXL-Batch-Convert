@@ -319,7 +319,7 @@ fn retry_registry_clears_session_handles_while_saved_evidence_survives() {
     let saved = crate::original_retry_store::list(&root.join("journal"), &root.join("djxl.exe"), &registry).unwrap();
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].retry_storage,Some("restored"));
-    assert!(saved[0].keep_if_not_smaller);
+    assert!(!saved[0].keep_if_not_smaller);
     assert!(root.join("output.jxl").is_file());
     fs::remove_dir_all(root).unwrap();
 }

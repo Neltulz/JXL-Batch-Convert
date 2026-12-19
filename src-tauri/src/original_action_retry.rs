@@ -111,7 +111,7 @@ impl RetryEntry {
         crate::original_eligibility::assess_protected_move(
             receipt,
             parent,
-            self.keep_if_not_smaller,
+            self.keep_if_not_smaller && !matches!(self.intent, RetryIntent::Move { .. }),
             cancel,
         )?
         .ok_or_else(|| io::Error::other("Original retained by size policy"))
@@ -171,7 +171,7 @@ impl RetryEntry {
             reasons: vec![],
             message,
             retry_storage: Some("session"),
-            keep_if_not_smaller: self.keep_if_not_smaller,
+            keep_if_not_smaller: self.keep_if_not_smaller && !matches!(self.intent, RetryIntent::Move { .. }),
             retry_action: Some(self.intent.action()),
         }
     }
@@ -213,7 +213,7 @@ impl RetryEntry {
                 let eligibility = original_eligibility::assess_protected_move(
                     receipt,
                     destination,
-                    self.keep_if_not_smaller,
+                    false,
                     cancel,
                 )?
                 .ok_or_else(|| io::Error::other("Original retained by size policy"))?;

@@ -28,6 +28,11 @@ export interface LogEntry {
   id: number;
   level: string;
   message: string;
+  moveRetryId?: string;
+  moveCandidate?: { fileId: string; sourcePath: string; outputPath: string; batch: number };
+}
+function logPathKey(path: string): string {
+  return path.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '').replace(/\//g, '\\').toLowerCase();
 }
 function matchesOriginalPublication(result: ConversionResult, review: OriginalReview): boolean {
   // A publication ID takes precedence over a legacy review ID. Catalog IDs
@@ -95,6 +100,7 @@ export class AppController {
   recoverySkippedIds = $state<string[]>([]);
   private recoveryLastIncludeInterrupted = false;
   private nextLog = 0;
+  private originalLogBatch = 0;
   private liveFilesRef?: InputFile[];
   private liveFiles = new Map<string, InputFile>();
   private saveQueue = Promise.resolve();
@@ -103,8 +109,8 @@ export class AppController {
   constructor() {
     this.settings.logPanelWidth = readLogPanelWidth(this.settings.logPanelWidth);
   }
-  private addLog(level: string, message: string): void {
-    this.logs.push({ id: this.nextLog++, level, message });
+  private addLog(level: string, message: string, extra: Partial<Pick<LogEntry, 'moveRetryId' | 'moveCandidate'>> = {}): void {
+    this.logs.push({ id: this.nextLog++, level, message, ...extra });
     // Trim in blocks: shifting a reactive array on every message is costly.
     if (this.logs.length > 1200) this.logs = this.logs.slice(-1000);
   }
@@ -520,7 +526,7 @@ export class AppController {
     if ((s.compareNearLossless || s.compareJpegTranscode) && files.some(file => (file.encodingOverrides?.distance ?? s.distance) > 0))
       this.addLog('info', `Eligible files are compared against the smallest output. Preferred lossless results may be up to ${s.compareLosslessThresholdPercent}% larger; JPEG transcode takes priority over pixel lossless.`);
     if (files.some((file) => /\.png$/i.test(file.path))) {
-      this.addLog('warning', 'PNG text and resolution metadata may not be preserved in the JXL. Protected-original settings apply.');
+      this.addLog('warning', 'PNG text, resolution, and embedded color-profile metadata may not be preserved in the JXL. Protected-original settings apply.');
     }
     try {
       await window.desktop.startBatch({
@@ -697,11 +703,45 @@ export class AppController {
         this.originalReviews = this.originalReviews.map((entry) => entry.id === id ? updated : entry);
         if (this.sessionOriginalReviews[id]) this.sessionOriginalReviews[id] = { review: updated, canMove: false };
         this.applyOriginalLocation(updated, 'retry');
+        if (updated.status === 'moved') this.addLog('info', `${updated.sourcePath}: Original moved to ${updated.destinationPath}.`);
       });
     } finally {
       this.originalRetryRevision++;
       this.originalReviewBusy = false;
       if (saved) await this.refreshOriginalRetries();
+    }
+  }
+  get moveRetryReviews(): OriginalReview[] {
+    return Object.values(this.sessionOriginalReviews).map(({ review }) => review)
+      .filter((review) => review.retryAction === 'move' && review.retryStorage !== 'interrupted');
+  }
+  async retryAllOriginalMoves(): Promise<void> {
+    if (this.running || this.originalReviewBusy || !window.desktop?.retryOriginalMoves) return;
+    const selected = this.moveRetryReviews;
+    if (!selected.length) return;
+    this.originalRetryRevision++;
+    this.originalReviewBusy = true;
+    this.checkingOriginalRetries = false;
+    try {
+      const outcomes = await window.desktop.retryOriginalMoves(selected.map((review) => review.id));
+      for (const outcome of outcomes) {
+        const previous = selected.find((review) => review.id === outcome.id);
+        if (outcome.review) {
+          this.originalReviews = this.originalReviews.map((entry) => entry.id === outcome.id ? outcome.review! : entry);
+          if (this.sessionOriginalReviews[outcome.id]) this.sessionOriginalReviews[outcome.id] = { review: outcome.review, canMove: false };
+          this.applyOriginalLocation(outcome.review, 'retry');
+          this.addLog('info', `${outcome.review.sourcePath}: Original moved to ${outcome.review.destinationPath}.`);
+        } else {
+          this.addLog('warning', `${previous?.sourcePath ?? outcome.id}: Move retry failed: ${outcome.error ?? 'Unknown error'}`, { moveRetryId: outcome.id });
+        }
+      }
+    } catch (error) {
+      this.error = error instanceof Error ? error.message : String(error);
+      this.addLog('warning', `Could not retry original moves: ${this.error}`);
+    } finally {
+      this.originalRetryRevision++;
+      this.originalReviewBusy = false;
+      await this.refreshOriginalRetries();
     }
   }
   async refreshOriginalRetries(): Promise<void> {
@@ -727,6 +767,16 @@ export class AppController {
         const result = this.results[entry.fileId];
         if (current && result && matchesOriginalPublication(result, review))
           this.results[entry.fileId] = { ...result, original: review };
+      }
+      // Bind only log entries from the current batch to one unambiguous,
+      // independently authorized retry. Never infer authority from log text.
+      for (const log of this.logs) {
+        const candidate = log.moveCandidate;
+        if (log.moveRetryId || !candidate || candidate.batch !== this.originalLogBatch) continue;
+        const matches = entries.filter((entry) => entry.retryAction === 'move' && entry.fileId === candidate.fileId
+          && logPathKey(entry.sourcePath) === logPathKey(candidate.sourcePath)
+          && logPathKey(entry.outputPath) === logPathKey(candidate.outputPath));
+        if (matches.length === 1) log.moveRetryId = matches[0].id;
       }
       if (entries.length) this.originalReviewOpen = true;
     } catch (error) {
@@ -929,6 +979,7 @@ export class AppController {
         : `Checked ${event.completed} of ${event.total} source files.`);
     }
     if (event.type === 'started') {
+      this.originalLogBatch++;
       this.total = event.total;
       this.addLog('info', `Started batch: ${event.total} files.`);
     }
@@ -974,7 +1025,8 @@ export class AppController {
     }
     if (event.type === 'original-action-result') {
       const result = this.results[event.fileId];
-      this.addLog(event.status === 'blocked' ? 'warning' : 'info', `${result?.name ?? event.sourcePath}: ${event.message}`);
+      this.addLog(event.status === 'blocked' ? 'warning' : 'info', `${result?.name ?? event.sourcePath}: ${event.message}`,
+        event.status === 'blocked' && result?.outputPath ? { moveCandidate: { fileId: event.fileId, sourcePath: event.sourcePath, outputPath: result.outputPath, batch: this.originalLogBatch } } : {});
       if (result?.status !== 'success' || !result.outputPath) return;
       const review: OriginalReview = {
         id: event.fileId,

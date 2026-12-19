@@ -801,9 +801,6 @@ mod tests {
         let root = std::env::temp_dir().join(format!("jfif-selected-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         let bin = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("bin");
-        use sha2::{Digest, Sha256};
-        let icc = crate::jpeg_icc::assemble(&source).expect("JPEG ICC assembly").unwrap();
-        eprintln!("JPEG profile SHA-256: {:x}", Sha256::digest(icc.bytes()));
         crate::jpeg_icc::inspect_photo(&source, &bin.join("imagemagick/sRGB.icc")).expect("JPEG inspection");
         let cancel = AtomicBool::new(false);
         let id = SourceSnapshot::capture(&source, &cancel).unwrap().identity;

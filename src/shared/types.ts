@@ -238,6 +238,11 @@ export interface OriginalActionResult {
   stagingPath?: string;
   canMove: boolean;
 }
+export interface OriginalMoveRetryResult {
+  id: string;
+  review: OriginalReview | null;
+  error: string | null;
+}
 export interface AuthorizedDrop {
   paths: string[];
   position: { x: number; y: number };
@@ -408,6 +413,7 @@ export interface DesktopApi {
   loadQueue(): Promise<{ intake: IntakeResult; settings: Settings } | null>;
   dismissOriginalReviews(ids: string[]): Promise<void>;
   retryOriginal(id: string): Promise<OriginalReview>;
+  retryOriginalMoves(ids: string[]): Promise<OriginalMoveRetryResult[]>;
   listRetryOriginals(): Promise<OriginalReview[]>;
   reviewOriginal(
     id: string,

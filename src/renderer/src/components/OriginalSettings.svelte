@@ -76,11 +76,11 @@
       <SettingsRow>
         <div class="checkbox-help">
           <Checkbox
-            label="Keep original when output isn't smaller"
+            label="Keep original in place when output isn't smaller (delete, recycle, or archive)"
             checked={model.settings.keepOriginalIfNotSmaller}
             oncheckedchange={(keepOriginalIfNotSmaller) => update({ keepOriginalIfNotSmaller })}
           /><ResetIcon visible={model.settings.keepOriginalIfNotSmaller !== defaults.keepOriginalIfNotSmaller}
-              label="Keep original when output isn't smaller"
+              label="Keep original in place when output isn't smaller (delete, recycle, or archive)"
               disabled={model.running || !model.ready}
               onreset={() =>
                 update({ keepOriginalIfNotSmaller: defaults.keepOriginalIfNotSmaller })} />

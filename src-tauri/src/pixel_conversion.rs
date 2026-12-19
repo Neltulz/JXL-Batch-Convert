@@ -1369,7 +1369,7 @@ fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Re
     let (mut dimensions, mut srgb, mut data_started, mut data_ended, mut end) =
         (None, false, false, false, false);
     let (mut indexed, mut palette_entries, mut transparency, mut physical) = (false, None, false, false);
-    let mut gamma = false;
+    let (mut gamma, mut chromaticity, mut icc) = (false, false, false);
     while offset < data.len() {
         if data.len() - offset < 12 {
             return Err(invalid("Truncated PNG chunk"));
@@ -1416,6 +1416,7 @@ fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Re
             b"sRGB"
                 if dimensions.is_some()
                     && !srgb
+                    && !icc
                     && !data_started
                     && palette_entries.is_none()
                     && body.len() == 1
@@ -1431,6 +1432,26 @@ fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Re
                     && body == 45455u32.to_be_bytes() =>
             {
                 gamma = true;
+            }
+            b"iCCP" if dimensions.is_some() && !icc && !srgb && !data_started && palette_entries.is_none() => {
+                let end = body.iter().position(|b| *b == 0).filter(|end| (1..=79).contains(end))
+                    .ok_or_else(|| invalid("Invalid PNG color profile"))?;
+                if body.get(end + 1) != Some(&0) { return Err(invalid("Invalid PNG color profile")); }
+                let mut profile = Vec::new();
+                flate2::read::ZlibDecoder::new(&body[end + 2..]).take(3145).read_to_end(&mut profile)
+                    .map_err(|_| invalid("Invalid PNG color profile"))?;
+                if !crate::srgb_profile::is_windows_srgb(&profile) {
+                    return Err(invalid("Unsupported PNG color profile"));
+                }
+                icc = true;
+                srgb = true;
+            }
+            b"cHRM" if dimensions.is_some() && !chromaticity && !data_started && palette_entries.is_none() && body.len() == 32 => {
+                let standard = [31270u32, 32900, 64000, 33000, 30000, 60000, 15000, 6000];
+                if body.chunks_exact(4).zip(standard).any(|(v, expected)| u32::from_be_bytes(v.try_into().unwrap()).abs_diff(expected) > 2) {
+                    return Err(invalid("Unsupported PNG chromaticities"));
+                }
+                chromaticity = true;
             }
             b"PLTE"
                 if indexed
@@ -1501,28 +1522,31 @@ fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Re
     ))
 }
 
-// A gamma-only PNG has no color primaries. When the user explicitly chooses
-// the sRGB assumption, feed cjxl the same PNG without that gamma chunk so the
-// encoder uses sRGB instead of constructing a gamma-only output profile. The
-// actual source remains untouched and is still used for sample verification.
-fn assumed_srgb_png_without_gamma(source: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+// The inspector accepts only known sRGB color chunks. Normalize those chunks
+// in the encoder input so cjxl emits an enumerated sRGB color space. Gamma-only
+// sources require the user's sRGB assumption. The original remains unchanged
+// and is independently decoded for sample verification.
+fn normalize_png_color_chunks(source: &Path, limit: u64, assumed: bool) -> io::Result<Option<Vec<u8>>> {
     let mut data = Vec::new();
     File::open(source)?.take(limit + 1).read_to_end(&mut data)?;
     if data.len() as u64 > limit || !data.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(invalid("Invalid or oversized PNG"));
     }
     let mut offset = 8usize;
+    let mut changed = false;
     while offset + 12 <= data.len() {
         let len = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
         let end = offset.checked_add(12).and_then(|v| v.checked_add(len))
             .filter(|v| *v <= data.len()).ok_or_else(|| invalid("Invalid PNG chunk length"))?;
-        if &data[offset + 4..offset + 8] == b"gAMA" {
+        if matches!(&data[offset + 4..offset + 8], b"iCCP" | b"cHRM")
+            || (assumed && &data[offset + 4..offset + 8] == b"gAMA") {
             data.drain(offset..end);
-            return Ok(Some(data));
+            changed = true;
+            continue;
         }
         offset = end;
     }
-    Ok(None)
+    Ok(changed.then_some(data))
 }
 
 /// Check text chunk framing without decompressing or interpreting metadata.
@@ -1825,7 +1849,7 @@ fn convert_png_with_budget(
     let stage = crate::batch_staging::create_jxl(destination_dir, journal_dir)?;
     let stage_path = stage.path().to_owned();
     let perform = || -> io::Result<VerifiedStage> {
-        let normalized = if assumed_srgb { assumed_srgb_png_without_gamma(source, limits.encoded as u64)? } else { None };
+        let normalized = normalize_png_color_chunks(source, limits.encoded as u64, assumed_srgb)?;
         if let Some(png) = normalized {
             #[cfg(windows)]
             {
@@ -1928,6 +1952,31 @@ fn convert_png_with_budget(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires explicitly selected read-only PNG sources"]
+    fn selected_pngs_convert_with_metadata_verification() {
+        let root = std::env::temp_dir().join(format!("selected-pngs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("bin");
+        let cancel = AtomicBool::new(false);
+        let mut settings = PngEncoding::default().encoder().clone();
+        settings.distance = 1.0;
+        settings.effort = 7;
+        settings.math_mode = "vardct".into();
+        settings.force_vardct = true;
+        let encoding = PngEncoding::new(settings, 1).unwrap().with_untagged_srgb(true);
+        let paths = std::env::var_os("JXL_TEST_PNGS").expect("PNG sources");
+        for source in std::env::split_paths(&paths) {
+            let identity = SourceSnapshot::capture(&source, &cancel).unwrap().identity;
+            let result = convert_png_with_limit(&source, &root, &root.join("journal"), Tools {
+                encoder: &bin.join("cjxl.exe"), decoder: &bin.join("djxl.exe"), inspector: &bin.join("jxlinfo.exe"),
+            }, &cancel, Duration::from_secs(180), Some(&identity), &encoding, Some(128 * 1024 * 1024));
+            assert!(result.is_ok(), "{}: {:?}", source.display(), result.err());
+            assert_eq!(SourceSnapshot::capture(&source, &cancel).unwrap().identity, identity);
+        }
+    }
+
     #[test]
     fn png_gamma_must_match_srgb_and_not_be_duplicated() {
         let root = std::env::temp_dir().join(format!("png-gamma-{}", uuid::Uuid::new_v4()));
@@ -1958,6 +2007,58 @@ mod tests {
                 assert!(inspect_png(&path, false).is_err());
                 assert!(inspect_png(&path, true).unwrap().1);
             }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn png_chromaticities_must_be_srgb_and_unique() {
+        let root = std::env::temp_dir().join(format!("png-chrm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        for (name, values, copies, valid) in [
+            ("rounded", [31269u32, 32899, 63999, 33001, 30000, 60000, 15000, 5999], 1, true),
+            ("different", [31270u32, 32900, 68000, 33000, 30000, 60000, 15000, 6000], 1, false),
+            ("duplicate", [31270u32, 32900, 64000, 33000, 30000, 60000, 15000, 6000], 2, false),
+        ] {
+            let path = root.join(format!("{name}.png"));
+            let mut file = File::create(&path).unwrap();
+            let mut encoder = png::Encoder::new(&mut file, 1, 1);
+            encoder.set_color(png::ColorType::Rgb);
+            let mut writer = encoder.write_header().unwrap();
+            let bytes: Vec<u8> = values.into_iter().flat_map(u32::to_be_bytes).collect();
+            for _ in 0..copies { writer.write_chunk(png::chunk::ChunkType(*b"cHRM"), &bytes).unwrap(); }
+            writer.write_image_data(&[1, 2, 3]).unwrap();
+            drop(writer); drop(file);
+            assert_eq!(inspect_png(&path, true).is_ok(), valid, "{name}");
+            assert!(inspect_png(&path, false).is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn png_windows_srgb_profile_is_accepted_but_mutated_profile_is_not() {
+        use std::io::Write;
+        let profile = match std::fs::read(r"C:\Windows\System32\spool\drivers\color\sRGB Color Space Profile.icm") {
+            Ok(profile) if crate::srgb_profile::is_windows_srgb(&profile) => profile,
+            _ => return,
+        };
+        let root = std::env::temp_dir().join(format!("png-profile-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        for (name, changed) in [("recognized", false), ("changed", true)] {
+            let mut data = profile.clone();
+            if changed { data[100] ^= 1; }
+            let mut compressor = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            compressor.write_all(&data).unwrap();
+            let mut chunk = b"ICC profile\0\0".to_vec();
+            chunk.extend(compressor.finish().unwrap());
+            let path = root.join(format!("{name}.png"));
+            let mut file = File::create(&path).unwrap();
+            let mut encoder = png::Encoder::new(&mut file, 1, 1);
+            encoder.set_color(png::ColorType::Rgb);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_chunk(png::chunk::ChunkType(*b"iCCP"), &chunk).unwrap();
+            writer.write_image_data(&[1, 2, 3]).unwrap();
+            drop(writer); drop(file);
+            assert_eq!(inspect_png(&path, false).is_ok(), !changed, "{name}");
         }
         std::fs::remove_dir_all(root).unwrap();
     }

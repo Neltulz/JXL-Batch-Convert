@@ -61,6 +61,23 @@ pub(crate) struct CatalogMutationLease<'a> {
     expected: crate::source_identity::SourceIdentity,
     may_have_moved: std::cell::Cell<bool>,
 }
+/// Blocks new readers while existing readers finish; releases on cancellation.
+#[cfg(windows)]
+struct PendingCatalogMutation {
+    catalog: Arc<Mutex<Catalog>>,
+    token: uuid::Uuid,
+    transferred: bool,
+}
+#[cfg(windows)]
+impl Drop for PendingCatalogMutation {
+    fn drop(&mut self) {
+        if !self.transferred {
+            if let Ok(mut catalog) = self.catalog.lock() {
+                if catalog.mutation == Some(self.token) { catalog.mutation = None; }
+            }
+        }
+    }
+}
 #[cfg(windows)]
 impl CatalogMutationLease<'_> {
     pub fn aliases(&self) -> &[String] {
@@ -295,11 +312,55 @@ impl DropState {
         expected: &crate::source_identity::SourceIdentity,
         cancel: &AtomicBool,
     ) -> Result<CatalogMutationLease<'_>, String> {
+        self.begin_catalog_mutation_inner(id, expected, cancel, None)
+    }
+
+    #[cfg(windows)]
+    pub(crate) async fn wait_catalog_mutation(
+        &self,
+        id: &str,
+        expected: &crate::source_identity::SourceIdentity,
+        cancel: &AtomicBool,
+    ) -> Result<CatalogMutationLease<'_>, String> {
+        let token = uuid::Uuid::new_v4();
+        {
+            let mut catalog = self.catalog.lock().map_err(|_| "File catalog unavailable.")?;
+            if catalog.mutation.is_some() { return Err("Another catalog mutation is active.".into()); }
+            if cancel.load(Ordering::Acquire) { return Err("Catalog operation cancelled.".into()); }
+            catalog.mutation = Some(token);
+        }
+        let mut pending = PendingCatalogMutation { catalog: Arc::clone(&self.catalog), token, transferred: false };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            if cancel.load(Ordering::Acquire) { return Err("Catalog operation cancelled.".into()); }
+            let ready = {
+                let catalog = self.catalog.lock().map_err(|_| "File catalog unavailable.")?;
+                if catalog.mutation != Some(token) { return Err("Catalog reservation changed.".into()); }
+                catalog.readers.is_empty()
+            };
+            if ready {
+                let lease = self.begin_catalog_mutation_inner(id, expected, cancel, Some(token))?;
+                pending.transferred = true;
+                return Ok(lease);
+            }
+            if tokio::time::Instant::now() >= deadline { return Err("Catalog readers did not finish in time.".into()); }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    #[cfg(windows)]
+    fn begin_catalog_mutation_inner(
+        &self,
+        id: &str,
+        expected: &crate::source_identity::SourceIdentity,
+        cancel: &AtomicBool,
+        reservation: Option<uuid::Uuid>,
+    ) -> Result<CatalogMutationLease<'_>, String> {
         let mut catalog = self
             .catalog
             .lock()
             .map_err(|_| "File catalog unavailable.")?;
-        if catalog.mutation.is_some() {
+        if catalog.mutation != reservation {
             return Err("Another catalog mutation is active.".into());
         }
         if !catalog.readers.is_empty() {
@@ -334,7 +395,7 @@ impl DropState {
             .assert_unchanged(cancel)
             .map_err(|_| "Source changed during alias discovery.")?;
         aliases.sort();
-        let token = uuid::Uuid::new_v4();
+        let token = reservation.unwrap_or_else(uuid::Uuid::new_v4);
         catalog.mutation = Some(token);
         Ok(CatalogMutationLease {
             state: self,

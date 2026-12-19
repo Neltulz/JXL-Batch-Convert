@@ -10,7 +10,7 @@ pub(crate) struct Limits {
     pub encoded: usize,
     pub samples: usize,
 }
-pub(crate) const STANDARD: Limits = Limits { encoded: MAX_SAMPLES, samples: MAX_SAMPLES };
+pub(crate) const STANDARD: Limits = Limits { encoded: 160 * 1024 * 1024, samples: 128 * 1024 * 1024 };
 const MAX_SAMPLES: usize = 64 * 1024 * 1024;
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)

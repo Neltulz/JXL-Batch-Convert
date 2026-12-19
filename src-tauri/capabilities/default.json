@@ -59,6 +59,7 @@
     "allow-authorize-selected-input-directory",
     "allow-review-original",
     "allow-list-retry-originals",
-    "allow-retry-original"
+    "allow-retry-original",
+    "allow-retry-original-moves"
   ]
 }

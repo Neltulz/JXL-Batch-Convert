@@ -46,6 +46,7 @@ fn main() {
         "review_original",
         "list_retry_originals",
         "retry_original",
+        "retry_original_moves",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))
         .expect("failed to build Tauri manifest");

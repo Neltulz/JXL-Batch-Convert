@@ -41,7 +41,7 @@ function originals(s: Settings): string[] {
       lines.push(`Move eligible protected originals to “${folder}”.`);
     else lines.push('Keep protected originals in place for review.');
   }
-  if (s.keepOriginalIfNotSmaller) lines.push('Keep the original unless the output is smaller.');
+  if (s.keepOriginalIfNotSmaller) lines.push('Keep the original in place unless the output is smaller when deleting, recycling, or archiving. Moving originals is not affected.');
   return lines;
 }
 

@@ -63,7 +63,7 @@
         </div>
         {#if entry.retryStorage}
           <p class="hint">{storageLabels[entry.retryStorage]}</p>
-          {#if entry.keepIfNotSmaller}<p>Keep the original unless the JXL is smaller.</p>{/if}
+          {#if entry.keepIfNotSmaller && entry.retryAction !== 'move'}<p>Keep the original unless the JXL is smaller.</p>{/if}
         {/if}
         <p>{entry.message}</p>
         {#if entry.destinationPath}<p>{entry.status === 'archived' ? 'Archive' : entry.retryStorage ? 'Move destination' : 'Preserved location'}: {entry.destinationPath}</p>{/if}

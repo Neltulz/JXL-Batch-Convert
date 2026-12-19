@@ -31,6 +31,7 @@
       100
     )
   );
+  const moveRetriesById = $derived(new Map(model.moveRetryReviews.map((review) => [review.id, review])));
   const visibleResults = $derived.by(() => {
     const entries = (model.running ? liveResults : Object.entries(model.results)).filter(([id, result]) => {
       if (clearedResults[id] === result) return false;
@@ -85,6 +86,13 @@
     <Button onclick={() => copy('verbose')} tooltip="Includes settings and local paths">
       Copy diagnostics
     </Button>
+    {#if moveRetriesById.size}
+      <Button disabled={model.running || model.originalReviewBusy || model.checkingOriginalRetries}
+        tooltip="Retry saved original moves without converting again. Each original and JXL will be checked."
+        onclick={() => model.retryAllOriginalMoves()}>
+        Retry move all ({moveRetriesById.size})
+      </Button>
+    {/if}
     <label class="copy-filter">
       <input type="checkbox" bind:checked={copyIssuesOnly} onchange={() => saveLogView({ failedOnly, copyIssuesOnly })} /> Copy warnings and errors only
     </label>
@@ -125,8 +133,17 @@
         </Button>
       </nav>
     {/if}
-    {#each visibleLogs.entries as entry (entry.id)}<pre
-        class={entry.level}>{entry.message}</pre>{/each}
+    {#each visibleLogs.entries as entry (entry.id)}
+      <div class="log-entry">
+        <pre class={entry.level}>{entry.message}</pre>
+        {#if entry.moveRetryId && moveRetriesById.has(entry.moveRetryId)}
+          <Button size="sm" disabled={model.running || model.originalReviewBusy || model.checkingOriginalRetries}
+            aria-label={`Retry moving ${moveRetriesById.get(entry.moveRetryId)?.sourcePath}`}
+            tooltip="Retry this original move without converting again."
+            onclick={() => model.retryOriginal(entry.moveRetryId!)}>Retry move…</Button>
+        {/if}
+      </div>
+    {/each}
     {#if visibleResults.pages > 1}
       <nav class="page-controls" aria-label="Conversion result pages">
         <Button
@@ -253,8 +270,11 @@
       calc(12px * var(--text-scale, 1))/1.6 Consolas,
       monospace;
     padding: var(--row-space) 0;
-    border-bottom: 1px solid var(--border);
     margin: 0;
+  }
+  .log-entry {
+    padding-bottom: var(--row-space);
+    border-bottom: 1px solid var(--border);
   }
   .success {
     color: var(--success);

@@ -135,7 +135,7 @@ impl MoveRuntime {
         let Some(eligibility) = crate::original_eligibility::assess_protected_move(
             receipt,
             &destination,
-            policy.keep_if_not_smaller,
+            false, // Moving preserves the original even when the JXL is larger.
             cancel,
         )?
         else {
@@ -399,7 +399,7 @@ async fn move_with_hook(
         guards.push(thumbnails.quiesce(id).await.map_err(io::Error::other)?);
     }
     let lease = catalog
-        .begin_catalog_mutation(file_id, receipt.source_identity(), cancel)
+        .wait_catalog_mutation(file_id, receipt.source_identity(), cancel).await
         .map_err(io::Error::other)?;
     if lease.aliases() != aliases {
         return Err(io::Error::other(
@@ -483,6 +483,9 @@ mod tests {
         fixture_with_stream(false)
     }
     fn fixture_with_stream(with_stream: bool) -> (PathBuf, DropState, String, CommitReceipt) {
+        fixture_with_output(with_stream, b"verified output")
+    }
+    fn fixture_with_output(with_stream: bool, output: &[u8]) -> (PathBuf, DropState, String, CommitReceipt) {
         let root = std::env::temp_dir().join(format!("move-coordinate-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         let source = root.join("source.png");
@@ -493,7 +496,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let stage = StagedOutput::create(&root, &root.join("journal")).unwrap();
         stage
-            .write_bounded(b"verified output", 1024, &cancel)
+            .write_bounded(output, 1024, &cancel)
             .unwrap();
         let verified = stage.capture_after_encoding(&cancel).unwrap();
         let snapshot = SourceSnapshot::capture(&source, &cancel).unwrap();
@@ -866,7 +869,7 @@ mod tests {
                 eligible(&receipt, &dest),
                 &dest,
                 &root.join("journal"),
-                &AtomicBool::new(false),
+                &AtomicBool::new(true),
                 &send
             )
             .await
@@ -895,6 +898,62 @@ mod tests {
                 receive.try_recv().unwrap(),
                 MoveNotice::Invalidated { .. }
             ));
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+    #[test]
+    fn protected_move_waits_for_catalog_readers_and_blocks_new_ones() {
+        tauri::async_runtime::block_on(async {
+            let output = b"verified output larger than the original source pixels";
+            let (root, catalog, id, receipt) = fixture_with_output(false, output);
+            let runtime = runtime_for(&root, &catalog);
+            let (send, _) = mpsc::channel();
+            let mut settings = serde_json::to_value(crate::settings::Settings::defaults("", 4)).unwrap();
+            settings["protectedOriginalAction"] = "move".into();
+            settings["keepOriginalIfNotSmaller"] = true.into();
+            let policy = crate::original_auto_move::AutomaticMovePolicy::from_settings(
+                &crate::settings::Settings::parse(settings).unwrap(),
+            ).unwrap();
+            let (_path, reader) = catalog.begin_catalog_read(&id).unwrap();
+            let cancel = AtomicBool::new(false);
+            let movement = runtime.move_protected(&id, &receipt, &policy, &cancel, &send);
+            let release = async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                assert!(catalog.begin_catalog_read(&id).is_err(), "new readers must wait for the move");
+                drop(reader);
+            };
+            let (result, ()) = tokio::join!(movement, release);
+            let destination = result.unwrap().expect("configured move should run");
+            assert!(destination.is_file());
+            assert!(!receipt.source_path().exists());
+            assert_eq!(fs::read(&receipt.destination).unwrap(), output);
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+    #[test]
+    fn cancelling_a_move_while_readers_are_active_releases_the_catalog() {
+        tauri::async_runtime::block_on(async {
+            let (root, catalog, id, receipt) = fixture();
+            let runtime = runtime_for(&root, &catalog);
+            let (send, _) = mpsc::channel();
+            let mut settings = serde_json::to_value(crate::settings::Settings::defaults("", 4)).unwrap();
+            settings["protectedOriginalAction"] = "move".into();
+            let policy = crate::original_auto_move::AutomaticMovePolicy::from_settings(
+                &crate::settings::Settings::parse(settings).unwrap(),
+            ).unwrap();
+            let (_path, reader) = catalog.begin_catalog_read(&id).unwrap();
+            let cancel = AtomicBool::new(false);
+            let movement = runtime.move_protected(&id, &receipt, &policy, &cancel, &send);
+            let interrupt = async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+            };
+            let (result, ()) = tokio::join!(movement, interrupt);
+            assert!(result.is_err());
+            assert!(receipt.source_path().is_file());
+            assert!(receipt.destination.is_file());
+            drop(reader);
+            assert!(catalog.begin_catalog_read(&id).is_ok());
             fs::remove_dir_all(root).unwrap();
         });
     }

@@ -244,7 +244,7 @@ fn admission_publication_and_recovered_history_gates_survive_restart() {
 }
 
 #[test]
-fn refuses_changed_missing_or_staged_files_corrupt_evidence_and_wrong_size_policy() {
+fn refuses_changed_missing_or_staged_files_and_corrupt_evidence() {
     for issue in [
         "source",
         "output",
@@ -252,11 +252,10 @@ fn refuses_changed_missing_or_staged_files_corrupt_evidence_and_wrong_size_polic
         "staged",
         "record",
         "marker",
-        "policy",
         "replacement",
     ] {
         let (root, id, mut entry) = move_entry();
-        entry.keep_if_not_smaller = issue == "policy";
+        entry.keep_if_not_smaller = false;
         let marker = entry.receipt.commit().completion_path.clone();
         let key = record(&id, entry);
         let source = root.join("source.png");
@@ -292,6 +291,20 @@ fn refuses_changed_missing_or_staged_files_corrupt_evidence_and_wrong_size_polic
         assert!(source.exists() || root.join("staged.png").exists());
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn saved_move_retry_ignores_older_size_retention_setting() {
+    let (root, id, mut entry) = move_entry();
+    entry.keep_if_not_smaller = true;
+    let key = record(&id, entry);
+    let row = inventory(&root).pop().unwrap();
+    assert_eq!(row.retry_action, Some("move"));
+    execute(&root, &key, &AtomicBool::new(false)).unwrap();
+    assert!(!root.join("source.png").exists());
+    assert!(root.join("Originals/renamed.png").is_file());
+    assert!(root.join("output.jxl").is_file());
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn real_png(recycle: bool) -> (PathBuf, String, RetryEntry) {

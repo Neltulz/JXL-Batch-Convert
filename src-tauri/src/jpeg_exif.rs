@@ -111,10 +111,11 @@ fn inspect_inner(app1: &[u8], allow_chained: bool) -> io::Result<ExifOrientation
                 return Err(invalid());
             }
             let value = read16(entry + 8)?;
-            if !(1..=8).contains(&value) || read16(entry + 10)? != 0 {
+            if value > 8 || (value == 0 && !allow_chained) || read16(entry + 10)? != 0 {
                 return Err(invalid());
             }
-            orientation = Some(value as u8);
+            orientation = Some(if value == 0 { 1 } else { value as u8 });
+            if value == 0 { orientation_only = false; }
             normalized[entry + 8..entry + 10].copy_from_slice(if little {
                 &[1, 0]
             } else {
@@ -151,6 +152,19 @@ mod tests {
             b.extend([0, orientation, 0, 0, 0, 0, 0, 0]);
         }
         b
+    }
+
+    #[test]
+    fn zero_orientation_requires_protected_source_and_normalizes_to_one() {
+        for little in [false, true] {
+            let data = fixture(0, little);
+            assert!(inspect(&data).is_err());
+            let parsed = inspect_with_retained_source(&data).unwrap();
+            assert_eq!(parsed.orientation, 1);
+            assert!(!parsed.is_orientation_only());
+            assert!(parsed.matches_normalized(&fixture(1, little)[6..]));
+            assert!(inspect_with_retained_source(&fixture(9, little)).is_err());
+        }
     }
     #[test]
     fn all_orientations_and_both_endian_orders_are_checked() {

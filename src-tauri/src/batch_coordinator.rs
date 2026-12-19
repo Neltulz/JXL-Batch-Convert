@@ -457,9 +457,8 @@ impl BatchCoordinator {
                                                     receipt: value,
                                                     destination,
                                                     enabled: true,
-                                                    keep_if_not_smaller: context
-                                                        .policy
-                                                        .keep_if_not_smaller,
+                                                    keep_if_not_smaller: context.policy.delete_verified_originals
+                                                        && context.policy.keep_if_not_smaller,
                                                 },
                                             );
                                             None
@@ -606,7 +605,7 @@ impl BatchCoordinator {
                                 };
                                 crate::original_retry_store::plan(
                                     &request.ids[index], &receipt, None, &intent,
-                                    context.policy.keep_if_not_smaller,
+                                    false,
                                 )?;
                                 tauri::async_runtime::block_on(context.runtime.move_protected(
                                     &request.ids[index], &receipt, &context.policy, cancel, &notices,
@@ -621,7 +620,7 @@ impl BatchCoordinator {
                             Err(error) => {
                                 if !cancel.load(Ordering::Acquire) {
                                     if let Ok(destination) = retry_destination {
-                                        receipts.insert_retry(request.ids[index].clone(), crate::original_action_retry::RetryReceipt::Published(receipt), crate::original_action_retry::RetryIntent::Move { destination, prepare_subfolder: true }, context.policy.keep_if_not_smaller)?;
+                                        receipts.insert_retry(request.ids[index].clone(), crate::original_action_retry::RetryReceipt::Published(receipt), crate::original_action_retry::RetryIntent::Move { destination, prepare_subfolder: true }, false)?;
                                     }
                                 }
                                 ("review", format!("Protected move requires review: {error}"), None)

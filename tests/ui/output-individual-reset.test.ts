@@ -136,7 +136,7 @@ it('provides resets for original handling, moved filenames, and the output folde
   for (const [page, labels] of [
     [
       'Original handling',
-      ['After successful conversion', "Keep original when output isn't smaller"]
+      ['After successful conversion', "Keep original in place when output isn't smaller (delete, recycle, or archive)"]
     ],
     ['Moved original filenames', ['Moved original prefix', 'Moved original suffix']],
     ['Output folder', ['Output folder', 'Directory']]

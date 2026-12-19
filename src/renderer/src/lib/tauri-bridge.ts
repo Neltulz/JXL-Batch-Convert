@@ -89,6 +89,7 @@ export function installTauriBridge(): void {
     dismissOriginalReviews: (ids) =>
       invoke("dismiss_original_reviews", { ids }),
     retryOriginal: (id) => invoke('retry_original', { id }),
+    retryOriginalMoves: (ids) => invoke('retry_original_moves', { ids }),
     listRetryOriginals: () => invoke('list_retry_originals'),
     reviewOriginal: (id, action) => invoke("review_original", { id, action }),
     recoverQueue: (includeInterrupted, excludeIds) =>

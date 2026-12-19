@@ -131,7 +131,7 @@ it('loads saved retries on startup in Recovery without changing files or startin
   const { default: RecoveryPanel } = await import('../../src/renderer/src/components/files/RecoveryPanel.svelte');
   const root = render(RecoveryPanel, { model });
   expect(root.textContent).toContain('Saved from an earlier batch or session');
-  expect(root.textContent).toContain('Keep the original unless the JXL is smaller');
+  expect(root.textContent).not.toContain('Keep the original unless the JXL is smaller');
   expect(root.textContent).toContain(saved.destinationPath);
   expect(root.querySelectorAll('.original-review article')).toHaveLength(1);
   expect(listRetryOriginals).toHaveBeenCalledTimes(1);
