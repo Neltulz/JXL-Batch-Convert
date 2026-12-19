@@ -1176,6 +1176,57 @@ mod tests {
     use super::*;
     #[cfg(windows)]
     #[test]
+    #[ignore = "requires explicitly selected temporary JPEG and PNG copies"]
+    fn selected_metadata_files_convert_and_move_with_comparisons() {
+        use std::{fs, path::Path};
+        let root = std::env::temp_dir().join(format!("jxl-metadata-batch-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let jpg = root.join("input.jpg");
+        let png = root.join("input.png");
+        fs::copy(std::env::var_os("JXL_TEST_JPEG").unwrap(), &jpg).unwrap();
+        fs::copy(std::env::var_os("JXL_TEST_PNGS").unwrap(), &png).unwrap();
+        let jpg_bytes = fs::read(&jpg).unwrap();
+        let png_bytes = fs::read(&png).unwrap();
+        let catalog = Arc::new(crate::drop_intake::DropState::default());
+        let intake = crate::drop_intake::build_result(crate::catalog::discover(&[jpg.clone(), png.clone()], &[]), &catalog).unwrap();
+        let ids: Vec<String> = serde_json::to_value(intake).unwrap()["files"].as_array().unwrap().iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned()).collect();
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("bin");
+        let mut settings = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+        for (key, value) in [
+            ("originalAction", serde_json::json!("move")),
+            ("protectedOriginalAction", serde_json::json!("move")),
+            ("outputMode", serde_json::json!("subfolder")),
+            ("existingAction", serde_json::json!("rename-new")),
+            ("assumeUntaggedSrgb", serde_json::json!(true)),
+            ("compareNearLossless", serde_json::json!(true)),
+            ("compareJpegTranscode", serde_json::json!(true)),
+            ("jpegFallback", serde_json::json!(true)),
+            ("distance", serde_json::json!(1.0)),
+            ("effort", serde_json::json!(7)),
+            ("forceVardct", serde_json::json!(true)),
+            ("mathMode", serde_json::json!("vardct")),
+            ("copyOutputCreationTime", serde_json::json!(false)),
+            ("copyOutputModifiedTime", serde_json::json!(false)),
+        ] { settings[key] = value; }
+        let coordinator = Arc::new(BatchCoordinator::default());
+        let (id, events) = coordinator.start_automatic(BatchRequest {
+            catalog, ids, settings: Settings::parse(settings).unwrap(), choices: Default::default(),
+            checkpoint: root.join("queue.json"), journal: root.join("journal"), scratch_root: root.clone(),
+            reference_decoder: bin.join("imagemagick/magick.exe"), encoder: bin.join("cjxl.exe"),
+            decoder: bin.join("djxl.exe"), inspector: bin.join("jxlinfo.exe"),
+        }, crate::thumbnail_commands::ThumbnailState::default()).unwrap();
+        coordinator.drain(id).unwrap();
+        let events: Vec<_> = events.into_iter().collect();
+        assert_eq!(events.iter().filter(|event| matches!(&event.kind, ProgressKind::OriginalAction { status: "moved", .. })).count(), 2, "{events:?}");
+        assert_eq!(fs::read(root.join("_JXLBC_Originals/input.jpg")).unwrap(), jpg_bytes);
+        assert_eq!(fs::read(root.join("_JXLBC_Originals/input.png")).unwrap(), png_bytes);
+        assert!(!jpg.exists() && !png.exists());
+        assert_eq!(fs::read_dir(root.join("_JXLBC_Output")).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
     fn private_lossy_jpeg_is_archived_with_preview_and_original_retained() {
         use std::fs;
         let root = std::env::temp_dir().join(format!("jxl-lossy-archive-{}", uuid::Uuid::new_v4()));

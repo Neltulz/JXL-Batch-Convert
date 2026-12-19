@@ -14,3 +14,14 @@ pub(crate) fn is_windows_srgb(profile: &[u8]) -> bool {
     normalized[67] = 0;
     Sha256::digest(&normalized).as_slice() == HASH
 }
+
+/// Identify the compact RGB profile whose colors are converted to sRGB by
+/// the independent reference decoder, rather than treating its bytes as sRGB.
+pub(crate) fn is_compact_c2(profile: &[u8]) -> bool {
+    const HASH: [u8; 32] = [
+        0x61, 0xbb, 0x24, 0xbd, 0x07, 0x5a, 0xe1, 0x17, 0x9b, 0x56, 0x2c, 0xb4,
+        0x84, 0xa2, 0x73, 0x7f, 0xa6, 0x3b, 0xcf, 0x35, 0x13, 0x3a, 0x95, 0x18,
+        0x43, 0xdb, 0x1f, 0x1f, 0x7c, 0x97, 0xce, 0x7f,
+    ];
+    profile.len() == 524 && Sha256::digest(profile).as_slice() == HASH
+}

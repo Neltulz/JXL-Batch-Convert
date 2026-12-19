@@ -176,6 +176,7 @@ pub struct PhotoEvidence {
     pub icc: Option<RgbProfile>,
     pub ancillary_metadata: bool,
     pub windows_srgb: bool,
+    pub normalize_profile: bool,
 }
 pub fn inspect_photo(path: &Path, approved_srgb: &Path) -> io::Result<PhotoEvidence> {
     let mut bytes = Vec::new();
@@ -187,15 +188,17 @@ pub fn inspect_photo(path: &Path, approved_srgb: &Path) -> io::Result<PhotoEvide
     }
     let icc = assemble_bytes(&bytes)?;
     let mut windows_srgb = false;
+    let mut normalize_profile = false;
     if let Some(profile) = icc.as_ref() {
         let mut approved = Vec::new();
         std::fs::File::open(approved_srgb)?
             .take((MAX_PROFILE + 1) as u64)
             .read_to_end(&mut approved)?;
         let known_windows_profile = crate::srgb_profile::is_windows_srgb(profile.bytes());
+        normalize_profile = crate::srgb_profile::is_compact_c2(profile.bytes());
         windows_srgb = known_windows_profile;
         if profile.bytes() != validate(approved)?.bytes()
-            && !known_windows_profile
+            && !known_windows_profile && !normalize_profile
         {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Unsupported JPEG color profile"));
         }
@@ -264,7 +267,11 @@ pub fn inspect_photo(path: &Path, approved_srgb: &Path) -> io::Result<PhotoEvide
     if let Some(value) = exif.as_ref() {
         frame.orientation = value.orientation;
     }
-    Ok(PhotoEvidence { frame, exif, icc, ancillary_metadata, windows_srgb })
+    if normalize_profile && exif.is_some() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "JPEG profile conversion with EXIF needs review"));
+    }
+    ancillary_metadata |= normalize_profile;
+    Ok(PhotoEvidence { frame, exif, icc, ancillary_metadata, windows_srgb, normalize_profile })
 }
 
 /// Must be called while the JXL stage is identity-pinned; revalidate after return.

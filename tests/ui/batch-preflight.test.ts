@@ -101,16 +101,16 @@ it('explains eligibility, where recycled files are restored, and when the origin
     expect(message).toContain(phrase);
 });
 
-it('blocks unsafe policies for known recovered files without changing them', async () => {
+it('allows deliberately retrying a recovered file with its selected policy', async () => {
   const { model, startBatch } = batch(['a.png'], { originalAction: 'move' });
   window.desktop.recoverQueue = vi.fn().mockResolvedValue({
     intake: { files: [{ ...model.files[0], id: 'recovered', path: 'D:/recovered.png' }], errors: [] }
   });
   await model.recoverQueue();
   model.start();
-  expect(model.preflight?.issues[0].reason).toContain('Recovered files require Rename new');
+  expect(model.preflight?.blockers).toEqual([]);
   await model.continueBatch();
-  expect(startBatch).not.toHaveBeenCalled();
+  expect(startBatch).toHaveBeenCalledOnce();
   expect(model.settings.originalAction).toBe('move');
 });
 
@@ -200,7 +200,7 @@ it('distinguishes a failed source inspection from a file not yet inspected', () 
   expect(root.textContent).toContain('File details unchecked for 1 of 2');
 });
 
-it('uses fresh publication status even when cached Recovery snapshots still show uncertainty', async () => {
+it('does not block a new batch on old uncertain output history', async () => {
   const { model, startBatch } = batch(['new.png']);
   model.statuses = { 'new.png': 'error' };
   model.archivedQueues = [{ path: 'archive', files: [], recoveryEntries: [{
@@ -211,30 +211,26 @@ it('uses fresh publication status even when cached Recovery snapshots still show
   window.desktop.outputPublicationBlocked = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
   await model.start(true);
   const root = render(BatchPreflightDialog, { model });
-  expect(root.textContent).toContain('Check Recovery for unfinished or unverified outputs');
-  expect(root.textContent).not.toContain('Continue');
-  await model.continueBatch();
-  expect(startBatch).not.toHaveBeenCalled();
-  model.cancelPreflight();
-  await model.start(true);
+  expect(root.textContent).not.toContain('Check Recovery for unfinished or unverified outputs');
+  expect(window.desktop.outputPublicationBlocked).not.toHaveBeenCalled();
   expect(model.preflight?.blockers).toEqual([]);
   await model.continueBatch();
   expect(startBatch).toHaveBeenCalledOnce();
 });
 
-it('distinguishes interrupted work and unverified recovery history from uncertain publication', () => {
+it('does not block new work on an old unverified recovery registry', () => {
   const { model } = batch(['new.png'], { existingAction: 'skip' });
   model.recoverableQueue = { pending: 0, uncertain: 1, finished: 0 };
   model.info.recoveryRegistryState = 'legacy-history-unresolved';
   model.start();
-  expect(model.preflight?.blockers.join(' ')).toContain('Recovery history is unverified');
+  expect(model.preflight?.blockers).toEqual([]);
   model.cancelPreflight();
   model.settings.existingAction = 'rename-new';
   model.start();
   expect(model.preflight?.blockers).toEqual([]);
 });
 
-it.each([false, true])('checks actual publication status for null-issue artifacts (retry=%s)', async failedOnly => {
+it.each([false, true])('does not block on old journal artifacts (retry=%s)', async failedOnly => {
   const { model, startBatch } = batch(['new.png']);
   model.statuses = { 'new.png': 'error' };
   model.recoveryEntries = [{
@@ -247,35 +243,21 @@ it.each([false, true])('checks actual publication status for null-issue artifact
   window.desktop.outputPublicationBlocked = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
   await model.start(failedOnly);
   const root = render(BatchPreflightDialog, { model });
-  expect(root.textContent).toContain('before starting or retrying any batch');
-  expect(root.textContent).not.toContain('Continue');
-  await model.continueBatch();
-  expect(startBatch).not.toHaveBeenCalled();
-  model.cancelPreflight();
-  await model.start(failedOnly);
+  expect(root.textContent).not.toContain('before starting or retrying any batch');
+  expect(window.desktop.outputPublicationBlocked).not.toHaveBeenCalled();
   expect(model.preflight?.blockers).toEqual([]);
   await model.continueBatch();
   expect(startBatch).toHaveBeenCalledOnce();
 });
 
-it('prevents confirmation during a journal check and ignores stale responses after cancellation', async () => {
+it('does not query old publication history before starting', async () => {
   const { model, startBatch } = batch(['new.png']);
-  let finish!: (blocked: boolean) => void;
-  window.desktop.outputPublicationBlocked = vi.fn()
-    .mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve; }))
-    .mockRejectedValueOnce(new Error('offline'));
-  const pending = model.start();
-  const root = render(BatchPreflightDialog, { model });
-  expect(root.querySelector('[role="status"]')?.textContent).toContain('Checking for unresolved outputs');
-  expect(root.textContent).not.toContain('Continue');
-  await model.continueBatch();
-  model.cancelPreflight();
+  window.desktop.outputPublicationBlocked = vi.fn().mockRejectedValue(new Error('offline'));
   await model.start();
-  finish(false);
-  await pending;
-  expect(model.preflight?.blockers.join(' ')).toContain('Could not check for unresolved outputs. Cancel and try again.');
+  expect(model.preflight?.blockers).toEqual([]);
+  expect(window.desktop.outputPublicationBlocked).not.toHaveBeenCalled();
   await model.continueBatch();
-  expect(startBatch).not.toHaveBeenCalled();
+  expect(startBatch).toHaveBeenCalledOnce();
 });
 
 it.each([false, true])('blocks duplicate tagged JPEG destinations (forceVarDCT=%s)', async forceVardct => {

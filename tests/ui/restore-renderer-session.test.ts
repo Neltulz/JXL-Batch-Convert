@@ -37,7 +37,7 @@ it('subscribes before snapshot, replays buffered events once, and blocks unverif
   expect(model.completed).toBe(1);
   expect(model.statuses[one]).toBe('success');
   expect(model.restoredReviewIds).toEqual([two]);
-  expect(model.startableFiles.map((entry) => entry.id)).not.toContain(two);
+  expect(model.startableFiles.map((entry) => entry.id)).toContain(two);
   expect(cursor).toEqual({ sequence: 4, restored: true });
   detach();
   expect(unsubscribe).toHaveBeenCalledOnce();
@@ -89,7 +89,7 @@ it('keeps live in-memory state on remount and applies only events newer than its
   stop();
 });
 
-it('holds any file that has no terminal event when a reattached batch is interrupted', () => {
+it('allows retrying files without a terminal event after an interrupted batch', () => {
   const model = new AppController();
   model.files = [file(one), file(two)];
   model.running = true;
@@ -99,8 +99,8 @@ it('holds any file that has no terminal event when a reattached batch is interru
   expect(model.running).toBe(false);
   expect(model.restoredReviewIds).toEqual([two]);
   expect(model.statuses[two]).toBe('needs-review');
-  expect(model.startableFiles.map((entry) => entry.id)).not.toContain(two);
-  expect(model.error).toContain('recovery');
+  expect(model.startableFiles.map((entry) => entry.id)).toContain(two);
+  expect(model.error).toContain('retry');
   model.removeFile(two);
   expect(model.restoredReviewIds).toEqual([]);
 });

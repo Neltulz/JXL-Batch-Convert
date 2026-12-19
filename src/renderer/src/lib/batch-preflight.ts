@@ -66,7 +66,7 @@ interface PreflightContext {
 }
 
 export function summarizeBatch(candidates: InputFile[], s: Settings, context: PreflightContext): BatchPreflight {
-  const { statuses, results, recovered, inspected, encoderExists, capabilities } = context;
+  const { statuses, results, inspected, encoderExists, capabilities } = context;
   const issues: Issue[] = [];
   const conflicts: Issue[] = [];
   const blockers = new Set<string>();
@@ -79,26 +79,13 @@ export function summarizeBatch(candidates: InputFile[], s: Settings, context: Pr
     blockers.add('Photon noise needs VarDCT, a distance above 0, and an ISO above 0.');
   if (!s.protectOriginals && s.originalAction !== 'keep')
     blockers.add('Enable original protection or choose Keep originals.');
-  const unsafeRecovery = s.existingAction !== 'rename-new' || s.originalAction !== 'keep' ||
-    !s.protectOriginals || s.protectedOriginalAction !== 'keep';
-  if (unsafeRecovery && context.registryState && context.registryState !== 'fresh')
-    blockers.add('Recovery history is unverified. Choose Rename new, enable protection and select Keep for both original actions.');
-  const uncertainResult = (file: InputFile) => results[file.id]?.reviewIssue === 'output-uncertain';
-  const duplicates = duplicateOutputs(candidates.filter(file => !uncertainResult(file)), s);
+  const duplicates = duplicateOutputs(candidates, s);
   for (const file of candidates) {
     const result = results[file.id];
-    if (uncertainResult(file)) {
-      excluded++;
-      review++;
-      issues.push({ path: file.path, category: 'Needs review', reason: 'This file will be skipped. Check its output in Recovery before retrying.' });
-      continue;
-    }
     const details = inspected.get(file);
     if (!details) uninspected++;
     const blocked = duplicates.has(file.id)
       ? 'Duplicate planned output. Choose Rename new, change the naming settings or remove conflicting files.'
-      : unsafeRecovery && recovered.has(file.id)
-      ? 'Recovered files require Rename new, protection enabled and Keep for both original actions.'
       : admissionIssue(file, s);
     if (blocked) blockers.add('Resolve the marked batch conflicts below before continuing.');
     const conflict = blocked ?? formatIssue(file, s, details);

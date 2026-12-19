@@ -649,28 +649,6 @@ impl DropState {
             .map(|catalog| catalog.recovered_history.clone())
             .map_err(|_| "File catalog unavailable.".into())
     }
-    #[cfg(windows)]
-    pub(crate) fn merge_recovered_history(
-        &self,
-        entries: HashMap<(String, String), crate::source_identity::SourceIdentity>,
-    ) -> Result<(), String> {
-        let mut catalog = self
-            .catalog
-            .lock()
-            .map_err(|_| "File catalog unavailable.")?;
-        if entries.iter().any(|(key, value)| {
-            catalog
-                .recovered_history
-                .get(key)
-                .is_some_and(|existing| existing != value)
-        }) {
-            return Err(
-                "Recovered-source identity records conflict; review them before converting.".into(),
-            );
-        }
-        catalog.recovered_history.extend(entries);
-        Ok(())
-    }
     pub(crate) fn resolve_queue_entry(&self, id: &str) -> Result<(PathBuf, PathBuf), String> {
         let catalog = self
             .catalog

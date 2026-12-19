@@ -78,8 +78,24 @@ pub(crate) fn move_from_receipt_observed(
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FileRenameInfo, GetFinalPathNameByHandleW, SetFileInformationByHandle, DELETE,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_RENAME_INFO,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_RENAME_INFO, FILE_SHARE_READ,
     };
+    fn open_guarded(path: &Path, access: u32, cancel: &AtomicBool) -> io::Result<File> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Move cancelled"));
+            }
+            match OpenOptions::new().read(true).access_mode(access).share_mode(FILE_SHARE_READ)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path) {
+                Ok(file) => return Ok(file),
+                Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
     fn invalid(message: &str) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidInput, message)
     }
@@ -164,18 +180,8 @@ pub(crate) fn move_from_receipt_observed(
             .ok_or_else(|| invalid("Missing output parent"))?,
     )?;
     let journal = LockedDirectory::open(journal_dir)?;
-    let source_file = OpenOptions::new()
-        .read(true)
-        .access_mode(FILE_GENERIC_READ | DELETE)
-        .share_mode(0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(source)?;
-    let output_file = OpenOptions::new()
-        .read(true)
-        .access_mode(FILE_GENERIC_READ)
-        .share_mode(0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(output)?;
+    let source_file = open_guarded(source, FILE_GENERIC_READ | DELETE, cancel)?;
+    let output_file = open_guarded(output, FILE_GENERIC_READ, cancel)?;
     if norm(&final_path(&source_file)?)? != norm(source)?
         || norm(&final_path(&output_file)?)? != norm(output)?
     {
@@ -348,6 +354,34 @@ mod tests {
             fs::read(root.join("output.jxl")).unwrap(),
             b"verified image"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn move_allows_concurrent_readers_without_allowing_writers() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_SHARE_DELETE};
+        let (root, receipt) = fixture();
+        let source_reader = OpenOptions::new().read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(receipt.source_path()).unwrap();
+        let output_reader = OpenOptions::new().read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&receipt.destination).unwrap();
+        move_from_receipt(&receipt, &root.join("moved.png"), &root.join("journal"), &AtomicBool::new(false)).unwrap();
+        assert_eq!(fs::read(root.join("moved.png")).unwrap(), b"original");
+        drop((source_reader, output_reader));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn move_retries_a_short_lived_exclusive_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (root, receipt) = fixture();
+        let lock = OpenOptions::new().read(true).share_mode(0).open(receipt.source_path()).unwrap();
+        let release = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(350)); drop(lock); });
+        let result = move_from_receipt(&receipt, &root.join("moved.png"), &root.join("journal"), &AtomicBool::new(false));
+        release.join().unwrap();
+        result.unwrap();
+        assert_eq!(fs::read(root.join("moved.png")).unwrap(), b"original");
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

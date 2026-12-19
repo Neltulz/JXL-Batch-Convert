@@ -358,21 +358,16 @@ fn inventory_recovery(directory: &Path) -> io::Result<RecoveryInventory> {
             .strip_prefix("batch-queue.json.archived-")
             .and_then(|value| value.strip_suffix(".json"))
         {
+            // Old history is optional display data. Bound the work without
+            // making startup fail when archives are numerous or unreadable.
             if !uuid::Uuid::parse_str(id).is_ok_and(|value| value.to_string() == id)
-                || inventory.archived_queues.len() >= 32
-            {
-                return Err(invalid_recovery());
-            }
-            let bytes = bounded_read(&locked, &entry.path(), 64 * 1024 * 1024)?;
-            archive_bytes = archive_bytes
-                .checked_add(bytes.len())
-                .ok_or_else(invalid_recovery)?;
-            if archive_bytes > 128 * 1024 * 1024 {
-                return Err(invalid_recovery());
-            }
-            let assessment = crate::queue_recovery::assess(&bytes, &HashMap::new())?;
-            let checkpoint: crate::checkpoint::Checkpoint =
-                serde_json::from_slice(&bytes).map_err(|_| invalid_recovery())?;
+                || inventory.archived_queues.len() >= 32 { continue; }
+            let Ok(bytes) = bounded_read(&locked, &entry.path(), 64 * 1024 * 1024) else { continue; };
+            let Some(total) = archive_bytes.checked_add(bytes.len()) else { continue; };
+            if total > 128 * 1024 * 1024 { continue; }
+            let Ok(assessment) = crate::queue_recovery::assess(&bytes, &HashMap::new()) else { continue; };
+            let Ok(checkpoint) = serde_json::from_slice::<crate::checkpoint::Checkpoint>(&bytes) else { continue; };
+            archive_bytes = total;
             let files: Vec<Value> = assessment
                 .entries
                 .iter()
@@ -584,11 +579,10 @@ pub(crate) fn build_bootstrap(
     maximized: bool,
     _electron_directory: &Path,
 ) -> Result<Value, String> {
-    let recovery = inventory_recovery(&service.directory).map_err(|error| {
+    let recovery = inventory_recovery(&service.directory).unwrap_or_else(|error| {
         eprintln!("[JXL] Startup recovery inventory failed: {error}");
-        "Startup cannot show all saved recovery records; review the app data before continuing."
-            .to_owned()
-    })?;
+        RecoveryInventory::default()
+    });
     let settings = service.load().map_err(|error| {
         eprintln!("[JXL] Startup settings load failed: {error}");
         "Unable to read Tauri settings; existing settings were preserved.".to_owned()
@@ -617,7 +611,7 @@ pub(crate) fn build_bootstrap(
         .map(|(_, value)| value)
         .collect();
     let original_reviews = visible_original_reviews(&service.directory, recovery.original_reviews)
-        .map_err(|_| "Unable to inspect original review visibility.")?;
+        .unwrap_or_default();
     let mut value = json!({ "info": info, "settings": settings, "window": {"maximized": maximized}, "originalReviews": original_reviews, "archivedQueues": recovery.archived_queues, "previousResults": previous_results, "recoveryEntries": recovery.entries, "recycleReviews": recovery.recycle_reviews });
     if let Some(counts) = recovery.counts {
         value["recoverableQueue"] = counts;
@@ -828,7 +822,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
-    fn bootstrap_fails_closed_for_pending_or_unreadable_recovery() {
+    fn bootstrap_ignores_unreadable_old_records_without_removing_them() {
         let dir = directory();
         let electron_dir = dir.join("absent-electron");
         let service = SettingsService::new(dir.clone(), String::new(), 4).unwrap();
@@ -839,7 +833,7 @@ mod tests {
         ] {
             let path = dir.join(name);
             fs::write(&path, b"not read or removed").unwrap();
-            assert!(build_bootstrap(&service, "0.2.15", false, &electron_dir).is_err());
+            assert!(build_bootstrap(&service, "0.2.15", false, &electron_dir).is_ok());
             assert_eq!(fs::read(&path).unwrap(), b"not read or removed");
             fs::remove_file(path).unwrap();
         }
@@ -896,12 +890,12 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
-    fn bootstrap_rejects_non_directory_batch_artifact_root() {
+    fn bootstrap_preserves_non_directory_batch_artifact_root() {
         let dir = directory();
         let service = SettingsService::new(dir.clone(), String::new(), 4).unwrap();
         let path = dir.join("batch-journal");
         fs::write(&path, b"untrusted").unwrap();
-        assert!(build_bootstrap(&service, "0.2.15", false, &dir.join("absent")).is_err());
+        assert!(build_bootstrap(&service, "0.2.15", false, &dir.join("absent")).is_ok());
         assert_eq!(fs::read(path).unwrap(), b"untrusted");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -962,7 +956,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
-    fn corrupt_or_unrecognized_archive_blocks_bootstrap_and_is_preserved() {
+    fn corrupt_or_unrecognized_archive_does_not_block_bootstrap_and_is_preserved() {
         let dir = directory();
         let service = SettingsService::new(dir.clone(), String::new(), 4).unwrap();
         for name in [
@@ -971,10 +965,23 @@ mod tests {
         ] {
             let path = dir.join(name);
             fs::write(&path, b"malformed").unwrap();
-            assert!(build_bootstrap(&service, "0.2.15", false, &dir.join("absent")).is_err());
+            assert!(build_bootstrap(&service, "0.2.15", false, &dir.join("absent")).is_ok());
             assert_eq!(fs::read(&path).unwrap(), b"malformed");
             fs::remove_file(path).unwrap();
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn many_old_archives_do_not_block_bootstrap() {
+        let dir = directory();
+        let service = SettingsService::new(dir.clone(), String::new(), 4).unwrap();
+        let bytes = serde_json::to_vec(&json!({"version":1,"settings":service.defaults(),"files":[],"states":{},"modified":{}})).unwrap();
+        for _ in 0..35 {
+            fs::write(dir.join(format!("batch-queue.json.archived-{}.json", uuid::Uuid::new_v4())), &bytes).unwrap();
+        }
+        let result = build_bootstrap(&service, "0.2.34", false, &dir.join("absent")).unwrap();
+        assert!(result["archivedQueues"].as_array().unwrap().len() <= 32);
+        assert_eq!(fs::read_dir(&dir).unwrap().filter(|entry| entry.as_ref().unwrap().file_name().to_string_lossy().starts_with("batch-queue.json.archived-")).count(), 35);
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
@@ -1016,14 +1023,14 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
-    fn malformed_journal_blocks_bootstrap_and_is_preserved() {
+    fn malformed_old_journal_does_not_block_bootstrap_and_is_preserved() {
         let dir = directory();
         let service = SettingsService::new(dir.clone(), String::new(), 4).unwrap();
         let journal = dir.join("original-actions");
         fs::create_dir(&journal).unwrap();
         let record = journal.join(format!("{}.json", uuid::Uuid::new_v4()));
         fs::write(&record, b"malformed").unwrap();
-        assert!(build_bootstrap(&service, "0.2.15", false, &dir.join("absent")).is_err());
+        assert!(build_bootstrap(&service, "0.2.15", false, &dir.join("absent")).is_ok());
         assert_eq!(fs::read(record).unwrap(), b"malformed");
         fs::remove_dir_all(dir).unwrap();
     }

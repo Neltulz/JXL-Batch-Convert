@@ -204,7 +204,7 @@ fn inspect_progressive(bytes: &[u8]) -> io::Result<JpegEvidence> {
             if pos != bytes.len() || scans == 0 || !jfif {
                 return Err(bad());
             }
-            let (width, height) = frame.ok_or_else(bad)?;
+            let (width, height, _) = frame.ok_or_else(bad)?;
             return Ok(JpegEvidence {
                 width,
                 height,
@@ -246,9 +246,7 @@ fn inspect_progressive(bytes: &[u8]) -> io::Result<JpegEvidence> {
                 if data.len() != 15
                     || data[0] != 8
                     || data[5] != 3
-                    || data[6] != 1
-                    || data[9] != 2
-                    || data[12] != 3
+                    || !matches!([data[6], data[9], data[12]], [1, 2, 3] | [0, 1, 2])
                 {
                     return Err(bad());
                 }
@@ -266,7 +264,7 @@ fn inspect_progressive(bytes: &[u8]) -> io::Result<JpegEvidence> {
                         return Err(bad());
                     }
                 }
-                frame = Some((width, height));
+                frame = Some((width, height, data[6]));
             }
             0xda => {
                 if !jfif || frame.is_none() || !dqt || !dht || scans >= 128 || data.is_empty() {
@@ -277,17 +275,18 @@ fn inspect_progressive(bytes: &[u8]) -> io::Result<JpegEvidence> {
                     return Err(bad());
                 }
                 let mut seen = 0u8;
+                let base = frame.ok_or_else(bad)?.2;
                 for i in 0..count {
                     let id = data[1 + 2 * i];
                     let sel = data[2 + 2 * i];
-                    if !(1..=3).contains(&id)
-                        || seen & (1 << id) != 0
+                    if !(base..base + 3).contains(&id)
+                        || seen & (1 << (id - base)) != 0
                         || sel >> 4 > 3
                         || sel & 15 > 3
                     {
                         return Err(bad());
                     }
-                    seen |= 1 << id;
+                    seen |= 1 << (id - base);
                 }
                 let ss = data[1 + 2 * count];
                 let se = data[2 + 2 * count];
@@ -405,6 +404,23 @@ mod tests {
         bad[5] = 1;
         assert!(inspect_bytes(&bad).is_err());
         assert!(inspect_bytes(&vec![0; MAX_BYTES as usize + 1]).is_err());
+    }
+    #[test]
+    fn progressive_jfif_accepts_zero_based_component_ids() {
+        let mut data = marker_fixture();
+        let sof = data.windows(2).position(|v| v == [0xff, 0xc0]).unwrap();
+        data[sof + 1] = 0xc2;
+        data[sof + 10] = 0;
+        data[sof + 13] = 1;
+        data[sof + 16] = 2;
+        let scan = data.windows(2).position(|v| v == [0xff, 0xda]).unwrap();
+        data[scan + 5] = 0;
+        data[scan + 7] = 1;
+        data[scan + 9] = 2;
+        data[scan + 12] = 0;
+        assert_eq!((inspect_lossy_bytes(&data).unwrap().width, inspect_lossy_bytes(&data).unwrap().height), (3, 2));
+        data[scan + 9] = 3;
+        assert!(inspect_lossy_bytes(&data).is_err());
     }
     #[cfg(windows)]
     #[test]

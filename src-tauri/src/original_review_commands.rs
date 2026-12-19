@@ -86,12 +86,6 @@ pub async fn review_original(
         let confirmed = app.dialog().message(message).title("Confirm original move").kind(MessageDialogKind::Warning).buttons(MessageDialogButtons::OkCancel).blocking_show();
         if !confirmed { return Err("Move cancelled.".to_string()); }
         let _admission = crate::admission_lease::acquire(&registry_root).map_err(|_| "Another batch, recovery, or original action is active; the original was retained.")?;
-        crate::unresolved_output_gate::check(&registry_root, &journal).map_err(|error| error.to_string())?;
-        let (_lease, history, fresh) = crate::recovered_registry::acquire_batch_lease(&registry_root).map_err(|_| "Recovered-file history is unavailable; the original was retained.")?;
-        let source_identity = reviewed.receipt.source_identity();
-        if !fresh || history.contains_key(&(source_identity.device.clone(), source_identity.inode.clone())) {
-            return Err("Recovered or unverified original history requires review; the original was retained.".into());
-        }
         let approval = ReviewApproval::acknowledge_move(&reviewed.receipt, &target, true).map_err(|_| "Move approval is invalid.")?;
         let cancel = AtomicBool::new(false);
         let eligibility = original_eligibility::assess(Some(&reviewed.receipt), Policy { action: Action::Move, keep_if_not_smaller: reviewed.keep_if_not_smaller }, Some(approval), &cancel).map_err(|_| "Source or verified output changed; review again.")?.ok_or("Original is retained because the output is not smaller.")?;

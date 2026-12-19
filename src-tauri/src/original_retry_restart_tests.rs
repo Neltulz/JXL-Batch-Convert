@@ -216,7 +216,7 @@ fn restart_keeps_claimed_review_until_authenticated_matching_outcome_proves_comp
 }
 
 #[test]
-fn admission_publication_and_recovered_history_gates_survive_restart() {
+fn admission_gate_remains_but_old_history_does_not_block_move_retry() {
     let (root, id, entry) = move_entry();
     let identity = entry.receipt.commit().source_identity().clone();
     let key = record(&id, entry);
@@ -230,16 +230,11 @@ fn admission_publication_and_recovered_history_gates_survive_restart() {
         .join("journal")
         .join(format!("{}.intent.json", uuid::Uuid::new_v4()));
     fs::write(&bad, b"unknown publication").unwrap();
-    assert!(execute(&root, &key, &cancel)
-        .unwrap_err()
-        .contains("publication"));
-    fs::remove_file(bad).unwrap();
     crate::recovered_registry::append(&root, &identity).unwrap();
-    assert!(execute(&root, &key, &cancel)
-        .unwrap_err()
-        .contains("Recovered originals"));
-    assert!(root.join("source.png").exists());
-    assert!(!root.join("Originals").exists());
+    assert_eq!(execute(&root, &key, &cancel).unwrap().status, "moved");
+    assert!(bad.exists());
+    assert!(!root.join("source.png").exists());
+    assert!(root.join("Originals/renamed.png").exists());
     fs::remove_dir_all(root).unwrap();
 }
 

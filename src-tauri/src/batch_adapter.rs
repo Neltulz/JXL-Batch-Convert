@@ -305,35 +305,15 @@ fn no_overrides(v: &Option<Value>, selected: &std::collections::HashSet<&str>) -
             })
     })
 }
-pub(crate) const RECOVERED_POLICY_ERROR: &str = "Recovered files require Rename new, Keep originals, and protected originals set to Keep for review.";
-pub(crate) fn recovered_policy_is_safe(settings: &serde_json::Value) -> bool {
-    settings["existingAction"] == "rename-new"
-        && settings["originalAction"] == "keep"
-        && settings["protectOriginals"] == true
-        && settings["protectedOriginalAction"] == "keep"
-}
 #[cfg(windows)]
 fn load_recovered_policy(
     root: &std::path::Path,
-    catalog: &DropState,
-    settings: &Settings,
+    _catalog: &DropState,
+    _settings: &Settings,
 ) -> Result<Option<crate::recovered_registry::RegistryLease>, String> {
-    let value = serde_json::to_value(settings).map_err(|_| "Invalid batch settings.")?;
     match crate::recovered_registry::acquire_batch_lease(root) {
-        Ok((lease, history, fresh)) => {
-            if !fresh && !recovered_policy_is_safe(&value) {
-                return Err("This profile's earlier recovered-file history is unverified. Choose Rename new, Keep originals, and Keep for review for protected originals before converting.".into());
-            }
-            catalog.merge_recovered_history(history)?;
-            Ok(Some(lease))
-        }
-        Err(_) => {
-            if recovered_policy_is_safe(&value) {
-                Ok(None)
-            } else {
-                Err("Recovered-file history is unverified or unavailable. Choose Rename new, Keep originals, and Keep for review for protected originals before converting.".into())
-            }
-        }
+        Ok((lease, _, _)) => Ok(Some(lease)),
+        Err(_) => Ok(None),
     }
 }
 fn validate_request(
@@ -407,16 +387,6 @@ fn validate_request(
         }
     }
     let settings = Settings::parse(request.settings).map_err(|_| "Invalid batch settings.")?;
-    let policy = serde_json::to_value(&settings).map_err(|_| "Invalid batch settings.")?;
-    if !recovered_policy_is_safe(&policy)
-        && request.file_ids.iter().any(|id| {
-            catalog
-                .resolve_bound(id)
-                .is_ok_and(|(_, recovered)| recovered.is_some())
-        })
-    {
-        return Err(RECOVERED_POLICY_ERROR.into());
-    }
     validate_batch_settings(&settings)?;
     let mut unique = std::collections::HashSet::new();
     let mut entries = Vec::new();
@@ -534,22 +504,28 @@ pub async fn restore_renderer_session(
 
 #[cfg(windows)]
 fn preserve_previous_checkpoint(path: &std::path::Path) -> Result<(), String> {
-    let checkpoint = crate::checkpoint::QueueCheckpoint::new(path.to_path_buf());
-    if checkpoint.read().map_err(|_| "The previous batch record could not be read; it was retained for review.")?.is_none() {
+    if !path.try_exists().map_err(|_| "The previous batch record is unavailable.")? {
         return Ok(());
     }
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    let identity = crate::source_identity::SourceSnapshot::capture(path, &cancel)
-        .map_err(|_| "The previous batch record could not be safely preserved.")?.identity;
     let root = path.parent().ok_or("The batch record directory is unavailable.")?;
-    match crate::checkpoint_archive::archive(root, &identity, &cancel) {
-        Ok(crate::checkpoint_archive::ArchiveOutcome::Archived(_)) => Ok(()),
-        Ok(crate::checkpoint_archive::ArchiveOutcome::NeedsReview(_)) => Err("The previous batch record was moved but requires review before starting.".into()),
-        Err(error) => {
-            eprintln!("[JXL] Could not preserve previous batch record: {error}");
-            Err("The previous batch record could not be preserved; review recovery history before starting.".into())
+    for attempt in 0..=20 {
+        let result = crate::source_identity::SourceSnapshot::capture(path, &cancel)
+            .and_then(|snapshot| crate::checkpoint_archive::archive(root, &snapshot.identity, &cancel));
+        match result {
+            Ok(crate::checkpoint_archive::ArchiveOutcome::Archived(_)) => return Ok(()),
+            Ok(crate::checkpoint_archive::ArchiveOutcome::NeedsReview(_)) if !path.exists() => return Ok(()),
+            Ok(crate::checkpoint_archive::ArchiveOutcome::NeedsReview(_)) => return Err("The previous batch record is still in use. Close other instances and try again.".into()),
+            Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) && attempt < 20 => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(error) => {
+                eprintln!("[JXL] Could not preserve previous batch record: {error}");
+                return Err("The previous batch record could not be prepared. Close other instances and try again.".into());
+            }
         }
     }
+    unreachable!()
 }
 /// Only fixed, non-sensitive explanations may cross the renderer boundary.
 pub(crate) fn safe_unsupported_message(message: &str) -> Option<&str> {
@@ -924,16 +900,6 @@ pub async fn start_batch(
         eprintln!("[JXL] Abandoned temporary cleanup deferred: {error}");
     }
     #[cfg(windows)]
-    crate::unresolved_output_gate::check(
-        state
-            .paths
-            .checkpoint
-            .parent()
-            .ok_or("Recovery history directory is unavailable.")?,
-        &state.paths.journal,
-    )
-    .map_err(|error| error.to_string())?;
-    #[cfg(windows)]
     let registry_lease = load_recovered_policy(
         state
             .paths
@@ -1209,13 +1175,15 @@ mod tests {
         let archive = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
         assert_eq!(fs::read(archive).unwrap(), bytes);
         fs::write(&path, b"invalid checkpoint").unwrap();
-        assert!(super::preserve_previous_checkpoint(&path).is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"invalid checkpoint");
+        super::preserve_previous_checkpoint(&path).unwrap();
+        assert!(!path.exists());
+        assert!(fs::read_dir(&root).unwrap().any(|entry|
+            fs::read(entry.unwrap().path()).unwrap() == b"invalid checkpoint"));
         fs::remove_dir_all(root).unwrap();
     }
     #[cfg(windows)]
     #[test]
-    fn missing_or_corrupt_recovery_registry_only_allows_safe_policies() {
+    fn missing_or_corrupt_recovery_registry_does_not_block_new_batches() {
         use super::*;
         let root =
             std::env::temp_dir().join(format!("jxl-policy-registry-{}", uuid::Uuid::new_v4()));
@@ -1230,20 +1198,17 @@ mod tests {
         assert!(load_recovered_policy(&root, &catalog, &safe).is_ok());
         raw["originalAction"] = "move".into();
         let unsafe_settings = Settings::parse(raw).unwrap();
-        assert!(load_recovered_policy(&root, &catalog, &unsafe_settings)
-            .err()
-            .unwrap()
-            .contains("history is unverified"));
+        assert!(load_recovered_policy(&root, &catalog, &unsafe_settings).is_ok());
         crate::recovered_registry::initialize(&root).unwrap();
-        assert!(load_recovered_policy(&root, &catalog, &unsafe_settings).is_err());
+        assert!(load_recovered_policy(&root, &catalog, &unsafe_settings).is_ok());
         std::fs::write(root.join("recovered-provenance-v1"), b"interrupted").unwrap();
-        assert!(load_recovered_policy(&root, &catalog, &unsafe_settings).is_err());
+        assert!(load_recovered_policy(&root, &catalog, &unsafe_settings).is_ok());
         assert!(load_recovered_policy(&root, &catalog, &safe).is_ok());
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(windows)]
     #[test]
-    fn admission_reloads_durable_recovered_identities_after_restart() {
+    fn old_recovered_identities_do_not_restrict_a_new_batch() {
         use super::*;
         let root =
             std::env::temp_dir().join(format!("jxl-policy-restart-{}", uuid::Uuid::new_v4()));
@@ -1269,15 +1234,13 @@ mod tests {
         let settings = Settings::parse(raw).unwrap();
         load_recovered_policy(&root, &catalog, &settings).unwrap();
         let key = crate::source_identity::catalog_identity_key(&alias).unwrap();
-        assert_eq!(
-            catalog.recovered_history().unwrap().get(&key),
-            Some(&identity)
-        );
+        assert!(catalog.recovered_history().unwrap().get(&key).is_none());
+        assert_eq!(std::fs::read(&source).unwrap(), b"owned source");
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(windows)]
     #[test]
-    fn only_verified_fresh_profiles_allow_other_policies() {
+    fn old_or_unverified_profiles_do_not_block_new_batch_policies() {
         use super::*;
         let parent =
             std::env::temp_dir().join(format!("jxl-admission-fresh-{}", uuid::Uuid::new_v4()));
@@ -1290,11 +1253,11 @@ mod tests {
         let catalog = DropState::default();
         assert!(load_recovered_policy(&fresh, &catalog, &settings).is_ok());
         std::fs::remove_file(fresh.join("recovered-provenance-v1")).unwrap();
-        assert!(load_recovered_policy(&fresh, &catalog, &settings).is_err());
+        assert!(load_recovered_policy(&fresh, &catalog, &settings).is_ok());
         let old = parent.join("old");
         std::fs::create_dir(&old).unwrap();
         assert!(!crate::recovered_registry::prepare_new_profile(&old).unwrap());
-        assert!(load_recovered_policy(&old, &catalog, &settings).is_err());
+        assert!(load_recovered_policy(&old, &catalog, &settings).is_ok());
         std::fs::remove_dir_all(parent).unwrap();
     }
     #[cfg(all(windows, feature = "experimental-original-actions"))]

@@ -43,11 +43,9 @@ fn archive_inner(
         output_commit::journal_io::LockedDirectory,
         source_identity::{fingerprint, SourceSnapshot},
     };
-    use sha2::{Digest, Sha256};
     use std::{
         ffi::OsStr,
-        fs::{self, OpenOptions},
-        io::{Read, Seek},
+        fs::OpenOptions,
         mem::{offset_of, size_of},
         os::windows::{
             ffi::{OsStrExt, OsStringExt},
@@ -59,7 +57,7 @@ fn archive_inner(
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FileRenameInfo, GetFinalPathNameByHandleW, SetFileInformationByHandle, DELETE,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_RENAME_INFO,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_RENAME_INFO, FILE_SHARE_READ,
     };
 
     if !root.is_absolute() {
@@ -75,21 +73,21 @@ fn archive_inner(
             "Checkpoint archival requires a local drive",
         ));
     }
-    let guard = LockedDirectory::open(root)?;
+    let _guard = LockedDirectory::open(root)?;
     let source = root.join("batch-queue.json");
     let archive = root.join(format!("batch-queue.json.archived-{id}.json"));
     let snapshot = SourceSnapshot::capture(&source, cancel)?;
-    if snapshot.identity != *expected || expected.size > 64 * 1024 * 1024 {
+    if snapshot.identity != *expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Checkpoint changed or exceeds limit",
         ));
     }
     drop(snapshot);
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .access_mode(FILE_GENERIC_READ | DELETE)
-        .share_mode(0)
+        .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&source)?;
     if fingerprint(&file, cancel)? != *expected {
@@ -124,66 +122,6 @@ fn archive_inner(
             io::ErrorKind::InvalidData,
             "Checkpoint path changed",
         ));
-    }
-    let mut bytes = Vec::new();
-    file.rewind()?;
-    (&mut file)
-        .take(64 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != expected.size
-        || format!("{:x}", Sha256::digest(&bytes)) != expected.sha256
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Checkpoint content changed",
-        ));
-    }
-    crate::queue_recovery::assess(&bytes, &std::collections::HashMap::new())?;
-    let mut count = 0usize;
-    let mut total = expected.size;
-    for (index, entry) in fs::read_dir(root)?.enumerate() {
-        if index >= 100_000 {
-            return Err(io::Error::other(
-                "Checkpoint directory exceeds inventory limit",
-            ));
-        }
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            return Err(io::Error::other("Invalid archive filename"));
-        };
-        let Some(other) = name
-            .strip_prefix("batch-queue.json.archived-")
-            .and_then(|v| v.strip_suffix(".json"))
-        else {
-            continue;
-        };
-        if !uuid::Uuid::parse_str(other).is_ok_and(|v| v.to_string() == other) {
-            return Err(io::Error::other("Invalid existing archive"));
-        }
-        count += 1;
-        let existing = guard.read_locked(&entry.path())?;
-        let size = existing.metadata()?.len();
-        if size > 64 * 1024 * 1024 {
-            return Err(io::Error::other(
-                "Existing checkpoint archive exceeds limit",
-            ));
-        }
-        total = total
-            .checked_add(size)
-            .ok_or_else(|| io::Error::other("Archive size overflow"))?;
-        if count >= 32 || total > 128 * 1024 * 1024 {
-            return Err(io::Error::other("Checkpoint archive limit reached"));
-        }
-        let mut archived = Vec::new();
-        existing.take(size + 1).read_to_end(&mut archived)?;
-        if archived.len() as u64 != size {
-            return Err(io::Error::other("Existing checkpoint archive changed"));
-        }
-        crate::queue_recovery::assess(&archived, &std::collections::HashMap::new())?;
-    }
-    if total > 128 * 1024 * 1024 {
-        return Err(io::Error::other("Checkpoint archive limit reached"));
     }
     if cancel.load(Ordering::Acquire) {
         return Err(io::Error::new(
@@ -312,6 +250,18 @@ mod tests {
         fs::write(&source, b"changed and retained").unwrap();
         assert!(archive(&root, &identity, &AtomicBool::new(false)).is_err());
         assert_eq!(fs::read(&source).unwrap(), b"changed and retained");
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn previous_archive_count_or_corruption_does_not_block_a_new_batch() {
+        let (root, bytes, identity) = fixture();
+        for _ in 0..33 {
+            fs::write(root.join(format!("batch-queue.json.archived-{}.json", uuid::Uuid::new_v4())), b"old record").unwrap();
+        }
+        let result = archive(&root, &identity, &AtomicBool::new(false)).unwrap();
+        let ArchiveOutcome::Archived(path) = result else { panic!("unexpected interrupted archive"); };
+        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert!(!root.join("batch-queue.json").exists());
         fs::remove_dir_all(root).unwrap();
     }
 }

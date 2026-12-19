@@ -14,7 +14,7 @@ use std::{
     cell::Cell,
     io,
     path::{Path, PathBuf},
-    sync::{atomic::AtomicBool, mpsc::Sender, Arc},
+    sync::{atomic::{AtomicBool, Ordering}, mpsc::Sender, Arc},
 };
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(
@@ -132,12 +132,19 @@ impl MoveRuntime {
         notice: &Sender<MoveNotice>,
     ) -> io::Result<Option<PathBuf>> {
         let destination = policy.protected_destination(receipt.source_path())?;
-        let Some(eligibility) = crate::original_eligibility::assess_protected_move(
-            receipt,
-            &destination,
-            false, // Moving preserves the original even when the JXL is larger.
-            cancel,
-        )?
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let eligibility = loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "Move cancelled"));
+            }
+            match crate::original_eligibility::assess_protected_move(receipt, &destination, false, cancel) {
+                Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) && tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                result => break result?,
+            }
+        };
+        let Some(eligibility) = eligibility
         else {
             return Ok(None);
         };

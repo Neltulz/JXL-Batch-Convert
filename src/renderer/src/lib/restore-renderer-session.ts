@@ -49,7 +49,7 @@ export function restoreRendererSession(
         for (const file of snapshot.files) {
           if (model.restoredReviewIds.includes(file.id)) {
             model.statuses[file.id] = 'needs-review';
-            model.results[file.id] = { name: file.name, status: 'needs-review', message: 'Reloaded without a verified outcome. Review recovery information, then remove and re-add this file if appropriate.' };
+            model.results[file.id] = { name: file.name, status: 'needs-review', message: 'No completed conversion was recorded. You can retry this file.' };
           }
         }
       }
@@ -67,8 +67,6 @@ export function restoreRendererSession(
       pending.length = 0;
       buffering = false;
       cursor.restored = true;
-      if (!model.running && model.restoredReviewIds.length && !model.error)
-        model.error = 'Some reloaded files have no verified outcome. Review recovery information, then remove and re-add them if appropriate.';
       onready();
     } catch (error) {
       if (!disposed) {

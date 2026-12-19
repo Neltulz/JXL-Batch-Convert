@@ -99,30 +99,6 @@ pub fn run<G: FnMut(BatchEvent)>(
     )
 }
 
-#[cfg(windows)]
-fn enforce_recovery_policy_before_planning(
-    catalog: &DropState,
-    ids: &[String],
-    settings: &Settings,
-    history: &std::collections::HashMap<(String, String), crate::source_identity::SourceIdentity>,
-) -> io::Result<()> {
-    let value = serde_json::to_value(settings).map_err(io::Error::other)?;
-    if history.is_empty() || crate::batch_adapter::recovered_policy_is_safe(&value) {
-        return Ok(());
-    }
-    for id in ids {
-        let (path, direct) = catalog.resolve_bound(id).map_err(io::Error::other)?;
-        let key = crate::source_identity::catalog_identity_key(&path)?;
-        if direct.is_some() || history.contains_key(&key) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                crate::batch_adapter::RECOVERED_POLICY_ERROR,
-            ));
-        }
-    }
-    Ok(())
-}
-
 pub fn run_observed<
     G: for<'a> FnMut(
         crate::checkpointed_batch::CheckpointNotice<'a, crate::mixed_batch::MixedReceipt, io::Error>,
@@ -156,7 +132,6 @@ pub fn run_observed<
     #[cfg(windows)]
     let recovered_history = catalog.recovered_history().map_err(io::Error::other)?;
     #[cfg(windows)]
-    enforce_recovery_policy_before_planning(catalog, ids, global, &recovered_history)?;
     #[cfg(windows)]
     return run_resolved_observed_with_layout(
         |id| catalog.resolve_id(id).map_err(io::Error::other),
@@ -226,7 +201,6 @@ pub(crate) fn run_observed_auto<
     };
     let expected = |id: &str| catalog.resolve_bound(id).map_err(io::Error::other);
     let recovered_history = catalog.recovered_history().map_err(io::Error::other)?;
-    enforce_recovery_policy_before_planning(catalog, ids, global, &recovered_history)?;
     run_resolved_observed_with_layout(
         |id| catalog.resolve_id(id).map_err(io::Error::other),
         Some(&relative),
@@ -661,24 +635,9 @@ fn run_resolved_observed_with_layout<
         let snapshot = SourceSnapshot::capture(source, cancel)?;
         #[cfg(not(windows))]
         let identity = snapshot.identity.clone();
-        let recovered_alias = recovered_history
-            .and_then(|history| history.get(&(identity.device.clone(), identity.inode.clone())));
-        if recovered_identity.is_some() || recovered_alias.is_some() {
-            if !crate::batch_adapter::recovered_policy_is_safe(&raw_settings) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    crate::batch_adapter::RECOVERED_POLICY_ERROR,
-                ));
-            }
-        }
-        if let Some(expected) = recovered_identity.as_ref().or(recovered_alias) {
-            if identity != *expected {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Recovered source changed; review it again.",
-                ));
-            }
-        }
+        // A new batch binds each source to the freshly captured identity above.
+        // Old recovery records must not prevent a deliberate new conversion.
+        let _ = (&recovered_identity, recovered_history);
         #[cfg(windows)]
         let avif_depth = if is_avif && customized_output {
             let decoder = png_tools
@@ -1354,7 +1313,7 @@ mod tests {
         Settings::parse(v).unwrap()
     }
     #[test]
-    fn recovered_catalog_identity_is_rechecked_before_batch_acceptance() {
+    fn new_batch_captures_current_identity_after_old_recovery() {
         let root =
             std::env::temp_dir().join(format!("jxl-recovered-binding-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
@@ -1383,7 +1342,13 @@ mod tests {
             catalog.resolve_bound(&id).unwrap(),
             (source.clone(), Some(identity))
         );
-        fs::write(&source, b"replacement bytes").unwrap();
+        {
+            let mut png = png::Encoder::new(fs::File::create(&source).unwrap(), 1, 1);
+            png.set_color(png::ColorType::Rgb);
+            png.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+            png.write_header().unwrap().write_image_data(&[10, 20, 30]).unwrap();
+        }
+        let current = fs::read(&source).unwrap();
         let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -1416,13 +1381,14 @@ mod tests {
             &AtomicBool::new(false),
             |_| {},
         );
-        assert!(result.is_err());
-        assert!(!checkpoint.exists());
-        assert_eq!(fs::read(&source).unwrap(), b"replacement bytes");
+        let report = result.unwrap();
+        assert!(report.results.items.iter().any(|item| matches!(item, Some(crate::batch_scheduler::JobResult::Success(_)))));
+        assert!(checkpoint.exists());
+        assert_eq!(fs::read(&source).unwrap(), current);
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn recovered_policy_survives_readd_and_hardlink_alias_in_mixed_queues() {
+    fn old_recovery_history_does_not_block_readded_files_or_aliases() {
         let root =
             std::env::temp_dir().join(format!("jxl-recovery-policy-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
@@ -1468,48 +1434,9 @@ mod tests {
         };
         let alias_id = find_id(&alias);
         let normal_id = find_id(&normal);
-        let history = catalog.recovered_history().unwrap();
         let mut safe = serde_json::to_value(safe_settings()).unwrap();
         safe["existingAction"] = json!("rename-new");
         safe["protectOriginals"] = json!(true);
-        let safe_settings = Settings::parse(safe.clone()).unwrap();
-        assert!(enforce_recovery_policy_before_planning(
-            &catalog,
-            &[normal_id.clone(), alias_id.clone()],
-            &safe_settings,
-            &history
-        )
-        .is_ok());
-        for (key, value) in [
-            ("existingAction", json!("skip")),
-            ("originalAction", json!("move")),
-            ("protectOriginals", json!(false)),
-            ("protectedOriginalAction", json!("archive")),
-        ] {
-            let mut changed = safe.clone();
-            changed[key] = value;
-            let unsafe_settings = Settings::parse(changed).unwrap();
-            for recovered in [&id, &alias_id] {
-                let err = enforce_recovery_policy_before_planning(
-                    &catalog,
-                    &[normal_id.clone(), recovered.clone()],
-                    &unsafe_settings,
-                    &history,
-                )
-                .unwrap_err();
-                assert_eq!(
-                    err.to_string(),
-                    crate::batch_adapter::RECOVERED_POLICY_ERROR
-                );
-            }
-            assert!(enforce_recovery_policy_before_planning(
-                &catalog,
-                &[normal_id.clone()],
-                &unsafe_settings,
-                &history
-            )
-            .is_ok());
-        }
         let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -1533,7 +1460,7 @@ mod tests {
         let mut unsafe_value = safe.clone();
         unsafe_value["existingAction"] = json!("skip");
         let unsafe_settings = Settings::parse(unsafe_value).unwrap();
-        let blocked = run_observed(
+        let report = run_observed(
             &catalog,
             &[normal_id, alias_id],
             &unsafe_settings,
@@ -1548,11 +1475,8 @@ mod tests {
             &cancel,
             |_| {},
         );
-        assert_eq!(
-            blocked.err().unwrap().to_string(),
-            crate::batch_adapter::RECOVERED_POLICY_ERROR
-        );
-        assert!(!checkpoint.exists());
+        assert!(report.is_ok());
+        assert!(checkpoint.exists());
         assert_eq!(fs::read(&source).unwrap(), PNG);
         fs::remove_dir_all(root).unwrap();
     }

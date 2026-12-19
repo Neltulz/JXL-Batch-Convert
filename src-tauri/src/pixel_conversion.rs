@@ -1369,7 +1369,7 @@ fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Re
     let (mut dimensions, mut srgb, mut data_started, mut data_ended, mut end) =
         (None, false, false, false, false);
     let (mut indexed, mut palette_entries, mut transparency, mut physical) = (false, None, false, false);
-    let (mut gamma, mut chromaticity, mut icc) = (false, false, false);
+    let (mut gamma, mut chromaticity, mut icc, mut background, mut timestamp) = (false, false, false, false, false);
     while offset < data.len() {
         if data.len() - offset < 12 {
             return Err(invalid("Truncated PNG chunk"));
@@ -1474,6 +1474,28 @@ fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Re
             }
             b"pHYs" if dimensions.is_some() && !physical && !data_started && body.len() == 9 && body[8] <= 1 => {
                 physical = true;
+            }
+            b"bKGD" if dimensions.is_some() && !background && !data_started => {
+                let (_, _, _, _, gray, source_depth) = dimensions.unwrap();
+                let max = (1u32 << source_depth) - 1;
+                let valid = if indexed {
+                    body.len() == 1 && palette_entries.is_some_and(|n| usize::from(body[0]) < n)
+                } else if gray {
+                    body.len() == 2 && u32::from(u16::from_be_bytes([body[0], body[1]])) <= max
+                } else {
+                    body.len() == 6 && body.chunks_exact(2).all(|v| u32::from(u16::from_be_bytes([v[0], v[1]])) <= max)
+                };
+                if !valid { return Err(invalid("Invalid PNG background metadata")); }
+                background = true;
+            }
+            b"tIME" if dimensions.is_some() && !timestamp && body.len() == 7 => {
+                let year = u16::from_be_bytes([body[0], body[1]]);
+                if year == 0 || !(1..=12).contains(&body[2]) || !(1..=31).contains(&body[3])
+                    || body[4] > 23 || body[5] > 59 || body[6] > 60 {
+                    return Err(invalid("Invalid PNG modification time"));
+                }
+                if data_started { data_ended = true; }
+                timestamp = true;
             }
             b"tEXt" | b"zTXt" | b"iTXt" if dimensions.is_some() && valid_png_text(name, body) => {
                 if data_started { data_ended = true; }
@@ -2007,6 +2029,28 @@ mod tests {
                 assert!(inspect_png(&path, false).is_err());
                 assert!(inspect_png(&path, true).unwrap().1);
             }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn png_background_and_time_chunks_are_validated() {
+        let root = std::env::temp_dir().join(format!("png-ancillary-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        for (name, bg, time, valid) in [
+            ("valid", vec![0, 255, 0, 255, 0, 255], vec![7, 223, 7, 10, 19, 0, 48], true),
+            ("bad-background", vec![1, 0, 0, 255, 0, 255], vec![7, 223, 7, 10, 19, 0, 48], false),
+            ("bad-time", vec![0, 255, 0, 255, 0, 255], vec![7, 223, 13, 10, 19, 0, 48], false),
+        ] {
+            let path = root.join(format!("{name}.png"));
+            let mut file = File::create(&path).unwrap();
+            let mut encoder = png::Encoder::new(&mut file, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_chunk(png::chunk::ChunkType(*b"bKGD"), &bg).unwrap();
+            writer.write_chunk(png::chunk::ChunkType(*b"tIME"), &time).unwrap();
+            writer.write_image_data(&[1, 2, 3, 255]).unwrap();
+            drop(writer); drop(file);
+            assert_eq!(inspect_png(&path, true).is_ok(), valid, "{name}");
         }
         std::fs::remove_dir_all(root).unwrap();
     }

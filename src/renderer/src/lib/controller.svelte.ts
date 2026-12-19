@@ -453,10 +453,10 @@ export class AppController {
   confirming = $state(false);
   private planBatch(failedOnly: boolean) {
     const candidates = failedOnly
-      ? this.files.filter((file) => !this.restoredReviewIds.includes(file.id) && ['error', 'needs-review', 'reviewed'].includes(this.statuses[file.id]))
+      ? this.files.filter((file) => ['error', 'needs-review', 'reviewed'].includes(this.statuses[file.id]))
       : this.startableFiles;
     if (!candidates.length) return;
-    const files = candidates.filter((file) => this.results[file.id]?.reviewIssue !== 'output-uncertain');
+    const files = candidates;
     const settings = $state.snapshot(this.settings);
     const summary = summarizeBatch(candidates, settings, {
       statuses: this.statuses,
@@ -474,20 +474,6 @@ export class AppController {
     if (this.sessionRestoring || this.scanning || this.running || this.originalReviewBusy || this.preflight) return;
     const preview = this.planBatch(failedOnly)?.preview;
     if (!preview) return;
-    const pending = { ...preview, checkingPublication: true };
-    this.preflight = pending;
-    let blocked: boolean | undefined;
-    try {
-      blocked = await window.desktop.outputPublicationBlocked();
-    } catch {
-      // A failed IPC call gives no evidence about journal safety.
-    }
-    if (this.preflight !== pending) return;
-    if (blocked !== false) {
-      preview.blockers.push(blocked === true
-        ? 'Check Recovery for unfinished or unverified outputs before starting or retrying any batch.'
-        : 'Could not check for unresolved outputs. Cancel and try again.');
-    }
     this.preflight = preview;
   }
   cancelPreflight(): void {
@@ -543,10 +529,8 @@ export class AppController {
     }
   }
   get startableFiles(): InputFile[] {
-    const remaining = this.remainingFiles.filter((file) => !this.restoredReviewIds.includes(file.id));
-    return remaining.length ? remaining : this.files.filter(
-      (file) => !this.restoredReviewIds.includes(file.id) && this.results[file.id]?.reviewIssue !== 'output-uncertain'
-    );
+    const remaining = this.remainingFiles;
+    return remaining.length ? remaining : this.files;
   }
   get remainingFiles(): InputFile[] {
     return this.files.filter(
@@ -605,7 +589,7 @@ export class AppController {
   }
   openSourceReview(id: string): void {
     const file = this.files.find((entry) => entry.id === id);
-    if (file && this.results[id]?.reviewIssue !== 'output-uncertain' && /\.(?:iff|exr)$/i.test(file.path)) this.sourceReviewId = id;
+    if (file && /\.(?:iff|exr)$/i.test(file.path)) this.sourceReviewId = id;
   }
   applySourceReview(
     id: string,
@@ -1060,7 +1044,7 @@ export class AppController {
       this.paused = false;
       this.holdUnverifiedSessionFiles();
       void this.refreshOriginalRetries();
-      this.error = 'The previous conversion stopped unexpectedly. Review recovery information before retrying unresolved files.';
+      this.error = 'The previous conversion stopped unexpectedly. You can retry the unfinished files.';
     }
     if (event.type === 'finished') {
       this.holdUnverifiedSessionFiles();
@@ -1070,8 +1054,6 @@ export class AppController {
       this.paused = false;
       this.summary = event.summary;
       void this.refreshOriginalRetries();
-      if (this.restoredReviewIds.length && !this.error)
-        this.error = 'Some reloaded files have no verified outcome. Review recovery information, then remove and re-add them if appropriate.';
       if (this.clearSuccessful) {
         this.files = this.files.filter((file) => this.statuses[file.id] !== 'success');
         if (!this.files.some((file) => file.id === this.selectedId)) this.selectedId = '';
@@ -1100,7 +1082,7 @@ export class AppController {
     for (const file of this.files) {
       if (!pending.has(file.id)) continue;
       this.statuses[file.id] = 'needs-review';
-      this.results[file.id] = { name: file.name, status: 'needs-review', message: 'No verified conversion outcome was received. Review recovery information, then remove and re-add this file if appropriate.' };
+      this.results[file.id] = { name: file.name, status: 'needs-review', message: 'No conversion outcome was received. You can retry this file.' };
     }
     this.sessionPendingIds = [];
   }

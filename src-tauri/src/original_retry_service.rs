@@ -107,14 +107,6 @@ impl RetryService<'_> {
                 .lock_for_original_action()
                 .map_err(|e| e.to_string())?;
         }
-        crate::unresolved_output_gate::check(root, journal).map_err(|e| e.to_string())?;
-        let (_lease, history, fresh) = crate::recovered_registry::acquire_batch_lease(root)
-            .map_err(|_| "Recovered-file history unavailable. Original retained.")?;
-        let receipt = expected.receipt.commit();
-        let identity = receipt.source_identity();
-        if !fresh || history.contains_key(&(identity.device.clone(), identity.inode.clone())) {
-            return Err("Recovered originals require review. Original retained.".into());
-        }
         let cancel = AtomicBool::new(false);
         let candidate = match candidate {
             Candidate::Saved(saved) => Candidate::Saved(Box::new(

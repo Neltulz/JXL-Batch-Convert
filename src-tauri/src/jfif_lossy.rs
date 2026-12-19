@@ -9,6 +9,7 @@ use crate::{
     source_identity::{SourceIdentity, SourceSnapshot},
     verification::{verify_original_eligibility, SourceInfo},
 };
+use sha2::Digest;
 use std::{
     io,
     path::Path,
@@ -599,9 +600,7 @@ fn convert_inner(
         samples: 0,
         digest: pixel_lossless.then(sha2::Sha256::new),
     };
-    crate::stage_process::run_to_sink_limited(
-        reference_decoder,
-        &[
+    let mut reference_args: Vec<std::ffi::OsString> = vec![
             "-limit".into(),
             "thread".into(),
             "1".into(),
@@ -616,12 +615,22 @@ fn convert_inner(
             "0".into(),
             format!("JPEG:{name}").into(),
             "-auto-orient".into(),
+    ];
+    if photo.normalize_profile {
+        reference_args.push("-profile".into());
+        reference_args.push(approved_srgb.as_os_str().into());
+    }
+    reference_args.extend([
             "-colorspace".into(),
             "sRGB".into(),
             "-depth".into(),
             "8".into(),
-            "RGB:-".into(),
-        ],
+    ]);
+    let mut rgb_args = reference_args.clone();
+    rgb_args.push("RGB:-".into());
+    crate::stage_process::run_to_sink_limited(
+        reference_decoder,
+        &rgb_args,
         &mut rgb,
         samples,
         cancel,
@@ -632,24 +641,31 @@ fn convert_inner(
     let reference_digest = rgb.finish(samples)?;
     snapshot.assert_unchanged(cancel)?;
     let stage = crate::batch_staging::create_jxl(destination_dir, journal)?;
-    let args = encoder_arguments(source, Path::new("-"), encoding, 1, false)
-        .into_iter()
-        .map(Into::into)
-        .collect::<Vec<_>>();
-    let encoded = crate::process_runner::run_png_verification_binary(
-        tools.encoder,
-        &args,
-        cancel,
-        remaining(deadline)?,
-        LIMIT,
-    )
-    .map_err(io::Error::other)?;
-    let mut writer = stage.begin_stream(LIMIT as u64, cancel)?;
-    writer.write_chunk(&encoded, cancel)?;
-    writer.finish(cancel)?;
+    let mut encoded_digest = None;
+    if photo.normalize_profile {
+        let mut png_args = reference_args;
+        png_args.push("PNG:-".into());
+        let png = crate::process_runner::run_png_verification_binary(
+            reference_decoder, &png_args, cancel, remaining(deadline)?, LIMIT,
+        ).map_err(io::Error::other)?;
+        let args = encoder_arguments(Path::new("-"), Path::new("-"), encoding, 1, false)
+            .into_iter().map(Into::into).collect::<Vec<_>>();
+        crate::stage_process::encode_from_png(tools.encoder, &args, &png, &stage,
+            LIMIT as u64, cancel, remaining(deadline)?).map_err(io::Error::other)?;
+    } else {
+        let args = encoder_arguments(source, Path::new("-"), encoding, 1, false)
+            .into_iter().map(Into::into).collect::<Vec<_>>();
+        let encoded = crate::process_runner::run_png_verification_binary(
+            tools.encoder, &args, cancel, remaining(deadline)?, LIMIT,
+        ).map_err(io::Error::other)?;
+        use sha2::{Digest, Sha256};
+        encoded_digest = Some(format!("{:x}", Sha256::digest(&encoded)));
+        let mut writer = stage.begin_stream(LIMIT as u64, cancel)?;
+        writer.write_chunk(&encoded, cancel)?;
+        writer.finish(cancel)?;
+    }
     let verified = stage.capture_after_encoding(cancel)?;
-    use sha2::{Digest, Sha256};
-    if verified.identity().sha256 != format!("{:x}", Sha256::digest(&encoded)) {
+    if encoded_digest.is_some_and(|digest| verified.identity().sha256 != digest) {
         return Err(bad("Encoded stage changed"));
     }
     let output = SourceSnapshot::capture(stage.path(), cancel)?;
@@ -677,7 +693,7 @@ fn convert_inner(
         source_srgb_proven: true,
     };
     let mut matched_profile = false;
-    if let Some(icc) = photo.icc.as_ref() {
+    if let Some(icc) = photo.icc.as_ref().filter(|_| !photo.normalize_profile) {
         let profile_check = crate::jpeg_icc::verify_jxl_profile(
             stage.path(),
             reference_decoder,
@@ -760,7 +776,7 @@ fn convert_inner(
     ];
     // The embedded ICC has already been matched byte-for-byte. Converting it
     // again would alter the RGB values used for the independent exact check.
-    if !pixel_lossless || photo.icc.is_none() {
+    if !pixel_lossless || photo.icc.is_none() || photo.normalize_profile {
         decode_args.push("--color_space=RGB_D65_SRG_Rel_SRG".into());
     }
     crate::stage_process::run_to_sink_limited(
@@ -801,7 +817,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("jfif-selected-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         let bin = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("bin");
-        crate::jpeg_icc::inspect_photo(&source, &bin.join("imagemagick/sRGB.icc")).expect("JPEG inspection");
+        let photo = crate::jpeg_icc::inspect_photo(&source, &bin.join("imagemagick/sRGB.icc")).expect("JPEG inspection");
         let cancel = AtomicBool::new(false);
         let id = SourceSnapshot::capture(&source, &cancel).unwrap().identity;
         let result = convert(&source, &root, &root.join("journal"), Tools {
@@ -811,6 +827,16 @@ mod tests {
             &ResourceBudget::default(), ResourceReserves::new(64, 128).unwrap(),
             Duration::from_secs(120), &cancel, &id);
         assert!(result.is_ok(), "conversion failed: {:?}", result.err());
+        if photo.normalize_profile {
+            let mut lossless = standard_encoding(0.0, 7);
+            lossless.math_mode = "modular".into();
+            lossless.force_vardct = true;
+            let result = convert_inner(&source, &root, &root.join("journal"), Tools {
+                encoder: &bin.join("cjxl.exe"), decoder: &bin.join("djxl.exe"), inspector: &bin.join("jxlinfo.exe"),
+            }, &bin.join("imagemagick/magick.exe"), true, &lossless, &ResourceBudget::default(),
+                ResourceReserves::new(64, 128).unwrap(), Duration::from_secs(120), &cancel, &id, true);
+            assert!(result.is_ok(), "lossless comparison failed: {:?}", result.err());
+        }
     }
     #[cfg(windows)]
     #[test]
