@@ -34,6 +34,12 @@ export function formatIssue(file: InputFile, s: Settings, details?: FileDetails)
   const ext = file.extension.toLowerCase();
   if (!isConvertibleFormat(ext)) return `Cannot convert ${ext} files yet. Remove this file or convert it separately.`;
   const jpeg = isJpeg(ext);
+  if (jpeg && file.encodingOverrides) s = {
+    ...s,
+    distance: file.encodingOverrides.distance ?? s.distance,
+    effort: file.encodingOverrides.effort ?? s.effort,
+    outputBitDepth: file.encodingOverrides.outputBitDepth ?? s.outputBitDepth
+  };
   const pixels = s.forceVardct || s.outputBitDepth !== 'auto';
   const tiff = ext === '.tif' || ext === '.tiff';
   const transparency = s.alphaDistance !== 0 || !s.keepInvisible;

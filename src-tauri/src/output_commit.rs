@@ -249,6 +249,7 @@ pub struct CommitIntent {
 pub enum EncodingEvidence {
     LossyPixels,
     JpegTranscodeFallback,
+    JpegTranscodeComparison,
     IffRgba16StraightSrgb,
     IffRgba16StraightLinearSrgb,
     IffRgba16StraightAcesCg,
@@ -336,10 +337,11 @@ impl ArchiveEvidence {
         &self.output_identity
     }
 }
-/// Lossy publication evidence deliberately lacks the CommitReceipt capability
-/// accepted by original-file actions. Recovery records remain review-only.
+/// Lossy publication evidence retains its commit receipt for configured protected
+/// moves. Destructive original actions still require independent verification.
 #[derive(Debug)]
 pub struct LossyJfifReceipt {
+    commit: CommitReceipt,
     archive_evidence: ArchiveEvidence,
     pub intent_path: PathBuf,
     pub completion_path: PathBuf,
@@ -348,7 +350,7 @@ pub struct LossyJfifReceipt {
     output_bytes: u64,
     pub(crate) ancillary_metadata: bool,
 }
-/// WebP evidence cannot authorize mutation of the original.
+/// WebP publication evidence also supports configured protected moves.
 #[derive(Debug)]
 pub struct WebpReceipt {
     #[cfg(windows)]
@@ -357,7 +359,7 @@ pub struct WebpReceipt {
     pub output_bytes: u64,
     pub destination: PathBuf,
 }
-/// TGA evidence cannot authorize mutation of the original.
+/// TGA publication evidence also supports configured protected moves.
 #[derive(Debug)]
 pub struct TgaReceipt {
     #[cfg(windows)]
@@ -366,7 +368,7 @@ pub struct TgaReceipt {
     pub output_bytes: u64,
     pub destination: PathBuf,
 }
-/// BMP evidence cannot authorize mutation of the original.
+/// BMP publication evidence also supports configured protected moves.
 #[derive(Debug)]
 pub struct BmpPixelReceipt {
     #[cfg(windows)]
@@ -375,7 +377,7 @@ pub struct BmpPixelReceipt {
     pub output_bytes: u64,
     pub destination: PathBuf,
 }
-/// GIF evidence cannot authorize mutation of the original.
+/// GIF publication evidence also supports configured protected moves.
 #[derive(Debug)]
 pub struct GifReceipt {
     #[cfg(windows)]
@@ -384,14 +386,15 @@ pub struct GifReceipt {
     pub output_bytes: u64,
     pub destination: PathBuf,
 }
-/// HEIC evidence is never an original-file action capability.
+/// HEIC publication evidence supports configured protected moves.
 #[derive(Debug)]
 pub struct HeicReceipt {
+    pub(crate) commit: CommitReceipt,
     pub source_bytes: u64,
     pub output_bytes: u64,
     pub destination: PathBuf,
 }
-/// TIFF verification does not authorize any action on the original file.
+/// TIFF publication evidence also supports configured protected moves.
 #[derive(Debug)]
 pub struct TiffReceipt {
     #[cfg(windows)]
@@ -426,7 +429,7 @@ pub(crate) fn commit_tiff(
         source_bytes: receipt.source_identity.size,
         output_bytes: receipt.output_identity.size,
         destination: receipt.destination.clone(),
-        pending: (!lossy).then(|| crate::original_protection_evidence::PendingRaster::new(receipt)),
+        pending: Some(crate::original_protection_evidence::PendingRaster::new(receipt, !lossy)),
         depth,
     })
 }
@@ -455,7 +458,8 @@ pub(crate) fn commit_heic(
     Ok(HeicReceipt {
         source_bytes: receipt.source_identity.size,
         output_bytes: receipt.output_identity.size,
-        destination: receipt.destination,
+        destination: receipt.destination.clone(),
+        commit: receipt,
     })
 }
 #[cfg(windows)]
@@ -484,7 +488,7 @@ pub(crate) fn commit_webp(
         source_bytes: receipt.source_identity.size,
         output_bytes: receipt.output_identity.size,
         destination: receipt.destination.clone(),
-        pending: (matches!(evidence, EncodingEvidence::WebpSrgb8Lossless)).then(|| crate::original_protection_evidence::PendingRaster::new(receipt)),
+        pending: Some(crate::original_protection_evidence::PendingRaster::new(receipt, matches!(evidence, EncodingEvidence::WebpSrgb8Lossless))),
     })
 }
 #[cfg(windows)]
@@ -513,7 +517,7 @@ pub(crate) fn commit_tga(
         source_bytes: receipt.source_identity.size,
         output_bytes: receipt.output_identity.size,
         destination: receipt.destination.clone(),
-        pending: (matches!(evidence, EncodingEvidence::TgaSrgb8Lossless)).then(|| crate::original_protection_evidence::PendingRaster::new(receipt)),
+        pending: Some(crate::original_protection_evidence::PendingRaster::new(receipt, matches!(evidence, EncodingEvidence::TgaSrgb8Lossless))),
     })
 }
 #[cfg(windows)]
@@ -542,7 +546,7 @@ pub(crate) fn commit_bmp_pixel(
         source_bytes: receipt.source_identity.size,
         output_bytes: receipt.output_identity.size,
         destination: receipt.destination.clone(),
-        pending: (matches!(evidence, EncodingEvidence::BmpPixelSrgb8Lossless)).then(|| crate::original_protection_evidence::PendingRaster::new(receipt)),
+        pending: Some(crate::original_protection_evidence::PendingRaster::new(receipt, matches!(evidence, EncodingEvidence::BmpPixelSrgb8Lossless))),
     })
 }
 #[cfg(windows)]
@@ -571,12 +575,13 @@ pub(crate) fn commit_gif(
         source_bytes: receipt.source_identity.size,
         output_bytes: receipt.output_identity.size,
         destination: receipt.destination.clone(),
-        pending: (matches!(evidence, EncodingEvidence::GifSrgb8Lossless)).then(|| crate::original_protection_evidence::PendingRaster::new(receipt)),
+        pending: Some(crate::original_protection_evidence::PendingRaster::new(receipt, matches!(evidence, EncodingEvidence::GifSrgb8Lossless))),
     })
 }
-/// AVIF evidence is intentionally not a capability for original-file actions.
+/// AVIF publication evidence supports configured protected moves.
 #[derive(Debug)]
 pub struct AvifReceipt {
+    commit: CommitReceipt,
     archive_evidence: ArchiveEvidence,
     pub destination: PathBuf,
     pub intent_path: PathBuf,
@@ -585,6 +590,7 @@ pub struct AvifReceipt {
     output_bytes: u64,
 }
 impl AvifReceipt {
+    pub(crate) fn into_commit(self) -> CommitReceipt { self.commit }
     pub(crate) fn archive_evidence(&self) -> &ArchiveEvidence {
         &self.archive_evidence
     }
@@ -620,12 +626,14 @@ pub(crate) fn commit_avif(
         archive_evidence: ArchiveEvidence::from_commit(&receipt),
         source_bytes: receipt.source_identity.size,
         output_bytes: receipt.output_identity.size,
-        destination: receipt.destination,
-        intent_path: receipt.intent_path,
-        completion_path: receipt.completion_path,
+        destination: receipt.destination.clone(),
+        intent_path: receipt.intent_path.clone(),
+        completion_path: receipt.completion_path.clone(),
+        commit: receipt,
     })
 }
 impl LossyJfifReceipt {
+    pub(crate) fn into_commit(self) -> CommitReceipt { self.commit }
     pub(crate) fn archive_evidence(&self) -> &ArchiveEvidence {
         &self.archive_evidence
     }
@@ -636,10 +644,10 @@ impl LossyJfifReceipt {
         self.output_bytes
     }
 }
-/// IFF RGBA16 publication is review-only and cannot be used as the
-/// CommitReceipt capability required by any original-file action.
+/// IFF RGBA16 publication evidence supports configured protected moves.
 #[derive(Debug)]
 pub struct IffRgba16Receipt {
+    commit: CommitReceipt,
     archive_evidence: ArchiveEvidence,
     pub intent_path: PathBuf,
     pub completion_path: PathBuf,
@@ -649,13 +657,15 @@ pub struct IffRgba16Receipt {
     pub output_bytes: u64,
 }
 impl IffRgba16Receipt {
+    pub(crate) fn into_commit(self) -> CommitReceipt { self.commit }
     pub(crate) fn archive_evidence(&self) -> &ArchiveEvidence {
         &self.archive_evidence
     }
 }
-/// JXR publication is review-only and grants no original-file action authority.
+/// JXR publication evidence supports configured protected moves.
 #[derive(Debug)]
 pub struct JxrSdrReceipt {
+    commit: CommitReceipt,
     archive_evidence: ArchiveEvidence,
     pub intent_path: PathBuf,
     pub completion_path: PathBuf,
@@ -664,6 +674,7 @@ pub struct JxrSdrReceipt {
     pub output_bytes: u64,
 }
 impl JxrSdrReceipt {
+    pub(crate) fn into_commit(self) -> CommitReceipt { self.commit }
     pub(crate) fn archive_evidence(&self) -> &ArchiveEvidence {
         &self.archive_evidence
     }
@@ -818,6 +829,7 @@ pub(crate) fn commit_exr_rgb(
 
 #[derive(Debug)]
 pub struct LossyExrReceipt {
+    commit: CommitReceipt,
     archive_evidence: ArchiveEvidence,
     pub destination: PathBuf,
     pub intent_path: PathBuf,
@@ -826,6 +838,7 @@ pub struct LossyExrReceipt {
     output_bytes: u64,
 }
 impl LossyExrReceipt {
+    pub(crate) fn into_commit(self) -> CommitReceipt { self.commit }
     pub(crate) fn archive_evidence(&self) -> &ArchiveEvidence {
         &self.archive_evidence
     }
@@ -857,9 +870,10 @@ pub(crate) fn commit_lossy_exr(
         archive_evidence: ArchiveEvidence::from_commit(&receipt),
         source_bytes: receipt.source_identity.size,
         output_bytes: receipt.output_identity.size,
-        destination: receipt.destination,
-        intent_path: receipt.intent_path,
-        completion_path: receipt.completion_path,
+        destination: receipt.destination.clone(),
+        intent_path: receipt.intent_path.clone(),
+        completion_path: receipt.completion_path.clone(),
+        commit: receipt,
     })
 }
 #[cfg(windows)]
@@ -916,9 +930,10 @@ pub(crate) fn commit_lossy_jfif_with_policy(
         source_bytes: receipt.source_identity.size,
         output_bytes: receipt.output_identity.size,
         ancillary_metadata,
-        intent_path: receipt.intent_path,
-        completion_path: receipt.completion_path,
-        destination: receipt.destination,
+        intent_path: receipt.intent_path.clone(),
+        completion_path: receipt.completion_path.clone(),
+        destination: receipt.destination.clone(),
+        commit: receipt,
     })
 }
 
@@ -957,12 +972,13 @@ pub(crate) fn commit_iff_rgba16_with_times(
     )?;
     Ok(IffRgba16Receipt {
         archive_evidence: ArchiveEvidence::from_commit(&receipt),
-        intent_path: receipt.intent_path,
-        completion_path: receipt.completion_path,
-        destination: receipt.destination,
+        intent_path: receipt.intent_path.clone(),
+        completion_path: receipt.completion_path.clone(),
+        destination: receipt.destination.clone(),
         color,
         source_bytes: receipt.source_identity.size,
         output_bytes: receipt.output_identity.size,
+        commit: receipt,
     })
 }
 
@@ -1002,11 +1018,12 @@ pub(crate) fn commit_jxr_sdr_with_times(
     )?;
     Ok(JxrSdrReceipt {
         archive_evidence: ArchiveEvidence::from_commit(&receipt),
-        intent_path: receipt.intent_path,
-        completion_path: receipt.completion_path,
-        destination: receipt.destination,
+        intent_path: receipt.intent_path.clone(),
+        completion_path: receipt.completion_path.clone(),
+        destination: receipt.destination.clone(),
         source_bytes: receipt.source_identity.size,
         output_bytes: receipt.output_identity.size,
+        commit: receipt,
     })
 }
 
@@ -1076,6 +1093,7 @@ pub(crate) fn commit_png_with_policy(
 }
 #[derive(Debug)]
 pub struct FallbackJpegReceipt {
+    pub(crate) commit: Option<CommitReceipt>,
     pub retained_stage: Option<PathBuf>,
     pub destination: PathBuf,
     pub intent_path: PathBuf,
@@ -1092,6 +1110,19 @@ pub(crate) fn commit_jpeg_fallback(
     retry: Option<RenameRetry<'_>>,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
 ) -> io::Result<FallbackJpegReceipt> {
+    commit_verified_jpeg(converted, source, destination, cancel, retry, timestamps, EncodingEvidence::JpegTranscodeFallback)
+}
+
+#[cfg(windows)]
+pub(crate) fn commit_verified_jpeg(
+    converted: ConvertedStage,
+    source: &Path,
+    destination: &Path,
+    cancel: &AtomicBool,
+    retry: Option<RenameRetry<'_>>,
+    timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
+    evidence: EncodingEvidence,
+) -> io::Result<FallbackJpegReceipt> {
     let receipt = commit_converted_with_policy(
         converted,
         source,
@@ -1099,15 +1130,16 @@ pub(crate) fn commit_jpeg_fallback(
         cancel,
         retry,
         timestamps,
-        Some(EncodingEvidence::JpegTranscodeFallback),
+        Some(evidence),
     )?;
     Ok(FallbackJpegReceipt {
         retained_stage: None,
         source_bytes: receipt.source_identity.size,
         output_bytes: receipt.output_identity.size,
-        destination: receipt.destination,
-        intent_path: receipt.intent_path,
-        completion_path: receipt.completion_path,
+        destination: receipt.destination.clone(),
+        intent_path: receipt.intent_path.clone(),
+        completion_path: receipt.completion_path.clone(),
+        commit: Some(receipt),
     })
 }
 fn commit_converted_with_policy(

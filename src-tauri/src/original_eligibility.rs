@@ -203,7 +203,8 @@ pub(crate) fn assess_protected_move(
     if keep_if_not_smaller && output.identity.size >= source.identity.size {
         return Ok(None);
     }
-    verify_single_stream_and_link(source.path())?;
+    // A same-volume handle rename preserves named streams and other links.
+    // Destructive actions perform the stricter stream and link check separately.
     source.assert_unchanged(cancel)?;
     output.assert_unchanged(cancel)?;
     Ok(Some(Eligibility {
@@ -231,6 +232,7 @@ pub fn assess_automatic_recycle(
     let mut eligibility =
         assess_automatic_verified(verified, parent, true, keep_if_not_smaller, cancel)?;
     if let Some(value) = eligibility.as_mut() {
+        verify_single_stream_and_link(value.source.path())?;
         value.action = Action::Recycle;
     }
     Ok(eligibility)
@@ -254,6 +256,7 @@ pub fn assess_automatic_verified_delete(
         cancel,
     )?;
     if let Some(value) = eligibility.as_mut() {
+        verify_single_stream_and_link(value.source.path())?;
         value.action = Action::Delete;
         value.approved_destination = None;
     }

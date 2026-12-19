@@ -671,6 +671,7 @@ fn map_progress(
             let (status, message) = match status {
                 FileStatus::Succeeded => ("success", "Converted."),
                 FileStatus::SucceededPixelLossless => ("success", "Pixel lossless was selected within the configured size limit."),
+                FileStatus::SucceededJpegComparison => ("success", "Byte-exact JPEG transcode was selected within the configured size limit."),
                 FileStatus::SucceededFallback => (
                     "success",
                     "Converted using lossless JPEG transcode fallback.",

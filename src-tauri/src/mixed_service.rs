@@ -593,8 +593,11 @@ fn run_resolved_observed_with_layout<
         return Err(io::Error::new(io::ErrorKind::Unsupported,
             "Photon noise is currently supported for PNG and JPEG input only."));
     }
-    if raw_settings["noise"] == true && !encoding.encoder().needs_jpeg_pixel_encoding()
-        && inputs.iter().any(|input| matches!(input.extension.as_str(), "jpg" | "jpeg" | "jpe" | "jfif")) {
+    let effective_jpeg = |id: &str| choices.encoding.get(id).and_then(Option::as_ref)
+        .map_or_else(|| encoding.encoder().clone(), |v| v.apply_to(encoding.encoder()));
+    if raw_settings["noise"] == true && inputs.iter().any(|input|
+        matches!(input.extension.as_str(), "jpg" | "jpeg" | "jpe" | "jfif")
+            && !effective_jpeg(input.id).needs_jpeg_pixel_encoding()) {
         return Err(io::Error::new(io::ErrorKind::Unsupported,
             "Photon noise requires JPEG pixel re-encoding."));
     }
@@ -791,8 +794,9 @@ fn run_resolved_observed_with_layout<
         let is_tga = matches!(extension.as_str(), "tga" | "icb" | "vda" | "vst");
         let is_tiff = matches!(extension.as_str(), "tif" | "tiff");
         let is_heic = matches!(extension.as_str(), "heic" | "heif");
-        let is_jfif = is_jpeg && encoding.encoder().needs_jpeg_pixel_encoding();
-        let is_lossy_jfif = is_jfif && encoding.encoder().distance > 0.0;
+        let jpeg = is_jpeg.then(|| effective_jpeg(id));
+        let is_jfif = jpeg.as_ref().is_some_and(|v| v.needs_jpeg_pixel_encoding());
+        let is_lossy_jfif = is_jfif && jpeg.as_ref().is_some_and(|v| v.distance > 0.0);
         let is_transcode = is_jpeg && !is_jfif;
         if !unsupported && specific && !prepared_outputs.contains_key(&relative) {
             let prepared = output_grants
@@ -844,7 +848,7 @@ fn run_resolved_observed_with_layout<
         if extension == "jxl" && destination.to_string_lossy().eq_ignore_ascii_case(&source.to_string_lossy()) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "JXL output cannot replace its source; choose Rename new or another output folder."));
         }
-        if extension == "jxl" && destination.try_exists()? {
+        if (extension == "jxl" || (is_lossy_jfif && raw_settings["compareJpegTranscode"] == true)) && destination.try_exists()? {
             let target = SourceSnapshot::capture(&destination, cancel)?.identity;
             if target.device == identity.device && target.inode == identity.inode {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "JXL output cannot replace its source; choose Rename new or another output folder."));
@@ -871,9 +875,28 @@ fn run_resolved_observed_with_layout<
                 Some((base_lossless, target))
             }
         } else { None };
+        let transcode_plan = if !unsupported && is_lossy_jfif && raw_settings["compareJpegTranscode"] == true {
+            let alt = crate::mixed_output_plan::jpeg_transcode_base(&source, global, &relative, false)?;
+            let target = if alt == base {
+                destination.clone()
+            } else if let Some((_, target)) = lossless_plan.as_ref().filter(|(pixel, _)| *pixel == alt) {
+                target.clone()
+            } else {
+                let target = crate::mixed_output_plan::choose(&alt, rename_new, &mut outputs)?;
+                if target.try_exists()? {
+                    let existing = SourceSnapshot::capture(&target, cancel)?.identity;
+                    if existing.device == identity.device && existing.inode == identity.inode {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "JPEG comparison cannot replace its source."));
+                    }
+                }
+                if replace { replacements.capture(id, &target, cancel)?; }
+                target
+            };
+            Some(target)
+        } else { None };
         if replace && !unsupported {
             replacements.capture(id, &destination, cancel)?;
-            if !compare && is_jfif && (is_lossy_jfif || raw_settings["preset"] == "lossless") && raw_settings["jpegFallback"] == true && raw_settings["outputBitDepth"] == "auto" {
+            if !compare && transcode_plan.is_none() && is_jfif && (is_lossy_jfif || raw_settings["preset"] == "lossless") && raw_settings["jpegFallback"] == true && jpeg.as_ref().is_some_and(|v| matches!(v.output_bit_depth, crate::encoder_arguments::OutputBitDepth::Auto)) {
                 let fallback = crate::mixed_output_plan::jpeg_fallback_base(&source, global, &relative)?;
                 if fallback != destination {
                     crate::mixed_output_plan::choose(&fallback, false, &mut outputs)?;
@@ -892,6 +915,7 @@ fn run_resolved_observed_with_layout<
         if !unsupported {
             file["plannedOutput"] = json!(destination);
         }
+        if let Some(target) = &transcode_plan { file["jpegTranscodeOutput"] = json!(target); }
         if let Some((_, target)) = &lossless_plan { file["losslessOutput"] = json!(target); }
         if let Some(depth) = avif_depth {
             file["avifSourceDepth"] = json!(depth);

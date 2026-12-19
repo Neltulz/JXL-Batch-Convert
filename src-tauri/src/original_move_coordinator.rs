@@ -480,10 +480,16 @@ mod tests {
     };
     use std::{fs, sync::mpsc};
     fn fixture() -> (PathBuf, DropState, String, CommitReceipt) {
+        fixture_with_stream(false)
+    }
+    fn fixture_with_stream(with_stream: bool) -> (PathBuf, DropState, String, CommitReceipt) {
         let root = std::env::temp_dir().join(format!("move-coordinate-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         let source = root.join("source.png");
         fs::write(&source, b"original source pixels").unwrap();
+        if with_stream {
+            fs::write(format!("{}:extra", source.display()), b"stream data").unwrap();
+        }
         let cancel = AtomicBool::new(false);
         let stage = StagedOutput::create(&root, &root.join("journal")).unwrap();
         stage
@@ -595,6 +601,25 @@ mod tests {
         )
         .unwrap();
         assert!(!input.moves_protected());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn protected_move_preserves_alternate_streams() {
+        let (root, catalog, id, receipt) = fixture_with_stream(true);
+        let runtime = runtime_for(&root, &catalog);
+        let (send, _) = mpsc::channel();
+        let mut settings = serde_json::to_value(crate::settings::Settings::defaults("", 4)).unwrap();
+        settings["protectedOriginalAction"] = "move".into();
+        settings["keepOriginalIfNotSmaller"] = false.into();
+        let policy = crate::original_auto_move::AutomaticMovePolicy::from_settings(
+            &crate::settings::Settings::parse(settings).unwrap(),
+        ).unwrap();
+        let destination = tauri::async_runtime::block_on(runtime.move_protected(
+            &id, &receipt, &policy, &AtomicBool::new(false), &send,
+        )).unwrap().unwrap();
+        assert_eq!(fs::read(format!("{}:extra", destination.display())).unwrap(), b"stream data");
+        assert!(!receipt.source_path().exists());
         fs::remove_dir_all(root).unwrap();
     }
 

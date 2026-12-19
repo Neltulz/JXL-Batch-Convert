@@ -15,7 +15,7 @@ export const advancedHelp = {
   },
   jpeg: {
     heading: 'JPEG handling',
-    text: 'Lossless comparison uses two pixel encodes when JPEG pixels are re-encoded. JPEG reconstruction skips comparison; turn off comparison to use the JPEG fallback. Re-encode with lossless fallback first encodes JPEG pixels at the selected quality. The Lossless preset preserves decoded pixels exactly. If the JXL is larger than the source JPEG, the app tries a byte-exact JPEG transcode; if that is also larger, it skips the file and keeps the original. When lossless pixel verification is unavailable, it tries the byte-exact transcode directly. Unreadable files report an error and keep the original.',
+    text: 'When JPEG pixels are re-encoded, comparison can also try pixel-lossless encoding and a lossless JPEG transcode. A transcode preserves the original JPEG file for exact recovery. Direct JPEG transcoding skips comparison. Turn off comparison to use the JPEG fallback. Re-encode with lossless fallback first encodes JPEG pixels at the selected quality. If the JXL is larger than the source JPEG, the app tries a byte-exact JPEG transcode; if that is also larger, it skips the file and keeps the original. When lossless pixel verification is unavailable, it tries the byte-exact transcode directly. Unreadable files report an error and keep the original.',
     footer: 'Recommended: re-encode with lossless fallback.',
     tone: 'positive'
   },

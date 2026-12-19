@@ -368,6 +368,9 @@ pub(crate) fn pixel_lossless_base(source: &Path, global: &Settings, per_file: Op
     value["alphaDistance"] = 0.into();
     value["keepInvisible"] = true.into();
     let extension = source.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    if matches!(extension.as_str(), "jpg" | "jpeg" | "jpe" | "jfif") {
+        value["forceVardct"] = true.into();
+    }
     // These specialized pipelines verify a fixed effort-4 lossless encoding.
     let fixed_effort = matches!(extension.as_str(), "exr" | "avif");
     if fixed_effort { value["effort"] = 4.into(); }
@@ -393,13 +396,26 @@ pub(crate) fn jpeg_fallback_base(
     global: &Settings,
     relative: &Path,
 ) -> io::Result<PathBuf> {
+    jpeg_transcode_base(source, global, relative, true)
+}
+
+pub(crate) fn jpeg_transcode_base(
+    source: &Path,
+    global: &Settings,
+    relative: &Path,
+    fallback: bool,
+) -> io::Result<PathBuf> {
     let mut value = serde_json::to_value(global).map_err(io::Error::other)?;
     value["forceVardct"] = false.into();
     value["mathMode"] = "modular".into();
     value["outputBitDepth"] = "auto".into();
     value["distance"] = 0.into();
     value["effort"] = 7.into();
-    value["appendNames"] = true.into();
+    if fallback {
+        value["appendNames"] = true.into();
+    } else {
+        value["progressive"] = false.into();
+    }
     value["noise"] = false.into();
     let actual = Settings::parse(value).map_err(io::Error::other)?;
     base_with_relative(source, &actual, None, relative)

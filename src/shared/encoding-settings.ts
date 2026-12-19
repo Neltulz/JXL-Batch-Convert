@@ -20,6 +20,7 @@ export function resetEncodingPage(
         showQuality: defaults.showQuality,
         effort: defaults.effort,
         compareNearLossless: defaults.compareNearLossless,
+        compareJpegTranscode: defaults.compareJpegTranscode,
         compareLosslessThresholdPercent: defaults.compareLosslessThresholdPercent
       };
     case 'cpu':

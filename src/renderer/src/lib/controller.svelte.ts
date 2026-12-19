@@ -517,7 +517,8 @@ export class AppController {
     this.sessionPendingIds = files.map((file) => file.id);
     this.cancelling = false;
     this.addLog('info', `Preparing batch: checking ${files.length} files.`);
-    if (s.compareNearLossless && files.some(file => (file.encodingOverrides?.distance ?? s.distance) > 0)) this.addLog('info', `Eligible files are encoded twice; pixel lossless is kept if it is no more than ${s.compareLosslessThresholdPercent}% larger.`);
+    if ((s.compareNearLossless || s.compareJpegTranscode) && files.some(file => (file.encodingOverrides?.distance ?? s.distance) > 0))
+      this.addLog('info', `Eligible files are compared against the smallest output. Preferred lossless results may be up to ${s.compareLosslessThresholdPercent}% larger; JPEG transcode takes priority over pixel lossless.`);
     if (files.some((file) => /\.png$/i.test(file.path))) {
       this.addLog('warning', 'PNG text and resolution metadata may not be preserved in the JXL. Protected-original settings apply.');
     }

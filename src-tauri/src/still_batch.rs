@@ -1,4 +1,4 @@
-//! Single composite or static raster job. Original actions are never authorized.
+//! Single composite or static raster job with publication evidence for protected moves.
 use crate::{
     batch_scheduler::BatchControl,
     checkpointed_batch::Outcome,
@@ -29,6 +29,7 @@ pub struct StillJob {
 }
 
 pub struct StillReceipt {
+    pub(crate) commit: crate::output_commit::CommitReceipt,
     pub destination: PathBuf,
     pub source_bytes: u64,
     pub output_bytes: u64,
@@ -141,11 +142,12 @@ pub async fn execute(
             None,
             timestamps,
         )?;
-        // Only return statistics. No original-action capability leaves this executor.
+        // Retain publication evidence for a configured protected move.
         Ok(StillReceipt {
             source_bytes: receipt.source_identity().size,
             output_bytes: receipt.output_identity().size,
-            destination: receipt.destination,
+            destination: receipt.destination.clone(),
+            commit: receipt,
         })
     }
     .await;

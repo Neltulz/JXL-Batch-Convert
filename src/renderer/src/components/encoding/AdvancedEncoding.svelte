@@ -36,7 +36,7 @@
   const defaults = defaultSettings();
   const performanceDisabled = $derived(onlyJpegTranscode || noPerformanceInputs);
   function jpegMode(value: Settings): 'transcode' | 'fallback' | 'encode' {
-    if (value.distance > 0 && value.compareNearLossless && (value.forceVardct || value.outputBitDepth !== 'auto')) return 'encode';
+    if (value.distance > 0 && (value.compareNearLossless || value.compareJpegTranscode) && (value.forceVardct || value.outputBitDepth !== 'auto')) return 'encode';
     return !value.forceVardct && value.outputBitDepth === 'auto'
       ? 'transcode'
       : value.jpegFallback && value.outputBitDepth === 'auto' && (value.distance > 0 || value.preset === 'lossless')
@@ -165,6 +165,7 @@
           outputBitDepth: settings.outputBitDepth,
           distance: settings.distance,
           compareNearLossless: settings.compareNearLossless,
+          compareJpegTranscode: settings.compareJpegTranscode,
           preset: settings.preset
         })
           ? () => update({ forceVardct: defaults.forceVardct, jpegFallback: defaults.jpegFallback })
@@ -183,11 +184,11 @@
             <option value="transcode" disabled={settings.outputBitDepth !== 'auto'}>
               Lossless JPEG transcode
             </option>
-            <option value="encode">{settings.distance > 0 && settings.compareNearLossless
-              ? 'Compare both pixel encodes' : 'Re-encode pixels'}</option>
+            <option value="encode">{settings.distance > 0 && (settings.compareNearLossless || settings.compareJpegTranscode)
+              ? 'Re-encode with comparison' : 'Re-encode pixels'}</option>
             <option
               value="fallback"
-              disabled={settings.outputBitDepth !== 'auto' || (settings.distance === 0 && settings.preset !== 'lossless') || (settings.distance > 0 && settings.compareNearLossless)}
+              disabled={settings.outputBitDepth !== 'auto' || (settings.distance === 0 && settings.preset !== 'lossless') || (settings.distance > 0 && (settings.compareNearLossless || settings.compareJpegTranscode))}
             >
               Re-encode with lossless fallback
             </option>

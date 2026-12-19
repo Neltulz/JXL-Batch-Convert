@@ -272,16 +272,24 @@
                   title="Lossless comparison"
                   help={{
                     heading: 'Compare output file sizes',
-                    text: 'Encode eligible images twice: once at the chosen quality and once pixel lossless. Keep the lossless version when it is smaller or within the allowed size increase. This can make compression take much longer and uses extra temporary disk space. JPEG reconstruction is not compared. IFF comparison supports RGB8, not RGBA16. Format and verification limits still apply.',
+                    text: 'Compare the chosen quality with optional pixel-lossless encoding and, for JPEG pixel re-encoding, a lossless JPEG transcode. Pixel lossless preserves the decoded image pixels; a JPEG transcode also allows recovery of the exact original JPEG file. The size limit is measured against the smallest result: prefer the JPEG transcode if it qualifies, then pixel lossless, then the chosen quality. Extra conversions can make compression take much longer and use more temporary disk space. IFF pixel-lossless comparison supports RGB8, not RGBA16. Format and verification limits still apply.',
                     footer: 'Default: off.'
                   }}
                 >
                   <SettingsRow>
                     <Checkbox
-                      label="Prefer lossless when file sizes are close"
+                      label="Prefer pixel lossless when file sizes are close"
                       checked={settings.compareNearLossless}
                       disabled={disabled || !comparisonAvailable}
                       oncheckedchange={(compareNearLossless) => onchange({ ...settings, compareNearLossless })}
+                    />
+                  </SettingsRow>
+                  <SettingsRow>
+                    <Checkbox
+                      label="Also compare lossless JPEG transcode"
+                      checked={settings.compareJpegTranscode}
+                      disabled={disabled || !comparisonAvailable}
+                      oncheckedchange={(compareJpegTranscode) => onchange({ ...settings, compareJpegTranscode })}
                     />
                   </SettingsRow>
                   <SettingsRow>
@@ -294,7 +302,7 @@
                       step={1}
                       resetValue={defaults.compareLosslessThresholdPercent}
                       describeValue={(value) => `${value}%`}
-                      disabled={disabled || !comparisonAvailable || !settings.compareNearLossless}
+                      disabled={disabled || !comparisonAvailable || !(settings.compareNearLossless || settings.compareJpegTranscode)}
                       onvaluechange={(compareLosslessThresholdPercent) => update({ compareLosslessThresholdPercent })}
                     />
                   </SettingsRow>

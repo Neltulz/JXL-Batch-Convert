@@ -175,6 +175,7 @@ pub struct PhotoEvidence {
     pub exif: Option<crate::jpeg_exif::ExifOrientation>,
     pub icc: Option<RgbProfile>,
     pub ancillary_metadata: bool,
+    pub windows_srgb: bool,
 }
 pub fn inspect_photo(path: &Path, approved_srgb: &Path) -> io::Result<PhotoEvidence> {
     let mut bytes = Vec::new();
@@ -185,13 +186,31 @@ pub fn inspect_photo(path: &Path, approved_srgb: &Path) -> io::Result<PhotoEvide
         return Err(invalid());
     }
     let icc = assemble_bytes(&bytes)?;
+    let mut windows_srgb = false;
     if let Some(profile) = icc.as_ref() {
         let mut approved = Vec::new();
         std::fs::File::open(approved_srgb)?
             .take((MAX_PROFILE + 1) as u64)
             .read_to_end(&mut approved)?;
-        if profile.bytes() != validate(approved)?.bytes() {
-            return Err(invalid());
+        // Windows' standard sRGB IEC61966-2.1 profile is also widespread in
+        // JPEGs. Identify the exact profile, not its editable description.
+        use sha2::{Digest, Sha256};
+        const WINDOWS_SRGB_SHA256: [u8; 32] = [
+            0x2b, 0x3a, 0xa1, 0x64, 0x57, 0x79, 0xa9, 0xe6, 0x34, 0x74, 0x4f, 0xaf,
+            0x9b, 0x01, 0xe9, 0x10, 0x2b, 0x0c, 0x9b, 0x88, 0xfd, 0x6d, 0xec, 0xed,
+            0x79, 0x34, 0xdf, 0x86, 0xb9, 0x49, 0xaf, 0x7e,
+        ];
+        // The ICC header's rendering intent can differ without changing the
+        // profile's color definition. Accept only the two observed intents.
+        let mut windows_candidate = profile.bytes().to_vec();
+        let known_windows_profile = windows_candidate.len() == 3144
+            && matches!(&windows_candidate[64..68], [0, 0, 0, 0] | [0, 0, 0, 1])
+            && { windows_candidate[67] = 0; Sha256::digest(&windows_candidate).as_slice() == WINDOWS_SRGB_SHA256 };
+        windows_srgb = known_windows_profile;
+        if profile.bytes() != validate(approved)?.bytes()
+            && !known_windows_profile
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Unsupported JPEG color profile"));
         }
     }
     let mut exif = None;
@@ -234,7 +253,7 @@ pub fn inspect_photo(path: &Path, approved_srgb: &Path) -> io::Result<PhotoEvide
                 } else if data.starts_with(b"http://ns.adobe.com/xap/1.0/\0") {
                     ancillary_metadata = true;
                 } else {
-                    return Err(invalid());
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Unsupported JPEG APP1 metadata"));
                 }
             }
             0xe2 => {
@@ -258,7 +277,7 @@ pub fn inspect_photo(path: &Path, approved_srgb: &Path) -> io::Result<PhotoEvide
     if let Some(value) = exif.as_ref() {
         frame.orientation = value.orientation;
     }
-    Ok(PhotoEvidence { frame, exif, icc, ancillary_metadata })
+    Ok(PhotoEvidence { frame, exif, icc, ancillary_metadata, windows_srgb })
 }
 
 /// Must be called while the JXL stage is identity-pinned; revalidate after return.

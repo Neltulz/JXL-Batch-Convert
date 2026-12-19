@@ -39,6 +39,7 @@ export const settingsObjectSchema = z
     noiseIso: z.number().finite().min(0).max(100000),
     jpegFallback: z.boolean(),
     compareNearLossless: z.boolean().default(false),
+    compareJpegTranscode: z.boolean().default(false),
     compareLosslessThresholdPercent: z.number().int().min(0).max(10).default(1),
     appendNames: z.boolean(),
     filenameHdr: z.boolean().default(true),

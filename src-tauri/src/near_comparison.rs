@@ -128,6 +128,22 @@ impl Comparison<'_> {
         destination: &Path,
         cancel: &AtomicBool,
     ) -> io::Result<Winner<N, L>> {
+        match self.encode_stages(encode_lossy, encode_lossless, cancel)? {
+            Winner::Lossless(stage) => self
+                .activate(stage, destination, cancel)
+                .map(Winner::Lossless),
+            near => Ok(near),
+        }
+    }
+
+    /// JPEG comparisons defer the destination change until the transcode has
+    /// also been verified and compared against the smaller original candidate.
+    pub(crate) fn encode_stages<N: Candidate, L: Candidate + Send>(
+        &mut self,
+        encode_lossy: impl FnOnce() -> io::Result<N>,
+        encode_lossless: impl FnOnce() -> io::Result<L> + Send,
+        cancel: &AtomicBool,
+    ) -> io::Result<Winner<N, L>> {
         if cancel.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -135,7 +151,7 @@ impl Comparison<'_> {
             ));
         }
         if !self.parallel {
-            return self.choose(encode_lossy()?, encode_lossless, destination, cancel);
+            return self.choose(encode_lossy()?, encode_lossless, cancel);
         }
         #[cfg(windows)]
         let encode_lossless = crate::batch_staging::inherit(encode_lossless);
@@ -151,7 +167,10 @@ impl Comparison<'_> {
         })?;
         // Drain both workers before cleanup, even if one failed or was cancelled.
         match (near, exact) {
-            (Ok(near), Ok(exact)) => self.select_verified(near, exact, destination, cancel),
+            (Ok(near), Ok(exact)) => {
+                let baseline = near.bytes();
+                self.select_verified(near, exact, baseline, cancel)
+            }
             (Ok(stage), Err(error)) => {
                 stage.discard_candidate()?;
                 Err(error)
@@ -168,7 +187,17 @@ impl Comparison<'_> {
         &mut self,
         near: N,
         alternative: impl FnOnce() -> io::Result<L>,
-        destination: &Path,
+        cancel: &AtomicBool,
+    ) -> io::Result<Winner<N, L>> {
+        let baseline = near.bytes();
+        self.choose_with_baseline(near, baseline, alternative, cancel)
+    }
+
+    pub(crate) fn choose_with_baseline<N: Candidate, L: Candidate>(
+        &mut self,
+        near: N,
+        baseline: u64,
+        alternative: impl FnOnce() -> io::Result<L>,
         cancel: &AtomicBool,
     ) -> io::Result<Winner<N, L>> {
         let check = || {
@@ -188,14 +217,14 @@ impl Comparison<'_> {
                 return Err(error);
             }
         };
-        self.select_verified(near, lossless, destination, cancel)
+        self.select_verified(near, lossless, baseline, cancel)
     }
 
     fn select_verified<N: Candidate, L: Candidate>(
         &mut self,
         near: N,
         lossless: L,
-        destination: &Path,
+        baseline: u64,
         cancel: &AtomicBool,
     ) -> io::Result<Winner<N, L>> {
         let check = || {
@@ -208,34 +237,10 @@ impl Comparison<'_> {
                 Ok(())
             }
         };
-        self.sizes = Some((near.bytes(), lossless.bytes()));
+        self.sizes = Some((baseline, lossless.bytes()));
         if self.won() {
-            let prepare = || {
-                near.discard_candidate()?;
-                check()?;
-                if destination != self.plan.target {
-                    if !self.plan.rename_new
-                        && crate::output_collision::should_skip(self.plan.target)?
-                    {
-                        self.occupied = true;
-                        return Err(io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            "Lossless comparison output already exists",
-                        ));
-                    }
-                    self.plan.checkpoint.revise_active_output(
-                        self.plan.id,
-                        destination,
-                        self.plan.target,
-                    )?;
-                }
-                Ok(())
-            };
-            if let Err(error) = prepare() {
-                if let Err(cleanup) = lossless.discard_candidate() {
-                    self.occupied = false;
-                    return Err(cleanup);
-                }
+            if let Err(error) = near.discard_candidate().and_then(|_| check()) {
+                lossless.discard_candidate()?;
                 return Err(error);
             }
             Ok(Winner::Lossless(lossless))
@@ -246,6 +251,46 @@ impl Comparison<'_> {
             }
             Ok(Winner::Near(near))
         }
+    }
+
+    pub(crate) fn activate<L: Candidate>(
+        &mut self,
+        lossless: L,
+        destination: &Path,
+        cancel: &AtomicBool,
+    ) -> io::Result<L> {
+        let mut prepare = || {
+            if cancel.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Comparison cancelled",
+                ));
+            }
+            if destination != self.plan.target {
+                if !self.plan.rename_new && crate::output_collision::should_skip(self.plan.target)?
+                {
+                    self.occupied = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "Lossless comparison output already exists",
+                    ));
+                }
+                self.plan.checkpoint.revise_active_output(
+                    self.plan.id,
+                    destination,
+                    self.plan.target,
+                )?;
+            }
+            Ok(())
+        };
+        if let Err(error) = prepare() {
+            if let Err(cleanup) = lossless.discard_candidate() {
+                self.occupied = false;
+                return Err(cleanup);
+            }
+            return Err(error);
+        }
+        Ok(lossless)
     }
 }
 
@@ -314,6 +359,52 @@ mod tests {
         assert!(prefer_lossless(10_000, 10_000, 0));
         assert!(!prefer_lossless(99, 100, 1));
         assert!(prefer_lossless(u64::MAX, u64::MAX, 10));
+    }
+
+    #[test]
+    fn jpeg_threshold_uses_smallest_size_without_compounding_pixel_allowance() {
+        let target = std::env::temp_dir().join("comparison.jxl");
+        let checkpoint = crate::checkpoint::QueueCheckpoint::new(target.with_extension("json"));
+        for (lossy, pixel, jpeg, expected) in [
+            (100, 101, 101, "jpeg"),
+            (100, 101, 102, "pixel"),
+            (150, 100, 102, "pixel"),
+            (150, 100, 101, "jpeg"),
+            (100, 102, 102, "lossy"),
+            (100, 100, 100, "jpeg"),
+        ] {
+            let mut comparison = Comparison {
+                plan: ComparisonPlan {
+                    base: &target,
+                    target: &target,
+                    checkpoint: &checkpoint,
+                    id: "jpeg",
+                    rename_new: false,
+                },
+                threshold_percent: 1,
+                parallel: false,
+                sizes: None,
+                occupied: false,
+            };
+            let cancel = AtomicBool::new(false);
+            let a = Cell::new(false);
+            let b = Cell::new(false);
+            let c = Cell::new(false);
+            let first = comparison
+                .choose(Stage(lossy, &a), || Ok(Stage(pixel, &b)), &cancel)
+                .unwrap();
+            let retained = match first {
+                Winner::Near(s) | Winner::Lossless(s) => s,
+            };
+            let winner = comparison
+                .choose_with_baseline(retained, lossy.min(pixel), || Ok(Stage(jpeg, &c)), &cancel)
+                .unwrap();
+            assert_eq!(matches!(winner, Winner::Lossless(_)), expected == "jpeg");
+            assert_eq!(
+                (a.get(), b.get(), c.get()),
+                (expected != "lossy", expected != "pixel", expected != "jpeg")
+            );
+        }
     }
 
     #[test]
@@ -437,7 +528,6 @@ mod tests {
                 .choose(
                     Stage(near_bytes, &near),
                     || Ok(Stage(lossless_bytes, &exact)),
-                    &target,
                     &AtomicBool::new(false),
                 )
                 .unwrap();
@@ -481,7 +571,6 @@ mod tests {
                     cancel.store(true, Ordering::Release);
                     Ok(Stage(12, &exact))
                 },
-                &target,
                 &cancel,
             );
             assert!(result.is_err());

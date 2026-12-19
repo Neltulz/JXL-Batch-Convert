@@ -1,7 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { flushSync } from 'svelte';
 import BatchPreflightDialog from '../../src/renderer/src/components/BatchPreflightDialog.svelte';
-import { plannedFilename } from '../../src/renderer/src/lib/preflight-output';
+import { comparisonFilename, jpegTranscodeComparisonFilename, plannedFilename } from '../../src/renderer/src/lib/preflight-output';
+import { formatIssue } from '../../src/renderer/src/lib/preflight-formats';
 import { AppController } from '../../src/renderer/src/lib/controller.svelte';
 import type { InputFile, Settings } from '../../src/shared/types';
 import { cleanup, render } from './helpers';
@@ -385,4 +386,41 @@ it('checks the lossless candidate for the default lossy preset', async () => {
   model.files[0].reviewedSourceIdentity = { device: '1', inode: '2', size: 12, modified: '3', changed: '4', sha256: 'a'.repeat(64) };
   await model.start();
   expect(model.preflight?.blockers.length).toBeGreaterThan(0);
+});
+
+it('plans the JPEG transcode comparison independently of pixel comparison', () => {
+  const { model } = batch(['photo.jpg', 'other.png'], {
+    distance: 1, forceVardct: true, appendNames: true, compareJpegTranscode: true,
+    compareNearLossless: false, effort: 4
+  });
+  expect(jpegTranscodeComparisonFilename(model.files[0], model.settings)).toBe('photo [JPEG transcode e7].jxl');
+  expect(jpegTranscodeComparisonFilename(model.files[1], model.settings)).toBeUndefined();
+  model.settings.compareJpegTranscode = false;
+  expect(jpegTranscodeComparisonFilename(model.files[0], model.settings)).toBeUndefined();
+});
+
+it('uses each JPEG’s distance and bit-depth overrides when planning transcode comparison', () => {
+  const { model } = batch(['photo.jpg'], {
+    distance: 0, forceVardct: true, outputBitDepth: 'auto', appendNames: true,
+    compareJpegTranscode: true, compareNearLossless: false
+  });
+  const file = model.files[0];
+  file.encodingOverrides = { distance: 1, outputBitDepth: 8 };
+  model.settings.preset = 'lossless';
+  model.settings.mathMode = 'vardct';
+  expect(formatIssue(file, model.settings)).toBeUndefined();
+  expect(jpegTranscodeComparisonFilename(file, model.settings)).toBe('photo [JPEG transcode e7].jxl');
+  model.settings.compareNearLossless = true;
+  expect(comparisonFilename(file, model.settings)).toContain('pixel lossless d0');
+  expect(comparisonFilename(file, model.settings)).not.toContain('JPEG transcode');
+  expect(plannedFilename(file, model.settings)).toContain('d1');
+  file.encodingOverrides = { distance: 0 };
+  model.settings.distance = 1;
+  expect(jpegTranscodeComparisonFilename(file, model.settings)).toBeUndefined();
+  model.settings.forceVardct = false;
+  file.encodingOverrides = { distance: 1, outputBitDepth: 8 };
+  expect(jpegTranscodeComparisonFilename(file, model.settings)).toBe('photo [JPEG transcode e7].jxl');
+  model.settings.outputBitDepth = 8;
+  file.encodingOverrides = { distance: 1, outputBitDepth: 'auto' };
+  expect(jpegTranscodeComparisonFilename(file, model.settings)).toBeUndefined();
 });

@@ -16,6 +16,20 @@ pub struct EncodingOverride {
     #[serde(default)]
     pub output_bit_depth: Option<Value>,
 }
+impl EncodingOverride {
+    pub(crate) fn apply_to(&self, base: &crate::encoder_arguments::EncoderSettings) -> crate::encoder_arguments::EncoderSettings {
+        let mut effective = base.clone();
+        if let Some(distance) = self.distance { effective.distance = distance; }
+        if let Some(effort) = self.effort { effective.effort = effort; }
+        if let Some(depth) = &self.output_bit_depth {
+            // Choices are validated on admission and again when read from the checkpoint.
+            effective.output_bit_depth = serde_json::from_value(depth.clone())
+                .unwrap_or(crate::encoder_arguments::OutputBitDepth::Bits(0));
+        }
+        effective
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ExrSelection {

@@ -7,6 +7,15 @@ fn run_comparison(
     sources: &[PathBuf],
     raw: serde_json::Value,
 ) -> Vec<serde_json::Value> {
+    run_with_override(root, sources, raw, None)
+}
+
+fn run_with_override(
+    root: &Path,
+    sources: &[PathBuf],
+    raw: serde_json::Value,
+    per_file: Option<crate::per_file_settings::EncodingOverride>,
+) -> Vec<serde_json::Value> {
     let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -26,14 +35,26 @@ fn run_comparison(
     };
     let checkpoint = root.join("comparison.json");
     let threshold = raw["compareLosslessThresholdPercent"].as_u64().unwrap();
-    let distance = raw["distance"].as_f64().unwrap();
+    let distance = per_file
+        .as_ref()
+        .and_then(|v| v.distance)
+        .unwrap_or(raw["distance"].as_f64().unwrap());
+    let mut choices = Choices::default();
+    if let Some(overrides) = per_file {
+        let identity = SourceSnapshot::capture(&sources[0], &AtomicBool::new(false))
+            .unwrap()
+            .identity;
+        choices.encoding.insert(ids[0].clone(), Some(overrides));
+        choices.identities.insert(ids[0].clone(), Some(identity));
+    }
+    let pixel_enabled = raw["compareNearLossless"] == true;
     let settings = Settings::parse(raw).unwrap();
     let before: Vec<_> = sources.iter().map(|p| fs::read(p).unwrap()).collect();
     run_resolved_observed(
         |id| Ok(sources[ids.iter().position(|v| v == id).unwrap()].clone()),
         &ids,
         &settings,
-        &Choices::default(),
+        &choices,
         checkpoint.clone(),
         &root.join("journal"),
         root,
@@ -57,8 +78,39 @@ fn run_comparison(
             assert_eq!(file["plannedOutput"], result["outputPath"]);
             assert_eq!(result["originalAction"], "kept");
             let near = result["nearLosslessBytes"].as_u64().unwrap();
-            let exact = result["pixelLosslessBytes"].as_u64().unwrap();
             let output = Path::new(result["outputPath"].as_str().unwrap());
+            if let Some(bytes) = result["jpegTranscodeBytes"].as_u64() {
+                let pixel = result["pixelLosslessBytes"].as_u64();
+                assert_eq!(pixel.is_some(), pixel_enabled);
+                let smallest = near.min(pixel.unwrap_or(near)).min(bytes);
+                let limit = smallest + smallest * threshold / 100;
+                if bytes <= limit {
+                    assert_eq!(result["encoding"], "jpeg-transcode");
+                    assert_eq!(result["comparisonWon"], true);
+                    assert_eq!(result["fallback"], false);
+                    assert_eq!(result["effort"], 7);
+                    assert_eq!(file["jpegTranscodeOutput"], result["outputPath"]);
+                    assert_eq!(fs::metadata(output).unwrap().len(), bytes);
+                    let cancel = AtomicBool::new(false);
+                    let source = SourceSnapshot::capture(path, &cancel).unwrap();
+                    assert!(crate::jpeg_reconstruction::verify(
+                        output,
+                        tools.decoder,
+                        &source.identity,
+                        &cancel,
+                        Duration::from_secs(30)
+                    )
+                    .unwrap());
+                    continue;
+                }
+                if pixel.is_none() {
+                    assert_eq!(result["encoding"], "lossy-jfif");
+                    assert_eq!(result["comparisonWon"], false);
+                    assert_eq!(fs::metadata(output).unwrap().len(), near);
+                    continue;
+                }
+            }
+            let exact = result["pixelLosslessBytes"].as_u64().unwrap();
             let prefer_exact = exact <= near + near * threshold / 100;
             assert_eq!(
                 fs::metadata(output).unwrap().len(),
@@ -461,6 +513,126 @@ fn real_near_comparison_only_applies_collision_policy_to_winning_alternate() {
                 );
             }
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn jpeg_comparison_verifies_transcode_with_and_without_pixel_candidate() {
+    let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("bin");
+    for (pixel, action, names) in [
+        (false, "rename-new", true),
+        (true, "skip", true),
+        (true, "rename-old", true),
+        (true, "rename-new", false),
+    ] {
+        let root = std::env::temp_dir().join(format!("jpeg-compare-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("sample.jpg");
+        crate::process_runner::run_tool(
+            &bin.join("imagemagick/magick.exe"),
+            &[
+                "-size".into(),
+                "64x64".into(),
+                "xc:red".into(),
+                "-seed".into(),
+                "42".into(),
+                "+noise".into(),
+                "Random".into(),
+                "-strip".into(),
+                "-quality".into(),
+                "1".into(),
+                source.as_os_str().to_owned(),
+            ],
+            &AtomicBool::new(false),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let mut raw = options();
+        raw["compareJpegTranscode"] = json!(true);
+        raw["compareNearLossless"] = json!(pixel);
+        raw["compareLosslessThresholdPercent"] = json!(10);
+        raw["outputMode"] = json!("original");
+        raw["existingAction"] = json!(action);
+        raw["appendNames"] = json!(names);
+        raw["forceVardct"] = json!(false);
+        raw["distance"] = json!(0);
+        let target = root.join("sample [JPEG transcode e7].jxl");
+        if names {
+            fs::write(&target, b"existing").unwrap();
+        }
+        let results = run_with_override(
+            &root,
+            &[source.clone()],
+            raw,
+            Some(crate::per_file_settings::EncodingOverride {
+                distance: Some(0.1),
+                effort: Some(5),
+                output_bit_depth: Some(json!(8)),
+            }),
+        );
+        let result = &results[0];
+        if action == "skip" {
+            assert_eq!(result["status"], "skipped", "{result}");
+        } else {
+            assert_eq!(result["encoding"], "jpeg-transcode", "{result}");
+            assert!(result["jpegTranscodeBytes"].is_number());
+            if !names {
+                assert_eq!(result["outputPath"], json!(source.with_extension("jxl")));
+            }
+        }
+        if names {
+            let previous = if action == "rename-old" {
+                target.with_extension("old.jxl")
+            } else {
+                target
+            };
+            assert_eq!(fs::read(previous).unwrap(), b"existing");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn jpeg_comparison_does_not_replace_a_smaller_pixel_winner_or_its_occupied_alternate() {
+    let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("bin");
+    for pixel in [true, false] {
+        let root = std::env::temp_dir().join(format!("jpeg-pixels-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("flat.jfif");
+        crate::process_runner::run_tool(
+            &bin.join("imagemagick/magick.exe"),
+            &[
+                "-size".into(),
+                "128x128".into(),
+                "xc:red".into(),
+                "-strip".into(),
+                format!("JPEG:{}", path.display()).into(),
+            ],
+            &AtomicBool::new(false),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let mut raw = options();
+        raw["compareJpegTranscode"] = json!(true);
+        raw["compareNearLossless"] = json!(pixel);
+        raw["compareLosslessThresholdPercent"] = json!(0);
+        raw["outputMode"] = json!("original");
+        raw["existingAction"] = json!("skip");
+        raw["encoderThreads"] = json!(1);
+        let sentinel = root.join("flat [JPEG transcode e7].jxl");
+        fs::write(&sentinel, b"existing").unwrap();
+        let results = run_comparison(&root, &[path], raw);
+        assert_eq!(results[0]["status"], "success", "{results:?}");
+        assert!(results[0]["jpegTranscodeBytes"].is_number());
+        assert_ne!(results[0]["encoding"], "jpeg-transcode", "{results:?}");
+        assert_eq!(fs::read(sentinel).unwrap(), b"existing");
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -16,10 +16,12 @@ afterEach(async () => {
 it('defaults comparison off and migrates old settings without turning it on', () => {
   const settings = defaultSettings();
   expect(settings.compareNearLossless).toBe(false);
+  expect(settings.compareJpegTranscode).toBe(false);
   expect(settings.compareLosslessThresholdPercent).toBe(1);
   const { compareLosslessThresholdPercent: _, ...legacy } = settings;
   expect(settingsSchema.parse({ ...legacy, compareNearLossless: true }).compareNearLossless).toBe(false);
   expect(settingsSchema.parse({ ...settings, compareNearLossless: true }).compareNearLossless).toBe(true);
+  expect(settingsSchema.parse({ ...settings, compareJpegTranscode: true }).compareJpegTranscode).toBe(true);
   expect(settingsSchema.safeParse({ ...settings, compareLosslessThresholdPercent: 11 }).success).toBe(false);
 });
 
@@ -56,14 +58,15 @@ it('explains the comparison and the longer compression time', () => {
   const help = root.querySelector<HTMLElement>('[aria-label="About lossless comparison"]')!;
   const label = help.closest('section')?.querySelector('label:has(input[type="checkbox"])');
   expect(label?.textContent?.trim()).toBe(
-    'Prefer lossless when file sizes are close'
+    'Prefer pixel lossless when file sizes are close'
   );
   flushSync(() => help.focus());
   const explanation = document.querySelector('.no-lag-tooltip-body')?.textContent;
-  expect(explanation).toContain('once at the chosen quality and once pixel lossless');
-  expect(explanation).toContain('within the allowed size increase');
+  expect(explanation).toContain('lossless JPEG transcode');
+  expect(explanation).toContain('recovery of the exact original JPEG');
+  expect(explanation).toContain('measured against the smallest result');
   expect(explanation).toContain('compression take much longer');
-  expect(explanation).toContain('IFF comparison supports RGB8');
+  expect(explanation).toContain('IFF pixel-lossless comparison supports RGB8');
   hideTooltip(undefined, true);
   restorePopover();
 });
@@ -113,4 +116,23 @@ it('allows comparison for lossy presets, provides a threshold, and disables it f
   expect(checkbox()?.checked).toBe(true);
   hideTooltip(undefined, true);
   restorePopover();
+});
+
+it('allows JPEG transcode comparison independently using the shared threshold', () => {
+  const model = new AppController();
+  const root = render(EncodingSettings, {
+    get settings() { return model.settings; }, disabled: false,
+    onchange: (settings) => { model.settings = settings; }
+  });
+  const section = [...root.querySelectorAll('h3')]
+    .find((heading) => heading.textContent === 'Lossless comparison')!.closest('section')!;
+  const boxes = section.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+  const threshold = section.querySelector<HTMLInputElement>('[aria-label="Allow lossless to be larger (%) slider"]')!;
+  expect(boxes[0].checked).toBe(false);
+  expect(boxes[1].checked).toBe(false);
+  expect(threshold.disabled).toBe(true);
+  flushSync(() => boxes[1].click());
+  expect(model.settings.compareJpegTranscode).toBe(true);
+  expect(model.settings.compareNearLossless).toBe(false);
+  expect(threshold.disabled).toBe(false);
 });

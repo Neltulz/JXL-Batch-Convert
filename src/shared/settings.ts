@@ -37,6 +37,7 @@ export function defaultSettings(cjxlPath = ''): Settings {
     noiseIso: 100,
     jpegFallback: true,
     compareNearLossless: false,
+    compareJpegTranscode: false,
     compareLosslessThresholdPercent: 1,
     appendNames: true,
     filenameHdr: true,

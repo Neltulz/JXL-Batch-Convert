@@ -25,7 +25,7 @@ impl Settings {
             "minFreeMemoryMiB":512,"estimatedJobMemoryMiB":512,"mathMode":"vardct",
             "forceVardct":true,"progressive":false,"fasterDecoding":0,"alphaDistance":0,
             "keepInvisible":true,"groupOrder":"auto","buffering":"auto","noise":false,"noiseIso":100,
-            "jpegFallback":true,"compareNearLossless":false,"compareLosslessThresholdPercent":1,"appendNames":true,"filenameHdr":true,"filenameMode":true,"filenameBitDepth":true,"filenameColor":true,"filenameProgressive":true,"filenameNoise":true,"stripFilenameBrackets":true,"outputPrefix":"","outputSuffix":"",
+            "jpegFallback":true,"compareNearLossless":false,"compareJpegTranscode":false,"compareLosslessThresholdPercent":1,"appendNames":true,"filenameHdr":true,"filenameMode":true,"filenameBitDepth":true,"filenameColor":true,"filenameProgressive":true,"filenameNoise":true,"stripFilenameBrackets":true,"outputPrefix":"","outputSuffix":"",
             "copyOutputCreationTime":true,"copyOutputModifiedTime":true,"originalPrefix":"",
             "originalSuffix":"","originalAction":"keep","originalSubfolder":"_JXLBC_Originals",
             "protectOriginals":true,"allowAssumedSrgbOriginalActions":false,"protectedOriginalAction":"keep","protectedUseConfiguredSubfolder":true,
@@ -56,6 +56,7 @@ impl Settings {
                 object.insert("compareNearLossless".into(), Value::Bool(false));
                 object.insert("compareLosslessThresholdPercent".into(), Value::from(1));
             }
+            object.entry("compareJpegTranscode").or_insert(Value::Bool(false));
             object.entry("compareNearLossless").or_insert(Value::Bool(false));
             for key in ["filenameHdr", "filenameMode", "filenameBitDepth", "filenameColor", "filenameProgressive", "filenameNoise", "stripFilenameBrackets"] {
                 object.entry(key).or_insert(Value::Bool(true));
@@ -515,6 +516,19 @@ mod tests {
         value[key] = json!(true);
         assert_eq!(Settings::parse(value).unwrap().0[key], true);
     }
+    #[test]
+    fn jpeg_comparison_is_independent_and_opt_in() {
+        let mut raw = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+        assert_eq!(raw.as_object_mut().unwrap().remove("compareJpegTranscode"), Some(json!(false)));
+        assert_eq!(Settings::parse(raw.clone()).unwrap().0["compareJpegTranscode"], false);
+        raw["compareJpegTranscode"] = json!(true);
+        let parsed = Settings::parse(raw.clone()).unwrap();
+        assert_eq!(parsed.0["compareNearLossless"], false);
+        assert_eq!(parsed.0["compareJpegTranscode"], true);
+        raw["compareJpegTranscode"] = json!(1);
+        assert!(Settings::parse(raw).is_err());
+    }
+
     #[test]
     fn old_settings_gain_filename_preferences_without_resetting_other_fields() {
         let mut value = serde_json::to_value(Settings::defaults("cjxl.exe", 4)).unwrap();

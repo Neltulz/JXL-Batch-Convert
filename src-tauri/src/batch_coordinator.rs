@@ -50,6 +50,7 @@ pub enum ProgressKind {
 pub enum FileStatus {
     Succeeded,
     SucceededPixelLossless,
+    SucceededJpegComparison,
     SucceededFallback,
     SucceededFallbackRetained,
     Skipped,
@@ -488,22 +489,37 @@ impl BatchCoordinator {
                                 | MixedReceipt::Raster(value)
                                 | MixedReceipt::Exr(value)
                                 | MixedReceipt::Iff(value) => value,
-                                MixedReceipt::LossyExr(Some(value)) => {if can_archive {protected_archives.push((index,value.archive_evidence().clone(),None));} None},
-                                MixedReceipt::LossyJfif(Some(value)) => {if can_archive {protected_archives.push((index,value.archive_evidence().clone(),None));} None},
-                                MixedReceipt::IffRgba16(Some(value)) => {if can_archive {protected_archives.push((index,value.archive_evidence().clone(),None));} None},
-                                MixedReceipt::Avif(Some(value)) => {if can_archive {protected_archives.push((index,value.archive_evidence().clone(),None));} None},
-                                MixedReceipt::Jxr(Some(value)) => {if can_archive {protected_archives.push((index,value.archive_evidence().clone(),None));} None},
-                                MixedReceipt::JpegFallback(_) => None,
-                                MixedReceipt::Webp(_) => None,
+                                MixedReceipt::LossyExr(Some(value)) => Some(value.into_commit()),
+                                MixedReceipt::LossyJfif(Some(value)) => Some(value.into_commit()),
+                                MixedReceipt::IffRgba16(Some(value)) => Some(value.into_commit()),
+                                MixedReceipt::Avif(Some(value)) => Some(value.into_commit()),
+                                MixedReceipt::Jxr(Some(value)) => Some(value.into_commit()),
+                                MixedReceipt::JpegFallback(Some(value)) | MixedReceipt::JpegComparison(value) => value.commit,
+                                MixedReceipt::JpegFallback(None) => None,
+                                MixedReceipt::Webp(Some(value)) => value.pending.map(|p| p.into_commit()),
+                                MixedReceipt::Webp(None) => None,
                                 #[cfg(windows)]
-                                MixedReceipt::Tga(_) | MixedReceipt::Still(_) => None,
+                                MixedReceipt::Tga(Some(value)) => value.pending.map(|p| p.into_commit()),
                                 #[cfg(windows)]
-                                MixedReceipt::BmpPixel(_) => None,
+                                MixedReceipt::Tga(None) => None,
                                 #[cfg(windows)]
-                                MixedReceipt::Gif(_) => None,
+                                MixedReceipt::Still(Some(value)) => Some(value.commit),
                                 #[cfg(windows)]
-                                MixedReceipt::Tiff(_) => None,
-                                MixedReceipt::Heic(_) => None,
+                                MixedReceipt::Still(None) => None,
+                                #[cfg(windows)]
+                                MixedReceipt::BmpPixel(Some(value)) => value.pending.map(|p| p.into_commit()),
+                                #[cfg(windows)]
+                                MixedReceipt::BmpPixel(None) => None,
+                                #[cfg(windows)]
+                                MixedReceipt::Gif(Some(value)) => value.pending.map(|p| p.into_commit()),
+                                #[cfg(windows)]
+                                MixedReceipt::Gif(None) => None,
+                                #[cfg(windows)]
+                                MixedReceipt::Tiff(Some(value)) => value.pending.map(|p| p.into_commit()),
+                                #[cfg(windows)]
+                                MixedReceipt::Tiff(None) => None,
+                                MixedReceipt::Heic(Some(value)) => Some(value.commit),
+                                MixedReceipt::Heic(None) => None,
                                 MixedReceipt::LossyExr(None)|MixedReceipt::LossyJfif(None)|MixedReceipt::IffRgba16(None)|MixedReceipt::Avif(None)|MixedReceipt::Jxr(None)=>None,
                             },
                         };
@@ -1008,6 +1024,14 @@ fn record_result(
                 #[cfg(windows)]
                 MixedReceipt::IffRgba16(None) => None,
                 #[cfg(windows)]
+                MixedReceipt::JpegComparison(value) => {
+                    let mut event = record_pixels(summary, index, value.destination.clone(), value.source_bytes, value.output_bytes);
+                    if let ProgressKind::FileResult { status, .. } = &mut event {
+                        *status = FileStatus::SucceededJpegComparison;
+                    }
+                    return event;
+                }
+                #[cfg(windows)]
                 MixedReceipt::JpegFallback(Some(value)) => {
                     let mut event = record_pixels(
                         summary,
@@ -1496,15 +1520,20 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn private_mixed_batch_moves_only_reconstructed_jpeg_before_finished() {
-        exercise_mixed_moves(false);
+        exercise_mixed_moves(false, false);
     }
     #[cfg(windows)]
     #[test]
     fn mixed_batch_moves_verified_png_when_protected_move_is_selected() {
-        exercise_mixed_moves(true);
+        exercise_mixed_moves(true, false);
     }
     #[cfg(windows)]
-    fn exercise_mixed_moves(move_protected: bool) {
+    #[test]
+    fn mixed_batch_moves_lossy_jpeg_to_protected_folder() {
+        exercise_mixed_moves(true, true);
+    }
+    #[cfg(windows)]
+    fn exercise_mixed_moves(move_protected: bool, lossy_jpeg: bool) {
         use std::fs;
         let root = std::env::temp_dir().join(format!("jxl-auto-mixed-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
@@ -1567,7 +1596,7 @@ mod tests {
             ("appendNames", serde_json::json!(false)),
             ("copyOutputCreationTime", serde_json::json!(false)),
             ("copyOutputModifiedTime", serde_json::json!(false)),
-            ("distance", serde_json::json!(0)),
+            ("distance", serde_json::json!(if lossy_jpeg { 1 } else { 0 })),
             ("effort", serde_json::json!(7)),
             ("mathMode", serde_json::json!("modular")),
             ("forceVardct", serde_json::json!(false)),
@@ -1752,6 +1781,22 @@ mod tests {
             matches!(event,ProgressKind::FileResult {index:3,status:FileStatus::Succeeded,output_path:Some(ref value),input_bytes:Some(1000),output_bytes:Some(375),..} if *value==path)
         );
     }
+    #[cfg(windows)]
+    #[test]
+    fn jpeg_comparison_has_distinct_progress_and_verified_sizes() {
+        let mut summary = BatchSummary::default();
+        let receipt = MixedReceipt::JpegComparison(crate::output_commit::FallbackJpegReceipt {
+            source_bytes: 1000, output_bytes: 375, destination: std::env::temp_dir().join("winner.jxl"),
+            retained_stage: None, intent_path: Default::default(), completion_path: Default::default(), commit: None,
+        });
+        let result = JobResult::Success(Completed::Success(receipt));
+        let event = record_result(&mut summary, 3, &result);
+        assert!(matches!(event, ProgressKind::FileResult {
+            status: FileStatus::SucceededJpegComparison, input_bytes: Some(1000), output_bytes: Some(375), ..
+        }));
+        assert_eq!(summary.succeeded, 1);
+    }
+
     #[cfg(windows)]
     #[test]
     fn comparison_reports_lossless_for_restricted_pixel_receipts() {

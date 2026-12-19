@@ -11,7 +11,7 @@ use std::{
 };
 
 #[derive(Debug)]
-pub(crate) struct PendingRaster(Box<CommitReceipt>);
+pub(crate) struct PendingRaster(Box<CommitReceipt>, bool);
 
 impl PendingRaster {
     #[cfg(windows)]
@@ -19,9 +19,11 @@ impl PendingRaster {
         crate::original_retry_store::id(&self.0).ok()
     }
 
-    pub(crate) fn new(receipt: CommitReceipt) -> Self {
-        Self(Box::new(receipt))
+    pub(crate) fn new(receipt: CommitReceipt, may_verify: bool) -> Self {
+        Self(Box::new(receipt), may_verify)
     }
+
+    pub(crate) fn into_commit(self) -> CommitReceipt { *self.0 }
 }
 
 impl AutomaticReceipt {
@@ -43,7 +45,7 @@ impl AutomaticReceipt {
         let Some(pending) = slot.as_ref() else {
             return Err(receipt);
         };
-        if verify(&pending.0, decoder, inspector, allow_assumed, cancel).is_err() {
+        if !pending.1 || verify(&pending.0, decoder, inspector, allow_assumed, cancel).is_err() {
             return Err(receipt);
         }
         Ok(Self {

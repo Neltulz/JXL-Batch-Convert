@@ -53,10 +53,12 @@ pub(crate) async fn execute(
     failure: &std::sync::Mutex<Option<String>>,
     retry: Option<crate::output_commit::RenameRetry<'_>>,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
-    comparison: Option<&mut crate::near_comparison::Comparison<'_>>,
+    mut comparison: Option<&mut crate::near_comparison::Comparison<'_>>,
+    transcode: Option<&mut crate::near_comparison::Comparison<'_>>,
     fallback: Option<FallbackPlan<'_>>,
 ) -> crate::checkpointed_batch::Outcome<crate::mixed_batch::MixedReceipt, io::Error> {
     use crate::checkpointed_batch::Outcome;
+    use crate::near_comparison::{Candidate, Winner};
     use serde_json::json;
     use std::sync::atomic::Ordering;
     let (distance, effort) = (encoding.distance, encoding.effort);
@@ -106,7 +108,7 @@ pub(crate) async fn execute(
             .destination
             .parent()
             .ok_or_else(|| io::Error::other("Output directory missing"))?;
-        let comparing = comparison.is_some();
+        let comparing = comparison.is_some() || transcode.is_some();
         let encode = |settings: &EncoderSettings| convert_inner(
             &job.source,
             directory,
@@ -126,31 +128,91 @@ pub(crate) async fn execute(
             &job.expected_identity,
             comparing,
         );
-        let stage = if let Some(comparison) = comparison {
+        let encode_transcode = || {
+            let elapsed = started.elapsed();
+            let remaining = timeout
+                .checked_sub(elapsed)
+                .filter(|v| !v.is_zero())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::TimedOut, "JPEG conversion timed out")
+                })?;
+            let mut estimate = crate::resource_estimate::estimate(
+                job.expected_identity.size,
+                reserves.job_memory_mib(),
+                Some(dimensions(&job.source)?),
+            )
+            .map_err(io::Error::other)?;
+            // JPEG reconstruction streams through the encoder and decoder;
+            // it creates no decoded scratch file or copy of the source. Keep
+            // the conservative output and memory bounds without reserving
+            // space for a nonexistent pixel-sized temporary file.
+            estimate.temporary_bytes = 0;
+            estimate.output_bytes = estimate.output_bytes.max(1024 * 1024);
+            let _reservation = budget.reserve(estimate, cancel, |needed, active| {
+                probe_resources(directory, &job.journal_dir, needed, active, reserves)
+            })?;
+            crate::pixel_conversion::convert_jpeg_lossless_with_limit(
+                &job.source,
+                directory,
+                &job.journal_dir,
+                tools.encoder,
+                tools.decoder,
+                cancel,
+                remaining,
+                &job.expected_identity,
+                Some(estimate.output_bytes),
+            )
+        };
+        let pixels = if let Some(comparison) = comparison.as_deref_mut() {
             let candidate = || {
                 let mut exact = encoding.clone();
                 exact.distance = 0.0;
+                exact.force_vardct = true;
                 exact.math_mode = "modular".into();
                 exact.output_bit_depth = OutputBitDepth::Auto;
                 exact.noise = false;
                 encode(&exact)
             };
-            match comparison.encode(|| encode(encoding), candidate, &job.destination, cancel)? {
-                crate::near_comparison::Winner::Near(stage) => stage,
-                crate::near_comparison::Winner::Lossless(stage) => {
-                    ancillary_metadata = stage.ancillary_metadata;
-                    let plan = &comparison.plan;
+            comparison.encode_stages(|| encode(encoding), candidate, cancel)?
+        } else { Winner::Near(encode(encoding)?) };
+        let mut stage = match pixels {
+            Winner::Near(stage) | Winner::Lossless(stage) => stage,
+        };
+        if let Some(jpeg) = transcode {
+            // The pixel pair has drained and its loser has been discarded. Use
+            // the smaller *measured* size, never the threshold-adjusted winner.
+            let smallest = comparison.as_ref().and_then(|c| c.sizes)
+                .map_or_else(|| stage.bytes(), |(a, b)| a.min(b));
+            match jpeg.choose_with_baseline(stage, smallest, encode_transcode, cancel)? {
+                Winner::Near(pixel) => stage = pixel,
+                Winner::Lossless(converted) => {
+                    let converted = jpeg.activate(converted, &job.destination, cancel)?;
+                    let plan = &jpeg.plan;
                     let mut update = |old: &Path, new: &Path| plan.checkpoint.revise_active_output(plan.id, old, new);
-                    let retry = if plan.rename_new { Some(crate::output_commit::RenameRetry {
+                    let retry = plan.rename_new.then_some(crate::output_commit::RenameRetry {
                         base: plan.base, checkpoint_update: &mut update,
-                    }) } else { None };
+                    });
                     drop((_pin, snapshot));
-                    let receipt = crate::output_commit::commit_lossy_jfif_with_policy(
-                        stage.for_publication(cancel).await?, &job.source, plan.target, cancel, retry, timestamps)?;
-                    return Ok(crate::mixed_batch::MixedReceipt::LossyJfif(Some(receipt)));
+                    let receipt = crate::output_commit::commit_verified_jpeg(
+                        converted.for_publication(cancel).await?, &job.source, plan.target, cancel, retry, timestamps,
+                        crate::output_commit::EncodingEvidence::JpegTranscodeComparison)?;
+                    return Ok(crate::mixed_batch::MixedReceipt::JpegComparison(receipt));
                 }
             }
-        } else { encode(encoding)? };
+        }
+        if let Some(pixel) = comparison.filter(|c| c.won()) {
+            let stage = pixel.activate(stage, &job.destination, cancel)?;
+            ancillary_metadata = stage.ancillary_metadata;
+            let plan = &pixel.plan;
+            let mut update = |old: &Path, new: &Path| plan.checkpoint.revise_active_output(plan.id, old, new);
+            let retry = plan.rename_new.then_some(crate::output_commit::RenameRetry {
+                base: plan.base, checkpoint_update: &mut update,
+            });
+            drop((_pin, snapshot));
+            let receipt = crate::output_commit::commit_lossy_jfif_with_policy(
+                stage.for_publication(cancel).await?, &job.source, plan.target, cancel, retry, timestamps)?;
+            return Ok(crate::mixed_batch::MixedReceipt::LossyJfif(Some(receipt)));
+        }
         ancillary_metadata = stage.ancillary_metadata;
         if let Some(plan) = fallback.filter(|_| matches!(encoding.output_bit_depth, OutputBitDepth::Auto)
             && stage.verified.identity().size > stage.source.identity.size) {
@@ -165,38 +227,7 @@ pub(crate) async fn execute(
                     "Lossless JPEG fallback output already exists",
                 ));
             }
-            let elapsed = started.elapsed();
-            let remaining = timeout
-                .checked_sub(elapsed)
-                .filter(|v| !v.is_zero())
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::TimedOut, "JPEG fallback timed out")
-                })?;
-            let mut estimate = crate::resource_estimate::estimate(
-                job.expected_identity.size,
-                reserves.job_memory_mib(),
-                Some(dimensions(&job.source)?),
-            )
-            .map_err(io::Error::other)?;
-            // JPEG reconstruction streams through the encoder and decoder;
-            // it creates no decoded scratch file or copy of the source. Keep
-            // the conservative output and memory bounds without reserving
-            // space for a nonexistent pixel-sized temporary file.
-            estimate.temporary_bytes = 0;
-            let _reservation = budget.reserve(estimate, cancel, |needed, active| {
-                probe_resources(directory, &job.journal_dir, needed, active, reserves)
-            })?;
-            let converted = crate::pixel_conversion::convert_jpeg_lossless_with_limit(
-                &job.source,
-                directory,
-                &job.journal_dir,
-                tools.encoder,
-                tools.decoder,
-                cancel,
-                remaining,
-                &job.expected_identity,
-                Some(estimate.output_bytes.max(1024 * 1024)),
-            )?;
+            let converted = encode_transcode()?;
             if converted.output_bytes() > job.expected_identity.size {
                 return Ok(crate::mixed_batch::MixedReceipt::JpegFallback(None));
             }
@@ -226,7 +257,7 @@ pub(crate) async fn execute(
             } else {
                 None
             };
-            drop((_reservation, _pin, snapshot));
+            drop((_pin, snapshot));
             let discarded = {
                 let LossyJfifStage { stage, verified, source, _source_pin, _stage_pin, .. } = stage;
                 let identity = verified.identity().clone();
@@ -290,6 +321,13 @@ pub(crate) async fn execute(
         ));
     }
     match result {
+        Ok(crate::mixed_batch::MixedReceipt::JpegComparison(receipt)) => {
+            let destination = receipt.destination.clone();
+            Outcome::Success {
+                value: crate::mixed_batch::MixedReceipt::JpegComparison(receipt),
+                record: json!({"name":name,"status":"success","outputPath":destination,"encoding":"jpeg-transcode","effort":7,"requestedDistance":distance,"requestedEffort":effort,"fallback":false,"message":"Selected verified byte-exact JPEG transcode within the configured size limit. Original kept.","originalAction":"kept"}),
+            }
+        }
         Ok(crate::mixed_batch::MixedReceipt::JpegFallback(Some(receipt))) => {
             let destination = receipt.destination.clone();
             let retained_stage = receipt.retained_stage.clone();
@@ -638,16 +676,30 @@ fn convert_inner(
         profiles: vec![],
         source_srgb_proven: true,
     };
+    let mut matched_profile = false;
     if let Some(icc) = photo.icc.as_ref() {
-        crate::jpeg_icc::verify_jxl_profile(
+        let profile_check = crate::jpeg_icc::verify_jxl_profile(
             stage.path(),
             reference_decoder,
             icc,
             cancel,
             remaining(deadline)?,
-        )?;
+        );
+        if profile_check.is_ok() {
+            matched_profile = true;
+        } else if photo.windows_srgb && profile_check.as_ref().err().is_some_and(|error| error.kind() == io::ErrorKind::InvalidData) {
+            // cjxl may encode this known ICC as enumerated sRGB instead of
+            // retaining its bytes. Require the matching rendering intent too.
+            let expected = if icc.bytes()[67] == 1 { "Relative" } else { "Perceptual" };
+            let intents: Vec<_> = report.stdout.lines().chain(report.stderr.lines())
+                .filter_map(|line| line.trim().strip_prefix("Rendering intent:").map(str::trim))
+                .collect();
+            if intents.as_slice() != [expected] { profile_check?; }
+        } else {
+            profile_check?;
+        }
     }
-    let verify = if photo.icc.is_some() {
+    let verify = if matched_profile {
         crate::verification::verify_with_matched_srgb_profile
     } else {
         verify_original_eligibility
@@ -743,6 +795,28 @@ mod tests {
     use std::fs;
     #[cfg(windows)]
     #[test]
+    #[ignore = "requires an explicitly selected JPEG source"]
+    fn selected_jpeg_converts_with_metadata_verification() {
+        let source = std::path::PathBuf::from(std::env::var_os("JXL_TEST_JPEG").expect("JPEG source"));
+        let root = std::env::temp_dir().join(format!("jfif-selected-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("bin");
+        use sha2::{Digest, Sha256};
+        let icc = crate::jpeg_icc::assemble(&source).expect("JPEG ICC assembly").unwrap();
+        eprintln!("JPEG profile SHA-256: {:x}", Sha256::digest(icc.bytes()));
+        crate::jpeg_icc::inspect_photo(&source, &bin.join("imagemagick/sRGB.icc")).expect("JPEG inspection");
+        let cancel = AtomicBool::new(false);
+        let id = SourceSnapshot::capture(&source, &cancel).unwrap().identity;
+        let result = convert(&source, &root, &root.join("journal"), Tools {
+            encoder: &bin.join("cjxl.exe"), decoder: &bin.join("djxl.exe"),
+            inspector: &bin.join("jxlinfo.exe"),
+        }, &bin.join("imagemagick/magick.exe"), true, 1.0, 7,
+            &ResourceBudget::default(), ResourceReserves::new(64, 128).unwrap(),
+            Duration::from_secs(120), &cancel, &id);
+        assert!(result.is_ok(), "conversion failed: {:?}", result.err());
+    }
+    #[cfg(windows)]
+    #[test]
     #[ignore = "requires explicitly selected read-only sources and empty destination"]
     fn real_dropbox_batch_stages_then_publishes_without_source_copies() {
         use crate::{batch_scheduler::{BatchControl, BatchEvent, JobResult}, checkpoint::{Checkpoint, QueueCheckpoint, QueueState}, checkpointed_batch::{self, Completed}, mixed_batch::MixedReceipt};
@@ -786,7 +860,7 @@ mod tests {
             let id = job.id.clone();
             execute(job, &control, &cancel, &tools, Duration::from_secs(120), &standard_encoding(1.5, 5), &budget, ResourceReserves::default(), &failure, None,
                 Some(crate::output_times::TimestampPolicy {helper:&helper, creation:true, modified:true, timeout:Duration::from_secs(60)}),
-                None, Some(FallbackPlan {base:&base, checkpoint:&checkpoint, id:&id, rename_new:true})).await
+                None, None, Some(FallbackPlan {base:&base, checkpoint:&checkpoint, id:&id, rename_new:true})).await
         };
         let mut saw_barrier = false;
         let report = checkpointed_batch::run_phased_observed(items, 4, &control, &checkpoint,
@@ -843,7 +917,7 @@ mod tests {
             &BatchControl::new(), &cancel, &Tools { encoder:&bin.join("cjxl.exe"), decoder:&bin.join("djxl.exe"), inspector:&bin.join("jxlinfo.exe") }, Duration::from_secs(120), &standard_encoding(1.5, 5),
             &ResourceBudget::default(), ResourceReserves::default(), &std::sync::Mutex::new(None), None,
             Some(crate::output_times::TimestampPolicy { helper:&bin.join("remove-original.exe"), creation:true, modified:true, timeout:Duration::from_secs(60) }),
-            None, Some(FallbackPlan { base:&fallback, checkpoint:&checkpoint, id:&id, rename_new:true }),
+            None, None, Some(FallbackPlan { base:&fallback, checkpoint:&checkpoint, id:&id, rename_new:true }),
         )));
         let output = match outcome {
             Outcome::Success { value:MixedReceipt::JpegFallback(Some(receipt)), .. } => {

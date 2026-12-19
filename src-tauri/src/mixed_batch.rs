@@ -323,6 +323,8 @@ pub enum MixedReceipt {
     #[cfg(windows)]
     JpegFallback(Option<crate::output_commit::FallbackJpegReceipt>),
     #[cfg(windows)]
+    JpegComparison(crate::output_commit::FallbackJpegReceipt),
+    #[cfg(windows)]
     LossyExr(Option<crate::output_commit::LossyExrReceipt>),
     #[cfg(windows)]
     Exr(Option<CommitReceipt>),
@@ -379,6 +381,8 @@ impl MixedReceipt {
             Self::LossyExr(value) => {
                 return value.as_ref().map(|v| (v.source_bytes(), v.output_bytes()))
             }
+            #[cfg(windows)]
+            Self::JpegComparison(r) => return Some((r.source_bytes, r.output_bytes)),
             #[cfg(windows)]
             Self::JpegFallback(value) => {
                 return value.as_ref().map(|r| (r.source_bytes, r.output_bytes))
@@ -617,6 +621,8 @@ pub(crate) fn run_resolved_observed<
         .filter_map(|file| Some((file.get("id")?.as_str()?, file)))
         .collect();
     let mut validated_bases = std::collections::HashMap::new();
+    #[cfg(windows)]
+    let mut validated_transcodes = std::collections::HashMap::new();
     let mut validated_lossless = std::collections::HashMap::new();
     let mut ids = HashSet::new();
     let mut sources = HashSet::new();
@@ -812,6 +818,23 @@ pub(crate) fn run_resolved_observed<
             }
             validated_lossless.insert(job.id().to_owned(), (alt_base, target));
         }
+        #[cfg(windows)]
+        if matches!(job, MixedJob::LossyJfif(_)) && saved.settings["compareJpegTranscode"] == true {
+            let relative = if saved.settings["outputMode"] == "specific" {
+                resolve_relative.ok_or_else(|| io::Error::other("Missing source layout"))?(job.id())?
+            } else { PathBuf::new() };
+            let alt = crate::mixed_output_plan::jpeg_transcode_base(job.source(), &saved_settings, &relative, false)?;
+            let target = checkpoint_file["jpegTranscodeOutput"].as_str().map(PathBuf::from)
+                .ok_or_else(|| io::Error::other("Missing JPEG comparison plan"))?;
+            let shared = (base == alt && target == job.destination())
+                || validated_lossless.get(job.id()).is_some_and(|(b, t)| *b == alt && *t == target);
+            if alt.parent() != job.destination().parent()
+                || !crate::mixed_output_plan::valid_choice(&alt, &target, saved.settings["existingAction"] == "rename-new")
+                || (!shared && !outputs.insert(target.to_string_lossy().to_lowercase())) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid JPEG comparison plan"));
+            }
+            validated_transcodes.insert(job.id().to_owned(), (alt, target));
+        }
         validated_bases.insert(job.id().to_owned(), base);
         let identity = job.expected();
         let recorded = serde_json::to_value(identity).map_err(io::Error::other)?;
@@ -971,7 +994,8 @@ pub(crate) fn run_resolved_observed<
                 }
                 let effective_encoding = if let Some(override_value) = choice.and_then(|c| c.encoding.as_ref()) {
                     let supported_format = match &job {
-                        MixedJob::Png(_) | MixedJob::IffReview(_) => true,
+                        MixedJob::Png(_) | MixedJob::IffReview(_) | MixedJob::Jpeg(_)
+                        | MixedJob::Raster(RasterJob { kind: RasterKind::Jfif { .. }, .. }) => true,
                         #[cfg(windows)]
                         MixedJob::LossyJfif(_) | MixedJob::Exr(_) | MixedJob::Avif(_) | MixedJob::Jxr(_) => true,
                         _ => false,
@@ -981,12 +1005,7 @@ pub(crate) fn run_resolved_observed<
                         let name = job.source().file_name().and_then(|s| s.to_str()).unwrap_or("source");
                         return Outcome::Failure { error: io::Error::new(io::ErrorKind::Unsupported, reason), record: serde_json::json!({"name":name,"status":"error","message":reason}) };
                     }
-                    let mut settings = encoding.encoder().clone();
-                    if let Some(value) = override_value.distance { settings.distance = value; }
-                    if let Some(value) = override_value.effort { settings.effort = value; }
-                    if let Some(value) = &override_value.output_bit_depth {
-                        settings.output_bit_depth = if value.as_str() == Some("auto") { crate::encoder_arguments::OutputBitDepth::Auto } else { crate::encoder_arguments::OutputBitDepth::Bits(value.as_u64().unwrap_or(0) as u8) };
-                    }
+                    let settings = override_value.apply_to(encoding.encoder());
                     #[cfg(windows)]
                     if matches!(job, MixedJob::LossyJfif(_)) && (!(0.1..=5.0).contains(&settings.distance) || !(1..=9).contains(&settings.effort)) {
                         let reason = "These per-file JPEG encoding settings are not supported.";
@@ -1099,7 +1118,7 @@ pub(crate) fn run_resolved_observed<
                     match validated_bases.get(job.id()) { Some(path) => Some(path.clone()), None => return Outcome::Fatal(io::Error::other("Missing validated output plan")) }
                 } else { None };
                 #[cfg(windows)]
-                let fallback_base = if !validated_lossless.contains_key(job.id()) && saved.settings["jpegFallback"] == true && (matches!(&job, MixedJob::LossyJfif(_)) || (saved.settings["preset"] == "lossless" && matches!(&job, MixedJob::Raster(RasterJob { kind: RasterKind::Jfif { .. }, .. }))))
+                let fallback_base = if !validated_transcodes.contains_key(job.id()) && !validated_lossless.contains_key(job.id()) && saved.settings["jpegFallback"] == true && (matches!(&job, MixedJob::LossyJfif(_)) || (saved.settings["preset"] == "lossless" && matches!(&job, MixedJob::Raster(RasterJob { kind: RasterKind::Jfif { .. }, .. }))))
                     && matches!(actual.encoder().output_bit_depth, crate::encoder_arguments::OutputBitDepth::Auto) {
                     let relative = if saved.settings["outputMode"] == "specific" {
                         let Some(raw)=checkpoint_files.get(job.id()).and_then(|f|f.get("relativeDirectory")).and_then(|v|v.as_str()) else {return Outcome::Fatal(io::Error::other("Missing source layout for JPEG fallback"));};
@@ -1137,6 +1156,12 @@ pub(crate) fn run_resolved_observed<
                     threshold_percent: saved.settings["compareLosslessThresholdPercent"].as_u64().unwrap_or(1) as u8,
                     parallel: cpu.parallel,
                     sizes: None, occupied: false,
+                });
+                #[cfg(windows)]
+                let mut transcode = validated_transcodes.get(&retry_id).map(|(base, target)| crate::near_comparison::Comparison {
+                    plan: png_batch::ComparisonPlan { base, target, checkpoint, id: &retry_id, rename_new: saved.settings["existingAction"] == "rename-new" },
+                    threshold_percent: saved.settings["compareLosslessThresholdPercent"].as_u64().unwrap_or(1) as u8,
+                    parallel: false, sizes: None, occupied: false,
                 });
                 let fixed_lossless_effort = matches!(job.source().extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase().as_str(), "avif" | "exr");
                 let outcome = match job {
@@ -1263,7 +1288,7 @@ pub(crate) fn run_resolved_observed<
                     Outcome::Failure { error:io::Error::new(io::ErrorKind::Unsupported,reason), record:serde_json::json!({"name":name,"status":"error","message":reason}) }
                 }
                 #[cfg(windows)]
-                MixedJob::LossyJfif(job) => match crate::jfif_lossy::execute(job, control, &child_cancel, png_tools, timeout, actual.encoder(), &budget, reserves, &failure, retry, timestamps, comparison.as_mut(), fallback_base.as_deref().map(|base| crate::jfif_lossy::FallbackPlan {base, checkpoint, id: &retry_id, rename_new: saved.settings["existingAction"] == "rename-new"})).await {
+                MixedJob::LossyJfif(job) => match crate::jfif_lossy::execute(job, control, &child_cancel, png_tools, timeout, actual.encoder(), &budget, reserves, &failure, retry, timestamps, comparison.as_mut(), transcode.as_mut(), fallback_base.as_deref().map(|base| crate::jfif_lossy::FallbackPlan {base, checkpoint, id: &retry_id, rename_new: saved.settings["existingAction"] == "rename-new"})).await {
                     Outcome::Success {value,record} => Outcome::Success {value,record},
                     Outcome::Skipped {value,record} => Outcome::Skipped {value,record},
                     Outcome::Failure {error,record} => Outcome::Failure {error,record},
@@ -1402,6 +1427,26 @@ pub(crate) fn run_resolved_observed<
                 }
                 };
                 if retry_failed.load(std::sync::atomic::Ordering::Acquire) { return Outcome::Fatal(io::Error::other("Could not durably update the retry destination")); }
+                #[cfg(windows)]
+                let outcome = match (outcome, transcode) {
+                    (Outcome::Failure { record, .. }, Some(jpeg)) if jpeg.occupied && saved.settings["existingAction"] == "skip" =>
+                        Outcome::Skipped { value: MixedReceipt::Skipped, record: serde_json::json!({
+                            "name":record["name"], "status":"skipped", "outputPath":jpeg.plan.target,
+                            "message":"JPEG comparison output already exists"
+                        }) },
+                    (Outcome::Success { value, mut record }, Some(jpeg)) => {
+                        if let Some((smallest_pixel, bytes)) = jpeg.sizes {
+                            let pair = comparison.as_ref().and_then(|c| c.sizes);
+                            record["nearLosslessBytes"] = serde_json::json!(pair.map_or(smallest_pixel, |p| p.0));
+                            if let Some((_, exact)) = pair { record["pixelLosslessBytes"] = serde_json::json!(exact); }
+                            record["jpegTranscodeBytes"] = serde_json::json!(bytes);
+                            record["comparisonWon"] = serde_json::json!(jpeg.won());
+                            record["compareLosslessThresholdPercent"] = serde_json::json!(jpeg.threshold_percent);
+                        }
+                        Outcome::Success { value, record }
+                    }
+                    (other, _) => other,
+                };
                 let outcome = match (outcome, comparison) {
                     (Outcome::Failure { record, .. }, Some(comparison)) if comparison.occupied && saved.settings["existingAction"] == "skip" => {
                         Outcome::Skipped { value: MixedReceipt::Skipped, record: serde_json::json!({
@@ -1409,7 +1454,7 @@ pub(crate) fn run_resolved_observed<
                             "message": "Lossless comparison output already exists"
                         }) }
                     }
-                    (Outcome::Success { value, mut record }, Some(comparison)) if comparison.sizes.is_some() => {
+                    (Outcome::Success { value, mut record }, Some(comparison)) if comparison.sizes.is_some() && record["encoding"] != "jpeg-transcode" => {
                         let (near, lossless) = comparison.sizes.unwrap();
                         record["nearLosslessBytes"] = serde_json::json!(near);
                         record["pixelLosslessBytes"] = serde_json::json!(lossless);

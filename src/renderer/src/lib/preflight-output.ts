@@ -28,7 +28,7 @@ export function plannedFilename(file: InputFile, s: Settings): string | undefine
     const custom = s.outputMode !== 'original' || s.outputPrefix || s.outputSuffix || s.existingAction === 'rename-new';
     return name + s.outputSuffix + (custom && straight ? ' [alpha-straight]' : '') + '.jxl';
   }
-  const overrides = ext === '.iff' || ext === '.exr' ? file.encodingOverrides : undefined;
+  const overrides = ext === '.iff' || ext === '.exr' || jpeg.test(ext) ? file.encodingOverrides : undefined;
   const distance = overrides?.distance ?? s.distance;
   const effort = overrides?.effort ?? s.effort;
   const depth = straight ? 16 : overrides?.outputBitDepth ?? s.outputBitDepth;
@@ -67,15 +67,28 @@ export function plannedFilename(file: InputFile, s: Settings): string | undefine
 }
 
 export function comparisonFilename(file: InputFile, s: Settings): string | undefined {
-  const distance = (file.extension.toLowerCase() === '.iff' || file.extension.toLowerCase() === '.exr')
+  const distance = (file.extension.toLowerCase() === '.iff' || file.extension.toLowerCase() === '.exr' || jpeg.test(file.extension.toLowerCase()))
     ? file.encodingOverrides?.distance ?? s.distance : s.distance;
+  const depth = jpeg.test(file.extension.toLowerCase()) ? file.encodingOverrides?.outputBitDepth ?? s.outputBitDepth : s.outputBitDepth;
   if (!s.compareNearLossless || distance <= 0 ||
-      (jpeg.test(file.extension.toLowerCase()) && !s.forceVardct && s.outputBitDepth === 'auto')) return;
+      (jpeg.test(file.extension.toLowerCase()) && !s.forceVardct && depth === 'auto')) return;
   const ext = file.extension.toLowerCase();
   const effort = ext === '.exr' || ext === '.avif' ? 4 : file.encodingOverrides?.effort ?? s.effort;
   return plannedFilename({ ...file, encodingOverrides: undefined }, {
     ...s, distance: 0, effort, outputBitDepth: 'auto', mathMode: 'modular',
+    forceVardct: jpeg.test(ext) ? true : s.forceVardct,
     noise: false, keepInvisible: true, alphaDistance: 0
+  });
+}
+
+export function jpegTranscodeComparisonFilename(file: InputFile, s: Settings): string | undefined {
+  const distance = file.encodingOverrides?.distance ?? s.distance;
+  const depth = file.encodingOverrides?.outputBitDepth ?? s.outputBitDepth;
+  if (!s.compareJpegTranscode || !jpeg.test(file.extension.toLowerCase()) || distance <= 0 ||
+      (!s.forceVardct && depth === 'auto')) return;
+  return plannedFilename({ ...file, encodingOverrides: undefined }, {
+    ...s, distance: 0, effort: 7, outputBitDepth: 'auto', forceVardct: false,
+    mathMode: 'modular', noise: false, progressive: false
   });
 }
 
@@ -88,12 +101,14 @@ export function duplicateOutputs(files: InputFile[], s: Settings): Set<string> {
     const directory = s.outputMode === 'specific' ? file.relativeDirectory : file.directory;
     if (directory === undefined || (!directory && s.outputMode !== 'specific')) continue;
     const folder = directory.split(/[\\/]+/).filter(part => part && part !== '.').join('/');
-    const names = [plannedFilename(file, s), comparisonFilename(file, s)];
+    const names = [plannedFilename(file, s), comparisonFilename(file, s), jpegTranscodeComparisonFilename(file, s)];
+    const distance = jpeg.test(file.extension.toLowerCase()) ? file.encodingOverrides?.distance ?? s.distance : s.distance;
+    const depth = jpeg.test(file.extension.toLowerCase()) ? file.encodingOverrides?.outputBitDepth ?? s.outputBitDepth : s.outputBitDepth;
     // Replacement admission also reserves the lossless transcode fallback.
     if ((s.existingAction === 'overwrite' || s.existingAction === 'rename-old') &&
-        !(s.distance > 0 && s.compareNearLossless) &&
+        !(distance > 0 && (s.compareNearLossless || s.compareJpegTranscode)) &&
         jpeg.test(file.extension.toLowerCase()) && s.jpegFallback && s.forceVardct &&
-        (s.distance > 0 || s.preset === 'lossless') && s.outputBitDepth === 'auto') {
+        (distance > 0 || s.preset === 'lossless') && depth === 'auto') {
       names.push(plannedFilename(file, { ...s, appendNames: true, forceVardct: false, effort: 7 }));
     }
     for (const filename of names) {
