@@ -44,7 +44,8 @@
   onclick={backdrop}
 >
   <header>
-    <h2 id={`${id}-title`}>{title}</h2>
+    <!-- svelte-ignore a11y_autofocus -->
+    <h2 id={`${id}-title`} tabindex="-1" autofocus>{title}</h2>
     <IconButton label={`Close ${title}`} onclick={() => element.close()}>×</IconButton>
   </header>
   <div class="drawer-body">
@@ -94,6 +95,7 @@
     margin: 0;
     font-size: calc(12px * var(--text-scale, 1));
   }
+  h2:focus { outline: none; }
   .drawer-body {
     flex: 1;
     min-height: 0;

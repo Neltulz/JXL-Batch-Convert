@@ -494,16 +494,7 @@ pub(crate) async fn execute_job(
             || !job.destination.is_absolute()
             || !job.journal_dir.is_absolute()
             || !job.reconstruction_root.is_absolute()
-            || !job
-                .source
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| {
-                    matches!(
-                        s.to_ascii_lowercase().as_str(),
-                        "jpg" | "jpeg" | "jpe" | "jfif"
-                    )
-                })
+            || !matches!(crate::image_signature::extension(&job.source)?.as_str(), "jpg" | "jpeg" | "jpe" | "jfif")
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

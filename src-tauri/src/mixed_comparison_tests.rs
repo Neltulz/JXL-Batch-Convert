@@ -139,11 +139,94 @@ fn options() -> serde_json::Value {
     raw["distance"] = json!(0.1);
     raw["effort"] = json!(7);
     raw["compareNearLossless"] = json!(true);
+    raw["compareJpegTranscode"] = json!(false);
     raw["forceVardct"] = json!(true);
     raw["mathMode"] = json!("vardct");
     raw["originalAction"] = json!("keep");
     raw["protectedOriginalAction"] = json!("keep");
     raw
+}
+
+#[test]
+fn normalized_jpeg_skips_pixel_lossless_but_keeps_byte_exact_comparison() {
+    use crate::{
+        batch_scheduler::JobResult, checkpointed_batch::Completed, mixed_batch::MixedReceipt,
+    };
+    let bin = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("bin");
+    let magick = bin.join("imagemagick/magick.exe");
+    let approved = bin.join("imagemagick/sRGB.icc");
+    let tools = Tools {
+        encoder: &bin.join("cjxl.exe"),
+        decoder: &bin.join("djxl.exe"),
+        inspector: &bin.join("jxlinfo.exe"),
+    };
+    let jpeg = JpegTools { encoder: tools.encoder, decoder: tools.decoder };
+    let cancel = AtomicBool::new(false);
+    let root = std::env::temp_dir().join(format!("jxl-icc-compare-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    // A zero ICC v4 profile ID is permitted. This gives us a valid, distinct
+    // profile without relying on a system-installed profile or user photo.
+    let mut icc = fs::read(&approved).unwrap();
+    icc[84..100].fill(0);
+    let alternate = root.join("alternate.icc");
+    fs::write(&alternate, icc).unwrap();
+    for transcode in [false, true] {
+        let dir = root.join(format!("transcode-{transcode}"));
+        fs::create_dir(&dir).unwrap();
+        let source = dir.join("photo.jpg");
+        crate::process_runner::run_tool(
+            &magick,
+            &[
+                "-size".into(), "96x64".into(), "gradient:red-blue".into(),
+                "-profile".into(), alternate.as_os_str().into(), source.as_os_str().into(),
+            ],
+            &cancel, Duration::from_secs(30),
+        ).unwrap();
+        let snapshot = SourceSnapshot::capture(&source, &cancel).unwrap();
+        let photo = crate::jpeg_icc::inspect_photo(&source, &approved).unwrap();
+        assert!(photo.normalize_profile && photo.ancillary_metadata);
+        let mut raw = options();
+        raw["compareJpegTranscode"] = json!(transcode);
+        raw["jpegFallback"] = json!(false);
+        let id = uuid::Uuid::new_v4().to_string();
+        let checkpoint = dir.join("queue.json");
+        let report = run_resolved_observed(
+            |_| Ok(source.clone()), std::slice::from_ref(&id), &Settings::parse(raw).unwrap(),
+            &Choices::default(), checkpoint.clone(), &dir.join("journal"), &dir,
+            &magick, &tools, &jpeg, &BatchControl::new(), &cancel, |_| {},
+        ).unwrap();
+        let saved = QueueCheckpoint::new(checkpoint).read().unwrap().unwrap();
+        let record = &saved.results[&id];
+        assert_eq!(record["status"], "success", "{record}");
+        assert_eq!(record["originalAction"], "kept");
+        assert!(record.get("pixelLosslessBytes").is_none());
+        assert_eq!(record["jpegTranscodeBytes"].as_u64().is_some_and(|v| v > 0), transcode);
+        let output = Path::new(record["outputPath"].as_str().unwrap());
+        assert!(output.is_file());
+        assert!(!output.file_name().unwrap().to_string_lossy().contains("pixel lossless"));
+        assert_eq!(saved.files[0]["plannedOutput"], record["outputPath"]);
+        let Some(JobResult::Success(Completed::Success(receipt))) = &report.results.items[0] else {
+            panic!("missing conversion receipt");
+        };
+        match receipt {
+            MixedReceipt::LossyJfif(Some(receipt)) => {
+                assert!(receipt.ancillary_metadata);
+                assert_eq!(record["encoding"], "lossy-jfif");
+                assert_eq!(record["sourceColor"], "ICC converted to sRGB");
+                assert_eq!(record["distance"], 0.1);
+                assert_ne!(record["comparisonWon"], true);
+            }
+            MixedReceipt::JpegComparison(_) if transcode => {
+                assert_eq!(record["encoding"], "jpeg-transcode");
+                assert!(crate::jpeg_reconstruction::verify(
+                    output, tools.decoder, &snapshot.identity, &cancel, Duration::from_secs(30),
+                ).unwrap());
+            }
+            _ => panic!("unexpected lossless claim or original-action receipt: {record}"),
+        }
+        snapshot.assert_unchanged(&cancel).unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -434,6 +517,8 @@ fn default_vardct_compares_pixel_lossless_without_a_near_lossless_preset() {
     let mut raw = serde_json::to_value(Settings::defaults("", 4)).unwrap();
     raw["compareNearLossless"] = json!(true);
     raw["compareLosslessThresholdPercent"] = json!(5);
+    raw["originalAction"] = json!("keep");
+    raw["protectedOriginalAction"] = json!("keep");
     let results = run_comparison(&root, &[path], raw);
     assert_eq!(results[0]["status"], "success", "{results:?}");
     assert_eq!(results[0]["compareLosslessThresholdPercent"], 5);

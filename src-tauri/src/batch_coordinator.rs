@@ -425,7 +425,11 @@ impl BatchCoordinator {
                             other => other,
                         };
                         let receipt = match receipt {
-                            MixedReceipt::Jpeg(value) => Ok(AutomaticReceipt::from(value)),
+                            // A format mismatch must follow the protected-original policy,
+                            // even when the JPEG bytes can be reconstructed exactly.
+                            MixedReceipt::Jpeg(value) if crate::image_signature::jpeg_name(value.commit().source_path()) =>
+                                Ok(AutomaticReceipt::from(value)),
+                            other @ MixedReceipt::Jpeg(_) => Err(other),
                             MixedReceipt::Png(Some(value)) | MixedReceipt::PngLosslessComparison(Some(value))
                                 if active.is_some() => AutomaticReceipt::png(value, &request.decoder, &request.inspector, assume_srgb, cancel)
                                     .map_err(|value| MixedReceipt::Png(Some(value))),
@@ -487,7 +491,8 @@ impl BatchCoordinator {
                                 }
                             }
                             Err(receipt) => match receipt {
-                                MixedReceipt::Jpeg(_) | MixedReceipt::PixelLosslessComparison(_) => unreachable!(),
+                                MixedReceipt::Jpeg(value) => Some(value.into_commit()),
+                                MixedReceipt::PixelLosslessComparison(_) => unreachable!(),
                                 MixedReceipt::Skipped => continue,
                                 MixedReceipt::Png(value)
                                 | MixedReceipt::PngLosslessComparison(value)
@@ -1662,9 +1667,15 @@ mod tests {
                 .write_image_data(&[123u8; 192])
                 .unwrap();
         }
+        let misleading = root.join("jpeg-with-png-name.png");
+        let mut sources = vec![jpg.clone(), png.clone()];
+        if !move_protected {
+            fs::write(&misleading, &original).unwrap();
+            sources.push(misleading.clone());
+        }
         let catalog = Arc::new(DropState::default());
         let intake = crate::drop_intake::build_result(
-            crate::catalog::discover(&[jpg.clone(), png.clone()], &[]),
+            crate::catalog::discover(&sources, &[]),
             &catalog,
         )
         .unwrap();
@@ -1738,6 +1749,10 @@ mod tests {
             fs::read(root.join("_JXLBC_Originals/source.jpg")).unwrap(),
             original
         );
+        if !move_protected {
+            assert_eq!(fs::read(&misleading).unwrap(), original);
+            assert!(misleading.with_extension("jxl").is_file());
+        }
         assert_eq!(png.exists(), !move_protected);
         assert_eq!(root.join("_JXLBC_Originals/protected.png").exists(), move_protected);
         let checkpoint = crate::checkpoint::QueueCheckpoint::new(root.join("queue.json"))

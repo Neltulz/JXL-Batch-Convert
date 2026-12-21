@@ -462,10 +462,10 @@ pub(crate) async fn execute_job(
             io::Error::new(io::ErrorKind::InvalidInput, "Output directory missing")
         })?;
         let is_jxl = job.source.extension().and_then(|v| v.to_str()).is_some_and(|v| v.eq_ignore_ascii_case("jxl"));
-        let (dimensions, assumed_srgb) = if is_jxl {
-            (crate::pixel_conversion::jxl_properties(&job.source, &job.expected_identity, tools.inspector, child_cancel, timeout)?, false)
+        let (dimensions, png_notes) = if is_jxl {
+            (crate::pixel_conversion::jxl_properties(&job.source, &job.expected_identity, tools.inspector, child_cancel, timeout)?, crate::pixel_conversion::PngNotes::default())
         } else {
-            crate::pixel_conversion::png_properties(&job.source, &job.expected_identity, child_cancel, encoding.assumes_untagged_srgb())?
+            crate::pixel_conversion::png_batch_properties(&job.source, &job.expected_identity, child_cancel, encoding.assumes_untagged_srgb())?
         };
         let png_limits = if is_jxl {
             crate::png_samples::STANDARD
@@ -531,7 +531,7 @@ pub(crate) async fn execute_job(
         } else {
             commit_png_with_policy(selected, &job.source, &destination, child_cancel, retry, timestamps)?
         };
-        Ok((receipt, assumed_srgb, winning_lossless))
+        Ok((receipt, png_notes, winning_lossless))
     }.await;
     if result
         .as_ref()
@@ -551,16 +551,19 @@ pub(crate) async fn execute_job(
         )));
     }
     match result {
-        Ok((receipt, assumed_srgb, winning_lossless)) => {
+        Ok((receipt, png_notes, winning_lossless)) => {
             let destination = receipt.destination.clone();
             let message = if winning_lossless {
                 "Pixel lossless was selected within the configured size limit."
             } else {
                 "Converted."
             };
+            let message = if png_notes.trailing {
+                format!("{message} Trailing data after PNG IEND was omitted from the conversion. Keep the original.")
+            } else { message.to_owned() };
             Outcome::Success {
                 value: Some(receipt),
-                record: json!({"name":name,"status":"success", "outputPath":destination, "sourceColor": if assumed_srgb { "sRGB-assumed" } else { "sRGB" }, "comparisonWon": winning_lossless, "message": message}),
+                record: json!({"name":name,"status":"success", "outputPath":destination, "sourceColor": if png_notes.gamma_045 { "sRGB primaries assumed, gamma 0.45" } else if png_notes.assumed { "sRGB-assumed" } else { "sRGB" }, "comparisonWon": winning_lossless, "message": message}),
             }
         }
         Err(_) if child_cancel.load(Ordering::Relaxed) || control.is_cancelled() => {

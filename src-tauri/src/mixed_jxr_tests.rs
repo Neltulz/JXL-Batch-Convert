@@ -99,6 +99,7 @@ fn mixed_batch_converts_reviewed_sdr_and_keeps_unsupported_or_unreviewed_jxr() {
         decoder: &decoder,
     };
     let mut v = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+    v["compareNearLossless"] = json!(false);
     for (key, value) in [
         ("originalAction", json!("keep")),
         ("protectedOriginalAction", json!("keep")),

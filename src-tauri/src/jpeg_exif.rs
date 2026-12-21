@@ -15,16 +15,33 @@ fn invalid() -> io::Error {
     )
 }
 pub fn inspect(app1: &[u8]) -> io::Result<ExifOrientation> {
-    inspect_inner(app1, false)
+    inspect_inner(app1, Policy::Strict)
 }
 
 /// Allow additional EXIF directories only when the caller retains the source
 /// and verifies the complete EXIF payload on the converted output.
 pub(crate) fn inspect_with_retained_source(app1: &[u8]) -> io::Result<ExifOrientation> {
-    inspect_inner(app1, true)
+    inspect_inner(app1, Policy::RetainedJpeg)
 }
 
-fn inspect_inner(app1: &[u8], allow_chained: bool) -> io::Result<ExifOrientation> {
+#[derive(Clone, Copy, PartialEq)]
+enum Policy {
+    Strict,
+    RetainedJpeg,
+    RetainedPng,
+}
+
+/// PNG writers sometimes use a LONG zero for unspecified orientation.
+/// Only accept it when retaining the original and discarding this EXIF.
+pub(crate) fn png_is_upright(tiff: &[u8]) -> bool {
+    if tiff.len() > 65527 {
+        return false;
+    }
+    let app1 = [b"Exif\0\0".as_slice(), tiff].concat();
+    inspect_inner(&app1, Policy::RetainedPng).is_ok_and(|v| v.orientation == 1)
+}
+
+fn inspect_inner(app1: &[u8], policy: Policy) -> io::Result<ExifOrientation> {
     if app1.len() > 65533 || !app1.starts_with(b"Exif\0\0") {
         return Err(invalid());
     }
@@ -75,7 +92,7 @@ fn inspect_inner(app1: &[u8], allow_chained: bool) -> io::Result<ExifOrientation
         .ok_or_else(invalid)?;
     let next_ifd = read32(next)? as usize;
     let chained = next_ifd != 0;
-    if chained && !allow_chained {
+    if chained && policy != Policy::RetainedJpeg {
         return Err(invalid());
     }
     if chained && (next_ifd < 8 || next_ifd >= t.len()) {
@@ -107,11 +124,12 @@ fn inspect_inner(app1: &[u8], allow_chained: bool) -> io::Result<ExifOrientation
             orientation_only = false;
         }
         if tag == 0x0112 {
-            if orientation.is_some() || kind != 3 || n != 1 {
+            let unspecified_long = policy == Policy::RetainedPng && kind == 4 && read32(entry + 8)? == 0;
+            if orientation.is_some() || (kind != 3 && !unspecified_long) || n != 1 {
                 return Err(invalid());
             }
             let value = read16(entry + 8)?;
-            if value > 8 || (value == 0 && !allow_chained) || read16(entry + 10)? != 0 {
+            if value > 8 || (value == 0 && policy == Policy::Strict) || read16(entry + 10)? != 0 {
                 return Err(invalid());
             }
             orientation = Some(if value == 0 { 1 } else { value as u8 });
@@ -152,6 +170,17 @@ mod tests {
             b.extend([0, orientation, 0, 0, 0, 0, 0, 0]);
         }
         b
+    }
+
+    #[test]
+    fn long_zero_is_only_accepted_for_protected_png() {
+        let mut data = fixture(0, false);
+        data[19] = 4;
+        assert!(png_is_upright(&data[6..]));
+        assert!(inspect(&data).is_err());
+        assert!(inspect_with_retained_source(&data).is_err());
+        data[27] = 6;
+        assert!(!png_is_upright(&data[6..]));
     }
 
     #[test]

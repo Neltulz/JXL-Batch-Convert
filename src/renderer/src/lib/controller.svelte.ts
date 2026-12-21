@@ -1,3 +1,5 @@
+import { logPathKey } from './log-history';
+import { ConversionJournal } from './conversion-journal.svelte';
 import { summarizeBatch, type BatchPreflight } from './batch-preflight';
 import { readClearSuccessful, saveClearSuccessful } from './preferences/clear-successful';
 import { defaultSettings } from '../../../shared/settings';
@@ -20,6 +22,7 @@ import type {
   InputFile,
   OriginalReview,
   RecoveryEntry,
+  RendererSessionSnapshot,
   RecycleReview,
   SavedLaterEntry,
   IntakeResult,
@@ -35,9 +38,6 @@ export interface LogEntry {
   moveCandidate?: { fileId: string; sourcePath: string; outputPath: string; batch: number };
   batchId?: number;
   batchTotal?: number;
-}
-function logPathKey(path: string): string {
-  return path.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '').replace(/\//g, '\\').toLowerCase();
 }
 function matchesOriginalPublication(result: ConversionResult, review: OriginalReview): boolean {
   // A publication ID takes precedence over a legacy review ID. Catalog IDs
@@ -159,7 +159,6 @@ export class AppController {
   sessionRestoring = $state(false);
   savedForLater = $state<SavedLaterEntry[]>([]);
   savedForLaterErrors = $state<IntakeResult['errors']>([]);
-  pendingSavedForLaterIds = $state<string[]>([]);
   savedForLaterBusy = $state(false);
   private savedForLaterRevision = 0;
   restoreSessionBatch(ids: string[], successful: string[], saveSuccessful: boolean, batchId?: number | null): void {
@@ -182,6 +181,22 @@ export class AppController {
   } | null>(null);
   recoverySkippedIds = $state<string[]>([]);
   private recoveryLastIncludeInterrupted = false;
+  private readonly journal = new ConversionJournal(this);
+  private onAdmitted?: () => void;
+  get logHistory() { return this.journal.history; }
+  logResults = $derived.by((): Record<string, ConversionResult> => this.journal.results);
+  deleteLogHistory(id: string): void { this.journal.remove(id); }
+  clearLogHistory(): void { this.journal.remove(); }
+  clearCurrentLog(): void { this.journal.clearCurrent(); }
+  adoptPreviousLog(previous: AppController, sequence: number): void {
+    this.journal.adopt(previous, sequence);
+  }
+  async restoreLogs(snapshot: RendererSessionSnapshot): Promise<void> {
+    await this.journal.restore(snapshot);
+    this.nextLog = (this.logs.at(-1)?.id ?? -1) + 1;
+  }
+  endLogReplay(): void { this.journal.endReplay(); }
+  flushLogs(): Promise<boolean> { return this.journal.save(); }
   private nextLog = 0;
   private originalLogBatch = 0;
   private liveFilesRef?: InputFile[];
@@ -193,9 +208,14 @@ export class AppController {
     this.settings = readPanelSizes(this.settings);
   }
   private addLog(level: string, message: string, extra: Partial<Pick<LogEntry, 'fileResultId' | 'moveRetryId' | 'moveCandidate' | 'batchId' | 'batchTotal'>> = {}): void {
+    if (this.journal.replaying) return;
     this.logs.push({ id: this.nextLog++, level, message, ...extra });
     // Trim in blocks: shifting a reactive array on every message is costly.
-    if (this.logs.length > 1200) this.logs = this.logs.slice(-1000);
+    if (this.logs.length > 1200) {
+      this.journal.recordTrimmed(this.logs.slice(0, -1000));
+      this.logs = this.logs.slice(-1000);
+    }
+    this.journal.schedule();
   }
   async perform<T>(action: () => Promise<T>): Promise<T | undefined> {
     try {
@@ -358,36 +378,6 @@ export class AppController {
       }
     }
   }
-  private async saveSucceededForLater(ids: string[]): Promise<void> {
-    if (this.savedForLaterBusy) return;
-    this.savedForLaterBusy = true;
-    this.savedForLaterRevision++;
-    this.pendingSavedForLaterIds = [...ids];
-    this.savedForLaterErrors = [];
-    try {
-      if (!window.desktop?.saveForLater) throw new Error('Saved for later is unavailable.');
-      const saved = await window.desktop.saveForLater(ids);
-      this.savedForLater = saved.entries;
-      this.savedForLaterErrors = saved.errors;
-      const accepted = new Set(saved.savedIds);
-      this.pendingSavedForLaterIds = ids.filter((id) => !accepted.has(id));
-      this.files = this.files.filter((file) => !accepted.has(file.id) || this.statuses[file.id] !== 'success');
-      this.pruneFileSelection();
-      if (saved.errors.length) this.error = `${saved.errors.length} converted file(s) could not be saved for later. Review the saved list for details.`;
-      else if (this.error.startsWith('Could not save converted files for later:') || this.error.includes('could not be saved for later. Review the saved list')) this.error = '';
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.savedForLaterErrors = [{ path: '', message }];
-      this.error = `Could not save converted files for later: ${message}`;
-      this.addLog('warning', this.error);
-    } finally {
-      this.savedForLaterBusy = false;
-    }
-  }
-  async retrySaveSucceededForLater(): Promise<void> {
-    if (this.running || this.savedForLaterBusy || !this.pendingSavedForLaterIds.length) return;
-    await this.saveSucceededForLater([...this.pendingSavedForLaterIds]);
-  }
   async saveSelectedForLater(): Promise<void> {
     const ids = this.selectedFileIds;
     if (!ids.length || this.running || this.scanning || this.sessionRestoring || this.originalReviewBusy || this.savedForLaterBusy || this.preflight) return;
@@ -415,12 +405,6 @@ export class AppController {
     } finally {
       this.savedForLaterBusy = false;
     }
-  }
-  dismissPendingSavedForLater(): void {
-    if (this.running || this.savedForLaterBusy) return;
-    this.pendingSavedForLaterIds = [];
-    this.savedForLaterErrors = [];
-    if (this.error.toLowerCase().includes('saved for later') || this.error.toLowerCase().includes('save converted files for later')) this.error = '';
   }
   async restoreSavedForLater(ids: string[]): Promise<void> {
     if (!ids.length || this.running || this.scanning || this.sessionRestoring || this.originalReviewBusy || this.savedForLaterBusy || this.preflight) return;
@@ -744,10 +728,6 @@ export class AppController {
   }
   async start(failedOnly = false): Promise<void> {
     if (this.sessionRestoring || this.scanning || this.running || this.originalReviewBusy || this.savedForLaterBusy || this.preflight) return;
-    if (this.pendingSavedForLaterIds.length) {
-      this.error = 'Open Saved for later to retry or dismiss the unsaved entries before starting another batch.';
-      return;
-    }
     const preview = this.planBatch(failedOnly)?.preview;
     if (!preview) return;
     this.preflight = preview;
@@ -757,10 +737,11 @@ export class AppController {
   }
   async continueBatch(): Promise<void> {
     const previous = this.preflight;
-    if (!previous || previous.checkingPublication || previous.blockers.length || this.confirming || this.pendingSavedForLaterIds.length) return;
+    if (!previous || previous.checkingPublication || previous.blockers.length || this.confirming) return;
     this.confirming = true;
     try {
       await this.saveQueue;
+      if (!await this.journal.beforeStart()) return;
     } finally {
       this.confirming = false;
     }
@@ -776,7 +757,6 @@ export class AppController {
     this.error = '';
     this.sessionOriginalReviews = {};
     this.checkingOriginalRetries = false;
-    this.summary = null;
     this.liveJobs = [];
     this.completed = 0;
     this.staged = 0;
@@ -789,21 +769,30 @@ export class AppController {
     this.sessionSuccessfulIds.clear();
     this.sessionSaveSuccessful = this.clearSuccessful;
     this.cancelling = false;
-    this.addLog('info', `Preparing batch: checking ${files.length} files.`);
-    if ((s.compareNearLossless || s.compareJpegTranscode) && files.some(file => (file.encodingOverrides?.distance ?? s.distance) > 0))
-      this.addLog('info', `Eligible files are compared against the smallest output. Preferred lossless results may be up to ${s.compareLosslessThresholdPercent}% larger; JPEG transcode takes priority over pixel lossless.`);
-    if (files.some((file) => /\.png$/i.test(file.path))) {
-      this.addLog('warning', 'PNG text, resolution, and embedded color-profile metadata may not be preserved in the JXL. Protected-original settings apply.');
-    }
+    // Native admission may reject or emit an event before its promise resolves.
+    // Rotate exactly once, only after the backend has accepted this conversion.
+    this.onAdmitted = () => {
+      this.onAdmitted = undefined;
+      this.journal.begin(files);
+      this.addLog('info', `Preparing batch: checking ${files.length} files.`);
+      if ((s.compareNearLossless || s.compareJpegTranscode) && files.some(file => (file.encodingOverrides?.distance ?? s.distance) > 0))
+        this.addLog('info', `Eligible files are compared against the smallest output. Preferred lossless results may be up to ${s.compareLosslessThresholdPercent}% larger; JPEG transcode takes priority over pixel lossless.`);
+      if (files.some((file) => /\.png$/i.test(file.path))) {
+        this.addLog('warning', 'PNG text, resolution, EXIF, provenance, offsets, and color-profile metadata may not be preserved in the JXL. Protected-original settings apply.');
+      }
+    };
     try {
       await window.desktop.startBatch({
         fileIds: files.map((file) => file.id),
         reviewedSourcePaths: Object.fromEntries(files.map((file) => [file.id, file.path])),
+        // Legacy IPC field retains the queue-removal choice for session restoration.
         ...(this.sessionSaveSuccessful ? { saveSuccessfulForLater: true } : {}),
         settings: s,
         ...this.reviewOptions(files)
       });
+      this.onAdmitted?.();
     } catch (error) {
+      this.onAdmitted = undefined;
       this.running = false;
       this.liveJobs = [];
       this.staging = false;
@@ -1225,6 +1214,10 @@ export class AppController {
   }
   handleConversion(event: ConversionEvent): void {
     const batchId = 'batchId' in event && typeof event.batchId === 'number' && Number.isSafeInteger(event.batchId) ? event.batchId : undefined;
+    const sequence = 'sessionSequence' in event && typeof event.sessionSequence === 'number' ? event.sessionSequence : 0;
+    const starts = event.type === 'started' || event.type === 'preparing';
+    if (starts) this.onAdmitted?.();
+    this.journal.observe(batchId, sequence, starts ? event.total : undefined);
     const totals = (this.batchTotals ??= new Map<number, number>());
     if (batchId !== undefined && 'total' in event && Number.isSafeInteger(event.total) && event.total > 0) totals.set(batchId, event.total);
     const batchTotal = batchId !== undefined ? totals.get(batchId) : undefined;
@@ -1308,6 +1301,7 @@ export class AppController {
           original: event.original,
           reviewIssue: event.reviewIssue
         };
+      if (event.fileId && event.status !== 'running') this.journal.recordResult(event.fileId);
       this.addLog(
         event.status,
         `${event.name}: ${event.message}${event.sourcePath ? `\nSource: ${event.sourcePath}` : ''}${event.outputPath ? `\nOutput: ${event.outputPath}` : ''}`,
@@ -1337,7 +1331,8 @@ export class AppController {
       const sameResult = result?.status === 'success' && !!result.outputPath &&
         (!event.outputPath || logPathKey(event.outputPath) === logPathKey(result.outputPath)) &&
         (!event.publicationId || event.publicationId === (result.publicationId ?? result.original?.publicationId));
-      this.addLog(['blocked', 'failed', 'uncertain'].includes(event.status) ? 'warning' : 'info', `${sameResult ? result!.name : event.sourcePath}: ${event.message}`,
+      const historical = this.journal.recordBackground(batchId, event);
+      if (!historical) this.addLog(['blocked', 'failed', 'uncertain'].includes(event.status) ? 'warning' : 'info', `${sameResult ? result!.name : event.sourcePath}: ${event.message}`,
         { ...batchContext, ...(event.status === 'blocked' && sameResult && output ? { moveCandidate: { fileId: event.fileId, sourcePath: event.sourcePath, outputPath: output, batch: this.originalLogBatch } } : {}) });
       if (event.status === 'moved' || event.status === 'uncertain') {
         // A background retry may finish after the retry inventory was shown.
@@ -1356,7 +1351,7 @@ export class AppController {
         this.checkingOriginalRetries = false;
         if (refreshWasPending) queueMicrotask(() => { void this.refreshOriginalRetries(); });
       }
-      if (!sameResult || !result?.outputPath) return;
+      if (historical || !sameResult || !result?.outputPath) return;
       const review: OriginalReview = {
         id: event.fileId,
         publicationId: event.publicationId ?? result.publicationId,
@@ -1370,6 +1365,7 @@ export class AppController {
         reasons: []
       };
       this.results[event.fileId] = { ...result, original: review };
+      this.journal.recordResult(event.fileId);
       this.sessionOriginalReviews[event.fileId] = { review, canMove: event.canMove };
       this.originalReviewOpen = true;
     }
@@ -1400,27 +1396,12 @@ export class AppController {
       this.staging = false;
       this.cancelling = false;
       this.paused = false;
-      this.summary = event.summary;
+      if (!this.journal.replaying) this.summary = event.summary;
       void this.refreshOriginalRetries();
       if (this.sessionSaveSuccessful) {
-        const successful = this.sessionBatchIds.filter((id) => this.sessionSuccessfulIds.has(id));
-        if (event.savedForLaterIds !== undefined) {
-          const saved = new Set(event.savedForLaterIds);
-          this.files = this.files.filter((file) => !saved.has(file.id) || this.statuses[file.id] !== 'success');
-          this.pruneFileSelection();
-          this.pendingSavedForLaterIds = successful.filter((id) => !saved.has(id));
-          if (this.pendingSavedForLaterIds.length) {
-            this.error = 'Some converted files were not saved for later. Open Saved for later to retry.';
-          }
-          void this.refreshSavedForLater();
-        } else if (event.savedForLaterError) {
-          this.pendingSavedForLaterIds = successful;
-          this.savedForLaterErrors = [{ path: '', message: event.savedForLaterError }];
-          this.error = `Could not save converted files for later: ${event.savedForLaterError}`;
-        } else if (successful.length) {
-          // Older restored sessions may lack the native save result.
-          void this.saveSucceededForLater(successful);
-        }
+        const successful = new Set(this.sessionBatchIds.filter((id) => this.sessionSuccessfulIds.has(id)));
+        this.files = this.files.filter((file) => !successful.has(file.id) || this.statuses[file.id] !== 'success');
+        this.pruneFileSelection();
       }
       void window.desktop
         .bootstrap()
@@ -1438,6 +1419,7 @@ export class AppController {
         `${event.summary.workerFailed ? 'Batch failed' : event.summary.cancelled ? 'Stopped' : 'Finished'}: ${event.summary.succeeded} converted, ${event.summary.failed} failed, ${event.summary.skipped} skipped${event.summary.needsReview ? `, ${event.summary.needsReview} need review` : ''}.`,
         batchContext
       );
+      if (!this.journal.replaying) this.journal.save();
     }
   }
   private removeActiveJob(fileId: string): void {

@@ -12,6 +12,18 @@ const nsis = config.bundle.windows.nsis;
 const template = read(nsis.template);
 const guard = read('nsis/batch-guard.nsh');
 
+test('bundles offline support and registers fallback links for installed users', () => {
+  const base = JSON.parse(read('tauri.conf.json'));
+  assert.equal(base.bundle.resources['../SUPPORT.txt'], 'SUPPORT.txt');
+  assert.equal(base.bundle.homepage, 'https://github.com/Neltulz/JXL-Batch-Convert');
+  assert.match(template, /CreateShortcut "\$R6\\\$\{PRODUCTNAME\} - Help\.lnk" "\$INSTDIR\\SUPPORT\.txt"/);
+  assert.match(template, /WriteINIStr "\$R6\\\$\{PRODUCTNAME\} - Website\.url"/);
+  assert.match(template, /ReadINIStr \$0 "\$R6\\\$\{PRODUCTNAME\} - Website\.url"/);
+  const support = readFileSync(new URL('../SUPPORT.txt', import.meta.url), 'utf8');
+  assert.match(support, /github\.com\/Neltulz\/JXL-Batch-Convert\/releases/);
+  assert.match(support, /github\.com\/Neltulz\/JXL-Batch-Convert\/issues/);
+});
+
 test('the shipped template guards every route to the previous uninstaller or installed files', () => {
   assert.equal(config.identifier, 'com.creepios.jxlbatchconvert.prototype');
   assert.equal(nsis.installMode, 'currentUser');

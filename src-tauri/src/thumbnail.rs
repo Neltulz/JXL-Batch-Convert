@@ -5,7 +5,7 @@
 //! a previously authorized source. On Windows a read pin holds the source and
 //! its ancestors against replacement while the decoder reads it.
 
-use std::{ffi::OsString, io, path::Path, sync::atomic::AtomicBool, time::Duration};
+use std::{ffi::OsString, io::{self, Read}, path::Path, sync::atomic::AtomicBool, time::Duration};
 
 #[derive(Clone, Copy, Debug)]
 pub enum RasterFormat {
@@ -122,29 +122,28 @@ fn render_with_runner(
     let before = pin.metadata()?;
     #[cfg(not(windows))]
     let source_snapshot = crate::source_identity::SourceSnapshot::capture(source, cancel)?;
+    // Some image files have the wrong extension. Choose a coder from the
+    // signature for common formats while the source is pinned, retaining the
+    // explicit extension-based coder for formats without a unique signature.
+    let mut signature = Vec::with_capacity(16);
+    std::fs::File::open(source)?.take(16).read_to_end(&mut signature)?;
+    let format = detected_raster(&signature).unwrap_or(format);
     let mut input = OsString::from(format!("{}:", format.coder()));
     input.push(source.as_os_str());
     input.push("[0]");
-    // Large PNGs must be decoded at full size before ImageMagick can resize them.
-    // Keep RAM bounded and isolate its bounded disk cache so it is removed even
-    // when the decoder is cancelled or times out.
-    let cache_dir = if matches!(format, RasterFormat::Png) {
-        Some(tempfile::Builder::new().prefix("jxl-preview-").tempdir()?)
-    } else {
-        None
-    };
+    // Many formats (including WebP) require a full-size pixel cache before
+    // resize. Keep it bounded and private, and clean it up on every exit.
+    let cache_dir = tempfile::Builder::new().prefix("jxl-preview-").tempdir()?;
     let mut args: Vec<OsString> = [
         "-limit", "thread", "1", "-limit", "memory", "128MiB", "-limit", "map", "256MiB", "-limit",
-        "disk", if cache_dir.is_some() { "2GiB" } else { "0" }, "-limit", "time", "30",
+        "disk", "2GiB", "-limit", "time", "30",
     ]
     .into_iter()
     .map(OsString::from)
     .collect();
-    if let Some(cache) = &cache_dir {
-        let mut setting = OsString::from("registry:temporary-path=");
-        setting.push(cache.path().as_os_str());
-        args.extend([OsString::from("-define"), setting]);
-    }
+    let mut setting = OsString::from("registry:temporary-path=");
+    setting.push(cache_dir.path().as_os_str());
+    args.extend([OsString::from("-define"), setting]);
     // Decode JPEGs near preview size instead of allocating a full-resolution
     // pixel cache; large photos otherwise exceed the bounded preview budget.
     if matches!(format, RasterFormat::Jpeg) {
@@ -178,6 +177,18 @@ fn render_with_runner(
     #[cfg(not(windows))]
     source_snapshot.assert_unchanged(cancel)?;
     validate_png(png, max_dimension)
+}
+
+fn detected_raster(signature: &[u8]) -> Option<RasterFormat> {
+    if signature.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(RasterFormat::Png)
+    } else if signature.starts_with(b"\xff\xd8\xff") {
+        Some(RasterFormat::Jpeg)
+    } else if signature.len() >= 12 && &signature[..4] == b"RIFF" && &signature[8..12] == b"WEBP" {
+        Some(RasterFormat::Webp)
+    } else {
+        None
+    }
 }
 
 fn validate_png(png: Vec<u8>, max_dimension: u32) -> io::Result<Thumbnail> {
@@ -299,6 +310,28 @@ mod tests {
             .unwrap()
             .join("bin/imagemagick/magick.exe")
     }
+
+    #[test]
+    #[ignore = "requires explicitly selected image sources"]
+    fn selected_sources_generate_thumbnails_without_changes() {
+        let cancel = AtomicBool::new(false);
+        let sources = std::env::var_os("JXL_TEST_IMAGES").expect("image sources");
+        for source in std::env::split_paths(&sources) {
+            let format = match source.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+                "png" => RasterFormat::Png,
+                "jpg" | "jpeg" => RasterFormat::Jpeg,
+                "webp" => RasterFormat::Webp,
+                "tif" | "tiff" => RasterFormat::Tiff,
+                _ => panic!("unsupported test source"),
+            };
+            let before = crate::source_identity::SourceSnapshot::capture(&source, &cancel).unwrap().identity;
+            let image = render_raster(&magick(), &source, format, 192, 1024 * 1024,
+                Duration::from_secs(30), &cancel)
+                .unwrap_or_else(|error| panic!("{}: {error}", source.display()));
+            assert!(image.width > 0 && image.height > 0);
+            assert_eq!(crate::source_identity::SourceSnapshot::capture(&source, &cancel).unwrap().identity, before);
+        }
+    }
     #[test]
     fn renders_disposable_fixture_without_touching_source() {
         if !magick().exists() {
@@ -347,6 +380,33 @@ mod tests {
             Duration::from_secs(30), &AtomicBool::new(false)).unwrap();
         assert_eq!((result.width, result.height), (192, 192));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn uses_bounded_cache_and_detects_mislabeled_webp() {
+        if !magick().exists() { return; }
+        let dir = fixture_dir();
+        let webp = dir.join("source.webp");
+        let mislabeled = dir.join("source.png");
+        let cancel = AtomicBool::new(false);
+        crate::process_runner::run_tool(
+            &magick(),
+            &["-size".into(), "8x8".into(), "gradient:red-blue".into(), webp.as_os_str().into()],
+            &cancel,
+            Duration::from_secs(30),
+        ).unwrap();
+        fs::copy(&webp, &mislabeled).unwrap();
+        let result = render_raster(&magick(), &mislabeled, RasterFormat::Png, 192, 256 * 1024,
+            Duration::from_secs(10), &cancel).unwrap();
+        assert_eq!((result.width, result.height), (8, 8));
+        let error = render_with_runner(&magick(), &mislabeled, RasterFormat::Png, 192, 256 * 1024,
+            Duration::from_secs(10), &cancel, |_, args, _, _, _| {
+                assert!(args.iter().any(|arg| arg.to_string_lossy().starts_with("WEBP:")));
+                assert!(args.windows(3).any(|args| args == ["-limit", "disk", "2GiB"]));
+                assert!(args.iter().any(|arg| arg.to_string_lossy().starts_with("registry:temporary-path=")));
+                Err(io::Error::other("inspected arguments"))
+            }).unwrap_err();
+        assert_eq!(error.to_string(), "inspected arguments");
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]

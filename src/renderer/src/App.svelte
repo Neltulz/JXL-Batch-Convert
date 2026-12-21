@@ -20,9 +20,19 @@
   let sessionReady = $state(false);
   let confirmStop = $state(false);
   let confirmClose = $state(false);
+  let confirmUnsavedClose = $state(false);
+  let closing = false;
+  async function closeAfterSavingLogs(): Promise<void> {
+    if (closing) return;
+    closing = true;
+    try {
+      if (!await model.flushLogs()) { confirmUnsavedClose = true; return; }
+      await model.perform(() => window.desktop.close());
+    } finally { closing = false; }
+  }
   function requestClose(): void {
     if (model.running) confirmClose = true;
-    else void model.perform(() => window.desktop.close());
+    else void closeAfterSavingLogs();
   }
   let sessionFailed = $state(false);
   let retrySession = $state.raw<() => void>(() => {});
@@ -149,7 +159,12 @@
 {#if confirmClose}<ConfirmDialog open destructive title="Close during conversion?"
   message="Closing the app may interrupt the active batch. Unfinished files may need to be recovered or retried."
   confirmLabel="Close app" oncancel={() => { confirmClose = false; }}
-  onconfirm={() => { confirmClose = false; void model.perform(() => window.desktop.close()); }} />{/if}
+  onconfirm={() => { confirmClose = false; void closeAfterSavingLogs(); }} />{/if}
+
+{#if confirmUnsavedClose}<ConfirmDialog open destructive title="Close without saving logs?"
+  message="The conversion log could not be saved. Closing now may lose recent log entries."
+  confirmLabel="Close without saving" oncancel={() => { confirmUnsavedClose = false; }}
+  onconfirm={() => { confirmUnsavedClose = false; void model.perform(() => window.desktop.close()); }} />{/if}
 
 <style>
   .conversion-footer :global(.start-conversion) {

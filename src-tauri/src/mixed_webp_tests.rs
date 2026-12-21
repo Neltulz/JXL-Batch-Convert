@@ -15,7 +15,8 @@ fn mixed_webp_continues_after_unsupported_image_and_preserves_originals() {
         .join("bin");
     let magick = bin.join("imagemagick/magick.exe");
     let good = root.join("good.webp");
-    let alpha = root.join("alpha.webp");
+    let animated = root.join("animated.webp");
+    let truncated = root.join("truncated.webp");
     let transparent = root.join("transparent.webp");
     let png = root.join("valid.png");
     fs::write(
@@ -56,23 +57,28 @@ fn mixed_webp_continues_after_unsupported_image_and_preserves_originals() {
         .success());
     assert!(Command::new(&magick)
         .args(["-size", "8x5", "xc:red", "xc:blue", "-loop", "0"])
-        .arg(&alpha)
+        .arg(&animated)
         .status()
         .unwrap()
         .success());
     let original_good = fs::read(&good).unwrap();
-    let original_alpha = fs::read(&alpha).unwrap();
+    let original_animation = fs::read(&animated).unwrap();
+    // A complete animation is supported. A truncated VP8X header must still
+    // fail independently, without blocking any of the supported files.
+    fs::write(&truncated, &original_animation[..20]).unwrap();
     let ids = vec![
+        uuid::Uuid::new_v4().to_string(),
         uuid::Uuid::new_v4().to_string(),
         uuid::Uuid::new_v4().to_string(),
         uuid::Uuid::new_v4().to_string(),
         uuid::Uuid::new_v4().to_string(),
     ];
     let paths = HashMap::from([
-        (ids[0].clone(), alpha.clone()),
+        (ids[0].clone(), truncated.clone()),
         (ids[1].clone(), good.clone()),
         (ids[2].clone(), png.clone()),
         (ids[3].clone(), transparent.clone()),
+        (ids[4].clone(), animated.clone()),
     ]);
     let (encoder, decoder, inspector) = (
         bin.join("cjxl.exe"),
@@ -89,6 +95,7 @@ fn mixed_webp_continues_after_unsupported_image_and_preserves_originals() {
         decoder: &decoder,
     };
     let mut v = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+    v["compareNearLossless"] = json!(false);
     for (key, value) in [
         ("originalAction", json!("keep")),
         ("protectedOriginalAction", json!("keep")),
@@ -150,7 +157,10 @@ fn mixed_webp_continues_after_unsupported_image_and_preserves_originals() {
     assert_eq!(checkpoint.results[&ids[3]]["status"], "success");
     assert_eq!(checkpoint.results[&ids[3]]["encoding"], "lossy-pixels");
     assert_eq!(fs::read(&good).unwrap(), original_good);
-    assert_eq!(fs::read(&alpha).unwrap(), original_alpha);
+    assert_eq!(checkpoint.results[&ids[4]]["status"], "success");
+    assert_eq!(fs::read(&animated).unwrap(), original_animation);
+    assert_eq!(fs::read(&truncated).unwrap(), original_animation[..20]);
+    assert!(root.join("animated.jxl").is_file());
     assert!(root.join("good.jxl").is_file());
     assert_eq!(
         fs::metadata(&good).unwrap().modified().unwrap(),
@@ -159,7 +169,7 @@ fn mixed_webp_continues_after_unsupported_image_and_preserves_originals() {
             .modified()
             .unwrap()
     );
-    assert!(!root.join("alpha.jxl").exists());
+    assert!(!root.join("truncated.jxl").exists());
     super::assert_batch_scratch_removed(&root);
     fs::remove_dir_all(root).unwrap();
 }

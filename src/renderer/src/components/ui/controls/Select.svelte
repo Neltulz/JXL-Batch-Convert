@@ -347,7 +347,7 @@
     max-width: calc(100vw - 16px);
     max-height: min(300px, calc(100dvh - 16px));
     overflow: auto;
-    scrollbar-gutter: stable both-edges;
+    scrollbar-gutter: auto;
     overscroll-behavior: contain;
     border: 1px solid var(--border);
     border-radius: 9px;

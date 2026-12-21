@@ -466,6 +466,7 @@ pub(crate) fn commit_webp(
     cancel: &AtomicBool,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
 ) -> io::Result<WebpReceipt> {
+    let animated = converted.animated;
     let evidence = if converted.lossy {
         EncodingEvidence::WebpSrgb8Lossy
     } else {
@@ -478,13 +479,13 @@ pub(crate) fn commit_webp(
         cancel,
         None,
         timestamps,
-        Some(evidence),
+        if animated { None } else { Some(evidence) },
     )?;
     Ok(WebpReceipt {
         source_bytes: receipt.source_identity.size,
         output_bytes: receipt.output_identity.size,
         destination: receipt.destination.clone(),
-        pending: Some(crate::original_protection_evidence::PendingRaster::new(receipt, matches!(evidence, EncodingEvidence::WebpSrgb8Lossless))),
+        pending: if animated { None } else { Some(crate::original_protection_evidence::PendingRaster::new(receipt, matches!(evidence, EncodingEvidence::WebpSrgb8Lossless))) },
     })
 }
 #[cfg(windows)]
@@ -1234,13 +1235,31 @@ pub(crate) fn uncertain_outcome<R>(
     name: &str,
     error: io::Error,
 ) -> crate::checkpointed_batch::Outcome<R, io::Error> {
-    let destination = error
+    let uncertain = error
         .get_ref()
-        .and_then(|e| e.downcast_ref::<PublicationUncertain>())
-        .map(|e| e.destination.clone());
+        .and_then(|e| e.downcast_ref::<PublicationUncertain>());
+    let destination = uncertain.map(|e| e.destination.clone());
+    let message = match uncertain {
+        Some(detail) => {
+            // Keep the actual failure and the journal location in the review
+            // record. The batch event deliberately bounds the message to 512
+            // characters, so bound both parts before constructing it.
+            let shorten = |text: &str| {
+                let mut chars = text.chars();
+                let mut value: String = chars.by_ref().take(179)
+                    .map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
+                if chars.next().is_some() { value.push('…'); }
+                value
+            };
+            let reason = shorten(&detail.detail);
+            let journal = shorten(&detail.intent.to_string_lossy());
+            format!("Output may have been published; original kept. Reason: {reason}. Journal: {journal}. Inspect both before retrying.")
+        }
+        None => "Output publication needs review; original kept.".to_owned(),
+    };
     crate::checkpointed_batch::Outcome::Failure {
         error,
-        record: serde_json::json!({"name":name,"status":"needs-review","reviewIssue":"output-uncertain","outputPath":destination,"message":"Output may have been published; inspect the output and retained journal before retrying. Original kept."}),
+        record: serde_json::json!({"name":name,"status":"needs-review","reviewIssue":"output-uncertain","outputPath":destination,"message":message}),
     }
 }
 
@@ -1942,6 +1961,23 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn uncertain_publication_reports_failure_and_journal_in_review_record() {
+        let error = publication_uncertain(Path::new("output.jxl"), Path::new("journal/intent.json"),
+            io::Error::other("sharing violation"));
+        let outcome: crate::checkpointed_batch::Outcome<(), io::Error> =
+            uncertain_outcome("source.jpg", error);
+        match outcome {
+            crate::checkpointed_batch::Outcome::Failure { record, .. } => {
+                let message = record["message"].as_str().unwrap();
+                assert!(message.contains("sharing violation"));
+                assert!(message.contains("journal/intent.json"));
+                assert_eq!(record["status"], "needs-review");
+                assert_eq!(record["reviewIssue"], "output-uncertain");
+            }
+            _ => panic!("uncertain publication must require review"),
+        }
+    }
+    #[test]
     fn cancellation_after_rename_is_typed_as_uncertain_and_keeps_both_files() {
         let root = fixture();
         let source = root.join("original.png");
@@ -1964,6 +2000,10 @@ mod tests {
                 assert_eq!(record["status"], "needs-review");
                 assert_eq!(record["reviewIssue"], "output-uncertain");
                 assert_eq!(record["outputPath"], destination.to_str().unwrap());
+                let message = record["message"].as_str().unwrap();
+                assert!(message.contains("Reason:"));
+                assert!(message.contains("Journal:"));
+                assert!(message.chars().count() <= 512);
             }
             _ => panic!("uncertain publication must require review"),
         }

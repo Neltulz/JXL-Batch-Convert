@@ -409,6 +409,7 @@ export interface RecoveryCleanupItem {
 }
 export interface RecoveryCleanupPreview { token: string; items: RecoveryCleanupItem[]; retained: string[] }
 export interface RecoveryCleanupResult { deleted: number; failures: { path: string; error: string }[] }
+export type HelpDestination = 'project' | 'releases' | 'issues';
 export interface DesktopApi {
   previewElectronHistory(): Promise<ElectronHistoryPreview | null>;
   importPreviewedElectronSettings(token: string): Promise<Settings>;
@@ -434,6 +435,7 @@ export interface DesktopApi {
   importSettings(): Promise<Settings | null>;
   openSettings(): Promise<void>;
   openUserData(): Promise<void>;
+  openHelpLink(destination: HelpDestination): Promise<void>;
   selectEncoder(): Promise<string | null>;
   getEncoderCapabilities(): Promise<EncoderCapabilityInfo>;
   selectOutputDirectory(): Promise<string | null>;

@@ -636,12 +636,10 @@ pub(crate) fn run_resolved_observed<
     let mut sources = HashSet::new();
     let mut outputs = HashSet::new();
     for job in &jobs {
-        let extension = job
-            .source()
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        if !job.source().is_absolute() || resolve(job.id())? != job.source() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid or unauthorized mixed job"));
+        }
+        let extension = crate::image_signature::extension(job.source())?;
         let supported = match job {
             MixedJob::Png(_) => matches!(extension.as_str(), "png" | "jxl"),
             MixedJob::Jpeg(_) => matches!(extension.as_str(), "jpg" | "jpeg" | "jpe" | "jfif"),
@@ -698,7 +696,8 @@ pub(crate) fn run_resolved_observed<
         let saved_override = checkpoint_file
             .get("reviewedChoices")
             .map(|v| {
-                crate::per_file_settings::StoredChoices::parse(v, job.id(), &extension)
+                let declared = job.source().extension().and_then(|v| v.to_str()).unwrap_or("");
+                crate::per_file_settings::StoredChoices::parse(v, job.id(), declared)
                     .map_err(io::Error::other)
             })
             .transpose()?;
@@ -863,7 +862,6 @@ pub(crate) fn run_resolved_observed<
             || !sources.insert(job.source().to_string_lossy().to_lowercase())
             || (!unsupported && !outputs.insert(job.destination().to_string_lossy().to_lowercase()))
             || saved.states.get(job.id()) != Some(&QueueState::Pending)
-            || resolve(job.id())? != job.source()
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

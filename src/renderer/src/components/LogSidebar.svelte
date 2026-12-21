@@ -2,6 +2,7 @@
   import type { AppController } from '../lib/controller.svelte';
   import ActiveConversionPanel from './ActiveConversionPanel.svelte';
   import ConversionLog from './ConversionLog.svelte';
+  import LogHistory from './LogHistory.svelte';
   import OriginalReview from './OriginalReview.svelte';
   import SettingsTabs from './ui/layout/SettingsTabs.svelte';
   import { originalReviewList } from '../lib/original-review-list';
@@ -29,6 +30,7 @@
   const outputCount = $derived(originalReviewList(model.sessionOriginalReviews, model.originalReviews).length);
   const tabs = $derived([
     { id: 'log', label: 'Conversion log', count: logCount },
+    { id: 'history', label: 'Log History', count: model.logHistory?.length ?? 0 },
     { id: 'output', label: 'Output', count: outputCount }
   ]);
 </script>
@@ -42,6 +44,10 @@
   <div class="tab-panel output-panel" role="tabpanel" id="conversion-sidebar-output-panel"
     aria-labelledby="conversion-sidebar-output-tab" hidden={tab !== 'output'}>
     {#if tab === 'output'}<OriginalReview {model} />{/if}
+  </div>
+  <div class="tab-panel" role="tabpanel" id="conversion-sidebar-history-panel"
+    aria-labelledby="conversion-sidebar-history-tab" hidden={tab !== 'history'}>
+    {#if tab === 'history'}<LogHistory {model} />{/if}
   </div>
   {#if model.running}
     <ResizableDivider axis="y" direction={-1} label="Resize active conversions" value={displayedActiveHeight} bounds={activeBounds}

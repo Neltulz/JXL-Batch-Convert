@@ -191,7 +191,7 @@
     max-width: calc(100dvw - 16px);
     max-height: calc(100dvh - 16px);
     overflow-y: auto;
-    scrollbar-gutter: stable both-edges;
+    scrollbar-gutter: auto;
     margin: 0;
     padding: 5px;
     list-style: none;

@@ -1,0 +1,23 @@
+JXL Batch Convert — Help and support
+
+If the app does not open, you can still use the links below in your browser.
+
+Project website:
+https://github.com/Neltulz/JXL-Batch-Convert
+
+Download updates:
+https://github.com/Neltulz/JXL-Batch-Convert/releases
+
+Report a problem or suggest an improvement:
+https://github.com/Neltulz/JXL-Batch-Convert/issues/new/choose
+
+To update, download the latest Windows installer from Releases and run it.
+Your existing settings are normally retained. The version is shown in the
+app's Help > About dialog or in Windows Settings > Apps > Installed apps.
+
+For a bug report, include your app version, Windows version, what you were
+trying to do, and the error message. If the app opens, its conversion log has
+a Copy diagnostics button. Review diagnostics before sharing: they may include
+file paths, filenames, settings, and other information you consider private.
+GitHub requires an account to open an issue; do not post private images or
+personal details publicly unless you intend to share them.

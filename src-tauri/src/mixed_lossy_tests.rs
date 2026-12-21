@@ -67,6 +67,8 @@ fn check_mixed_lossy(progressive: bool, photo: bool, override_global_effort: boo
     let paths: HashMap<_, _> = [(a.clone(), good.clone()), (b.clone(), bad.clone())].into();
     let ids = vec![a.clone(), b.clone()];
     let mut s = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+    s["compareNearLossless"] = json!(false);
+    s["compareJpegTranscode"] = json!(false);
     s["originalAction"] = json!("keep");
     s["protectedOriginalAction"] = json!("keep");
     s["keepOriginalIfNotSmaller"] = json!(true);
@@ -191,7 +193,7 @@ fn check_mixed_lossy(progressive: bool, photo: bool, override_global_effort: boo
         if override_global_effort {
             "Lossy JFIF settings are not supported"
         } else {
-            "JFIF layout or metadata needs review"
+            "JFIF layout or metadata needs review: Unsupported JPEG APP1 metadata"
         }
     );
     assert_eq!(fs::read(&good).unwrap(), before);
@@ -228,7 +230,7 @@ fn check_mixed_lossy(progressive: bool, photo: bool, override_global_effort: boo
     let saved = QueueCheckpoint::new(next).read().unwrap().unwrap();
     assert_eq!(saved.results[&a]["status"], "success");
     assert_eq!(saved.states[&b], QueueState::Failed);
-    assert_eq!(saved.results[&b]["message"], "JFIF layout or metadata needs review");
+    assert_eq!(saved.results[&b]["message"], "JFIF layout or metadata needs review: Unsupported JPEG APP1 metadata");
     assert!(saved.results[&b]["outputPath"].is_null());
     assert_eq!(fs::read(&good).unwrap(), before);
     fs::remove_dir_all(root).unwrap();
@@ -331,6 +333,8 @@ fn fallback_is_verified_named_checkpointed_and_does_not_change_originals() {
     let sentinel = root.join("small [JPEG transcode e7].jxl");
     fs::write(&sentinel, b"sentinel").unwrap();
     let mut v = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+    v["compareNearLossless"] = json!(false);
+    v["compareJpegTranscode"] = json!(false);
     for (key, value) in [
         ("originalAction", json!("keep")),
         ("protectedOriginalAction", json!("keep")),
@@ -488,6 +492,8 @@ fn skips_when_both_reencode_and_lossless_transcode_are_larger() {
     let original = fs::read(&source).unwrap();
     let id = uuid::Uuid::new_v4().to_string();
     let mut raw = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+    raw["compareNearLossless"] = json!(false);
+    raw["compareJpegTranscode"] = json!(false);
     for (key, value) in [("originalAction",json!("keep")), ("protectedOriginalAction",json!("keep")), ("outputMode",json!("original")), ("existingAction",json!("rename-new")), ("distance",json!(0.1)), ("effort",json!(4)), ("mathMode",json!("vardct")), ("forceVardct",json!(true)), ("encoderThreads",json!(1)), ("jpegFallback",json!(true)), ("assumeUntaggedSrgb",json!(true))] { raw[key] = value; }
     let settings = Settings::parse(raw).unwrap();
     let checkpoint = root.join("checkpoint.json");

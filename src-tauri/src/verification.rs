@@ -129,13 +129,16 @@ fn verify_original_eligibility_inner(
         reasons.push("Output precision does not satisfy the expected bit depth.".into());
     }
     let gray = source.colorspace.eq_ignore_ascii_case("srgb-gray");
-    if !(source.colorspace.eq_ignore_ascii_case("srgb") || gray)
+    let gamma_045 = source.colorspace == "RGB-gamma-0.45";
+    if !(source.colorspace.eq_ignore_ascii_case("srgb") || gray || gamma_045)
         || source
             .profiles
             .iter()
             .any(|profile| !profile.eq_ignore_ascii_case("exif"))
-        || !source.source_srgb_proven
-        || !(if gray {
+        || (!gamma_045 && !source.source_srgb_proven)
+        || !(if gamma_045 {
+            report.gamma_045
+        } else if gray {
             report.srgb_gray
         } else {
             report.srgb || matched_srgb_profile
@@ -186,6 +189,7 @@ struct Inspection {
     has_alpha: bool,
     srgb: bool,
     srgb_gray: bool,
+    gamma_045: bool,
 }
 
 /// Only image-only containers may pass through an integer PNG. An extra
@@ -308,6 +312,10 @@ impl Inspection {
             depth,
             still: unique_field(text, "Have animation").map(|value| value == "0"),
             has_alpha,
+            gamma_045: exact("Color space", "RGB")
+                && exact("White point", "D65")
+                && exact("Primaries", "sRGB")
+                && exact("Transfer function", "gamma(0.450000)"),
             srgb_gray: exact("Color space", "Grayscale")
                 && exact("White point", "D65")
                 && exact("Transfer function", "sRGB"),
@@ -350,6 +358,19 @@ mod tests {
             source_srgb_proven: true,
         }
     }
+    #[test]
+    fn png_gamma_045_must_match_the_source_transfer() {
+        let mut gamma = source();
+        gamma.colorspace = "RGB-gamma-0.45".into();
+        gamma.source_srgb_proven = false;
+        let report = GOOD.replace("Transfer function: sRGB", "Transfer function: gamma(0.450000)");
+        assert!(verify_original_eligibility(Some(&gamma), None, true, Some(&report)).verified);
+        assert!(!verify_original_eligibility(Some(&source()), None, true, Some(&report)).verified);
+        assert!(!verify_original_eligibility(Some(&gamma), None, true, Some(GOOD)).verified);
+        let duplicate = format!("{report}Transfer function: sRGB\n");
+        assert!(!verify_original_eligibility(Some(&gamma), None, true, Some(&duplicate)).verified);
+    }
+
     #[test]
     fn gray_output_requires_matching_color_model_white_and_transfer() {
         let mut gray = source();

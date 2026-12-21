@@ -42,6 +42,7 @@
     "allow-dismiss-original-reviews",
     "allow-open-settings",
     "allow-open-user-data",
+    "allow-open-help-link",
     "allow-bootstrap",
     "allow-save-settings",
     "allow-import-settings",

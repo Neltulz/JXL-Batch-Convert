@@ -1867,7 +1867,7 @@ dependencies = [
 
 [[package]]
 name = "jxl-batch-convert"
-version = "0.2.46"
+version = "0.2.50"
 dependencies = [
  "base64 0.22.1",
  "flate2",

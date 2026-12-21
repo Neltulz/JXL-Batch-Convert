@@ -17,6 +17,7 @@
   let {
     file,
     status = 'Queued',
+    statusReason,
     selected,
     groupDragging = false,
     dropSide,
@@ -34,6 +35,7 @@
   }: {
     file: InputFile;
     status?: string;
+    statusReason?: string;
     selected: boolean;
     groupDragging?: boolean;
     dropSide?: 'before' | 'after';
@@ -80,7 +82,7 @@
   let alive = true;
   let hoverTimer: ReturnType<typeof setTimeout> | undefined;
   const tooltip = $derived(
-    fileDetailsTooltip(file, cachedPreview ? { metadata: {}, ...details, preview: details?.preview ?? cachedPreview } : details, loading)
+    fileDetailsTooltip(file, cachedPreview ? { metadata: {}, ...details, preview: details?.preview ?? cachedPreview } : details, loading, statusReason)
   );
   const warnings = $derived(fileWarnings(file, details?.metadata, settings));
   const needsReview = $derived(

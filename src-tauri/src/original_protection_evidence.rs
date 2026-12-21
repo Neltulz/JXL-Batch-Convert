@@ -72,7 +72,8 @@ fn plain_png(source: &SourceSnapshot) -> io::Result<(Vec<u8>, Option<&'static st
             return Err(invalid());
         }
         match &chunk[4..8] {
-            b"IHDR" | b"IDAT" | b"IEND" | b"PLTE" | b"tRNS" => (),
+            b"IHDR" | b"IDAT" | b"PLTE" | b"tRNS" => (),
+            b"IEND" if end == rest.len() => (),
             b"sRGB" if len == 1 && intent.is_none() => {
                 intent = Some(
                     *["Perceptual", "Relative", "Saturation", "Absolute"]
@@ -316,6 +317,9 @@ impl AutomaticReceipt {
                 raster::verify(commit, decoder, &inspector, allow_assumed, cancel)
             }
             VerifiedKind::Jpeg => {
+                if !crate::image_signature::jpeg_name(commit.source_path()) {
+                    return Err(io::Error::other("JPEG source name requires protection review"));
+                }
                 let (pins, _) = assess_content(commit, false, cancel)?;
                 if !crate::jpeg_reconstruction::verify(
                     &commit.destination,
@@ -527,6 +531,11 @@ mod tests {
         assert!(png_content(&snapshot, false, &cancel).is_err());
         png(&source, true);
         let mut data = fs::read(&source).unwrap();
+        let mut repeated_end = data.clone();
+        repeated_end.extend_from_slice(&data[data.len() - 12..]);
+        fs::write(&source, repeated_end).unwrap();
+        let snapshot = SourceSnapshot::capture(&source, &cancel).unwrap();
+        assert!(png_content(&snapshot, false, &cancel).is_err());
         let tag = data.windows(4).position(|w| w == b"sRGB").unwrap();
         data[tag + 5] ^= 1;
         fs::write(&source, data).unwrap();

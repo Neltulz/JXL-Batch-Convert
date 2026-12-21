@@ -360,6 +360,7 @@
         cachedPreview={cachedPreview(row.file)}
         onpreview={(preview) => rememberPreview(row.file, preview)}
         status={model.statuses[row.file.id] ?? 'Queued'}
+        statusReason={['needs-review', 'error'].includes(model.statuses[row.file.id] ?? '') ? model.results[row.file.id]?.message : undefined}
         selected={selectedIds.has(row.file.id)}
         groupDragging={draggingIds.length > 1 && draggingSet.has(row.file.id)}
         dropSide={dropTarget?.id === row.file.id ? dropTarget.side : undefined}

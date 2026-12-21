@@ -24,6 +24,8 @@ const MAX_BATCH_EVENTS: usize = 64;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApiBatchRequest {
+    // Legacy IPC name: remembers the queue-removal preference for session
+    // replay; it never grants permission to save entries for later.
     #[serde(default)]
     save_successful_for_later: bool,
     file_ids: Vec<String>,
@@ -650,9 +652,19 @@ pub(crate) fn safe_unsupported_message(message: &str) -> Option<&str> {
         | "Explicit output depth must match source JXL precision"
         | "JXL samples exceed verification size limit"
         | "PNG has unsupported, duplicate or misplaced metadata"
+        | "Unsupported PNG color profile"
+        | "Unsupported PNG gamma"
+        | "PNG contains trailing data after IEND"
+        | "Invalid PNG metadata checksum"
+        | "Unsupported PNG EXIF orientation"
+        | "Animated WebP conversion is not yet supported"
+        | "WebP decoded samples exceed the 48 MiB verification limit"
+        | "JPEG-compressed TIFF conversion is not yet supported"
         | "PNG exceeds the experimental size limit"
         | "PNG is incomplete"
         | "JFIF layout or metadata needs review"
+        | "JPEG color profile could not be converted reliably"
+        | "Pixel-lossless TIFF conversion requires preserving its original color profile"
         | "Source changed during conversion; original left untouched"
         | "Source was replaced during conversion; original left untouched"
         | "Staged output changed during conversion"
@@ -1099,8 +1111,6 @@ pub async fn start_batch(
     let coordinator = state.coordinator.clone();
     let active_state = state.active.clone();
     let session_state = state.session.clone();
-    #[cfg(all(windows, feature = "experimental-batch"))]
-    let saved_queue = (state.catalog.clone(), state.paths.checkpoint.clone());
     #[cfg(windows)]
     let background = (
         crate::original_move_coordinator::MoveRuntime::from_batch_adapter(&state, thumbnails.inner().clone()),
@@ -1152,13 +1162,7 @@ pub async fn start_batch(
                     break;
                 }
                 for event in batch {
-                    // The active batch still owns its admission lease. Commit
-                    // before Finished can be observed, even across a UI reload.
-                    #[cfg(all(windows, feature = "experimental-batch"))]
-                    let event = if save_successful_for_later {
-                        save_at_completion(event, &session_state, &saved_queue.0, &saved_queue.1)
-                    } else { event };
-                    let event = match session_state.lock().ok().and_then(|mut session| session.record(id, event)) {
+                    let event = match record_batch_event(&session_state, id, event) {
                         Some(event) => event,
                         None => { let _ = coordinator.cancel(id); done = true; break; }
                     };
@@ -1210,41 +1214,12 @@ pub async fn start_batch(
     Ok(())
 }
 
-#[cfg(all(windows, feature = "experimental-batch"))]
-fn save_at_completion(
-    mut event: ConversionEvent,
+fn record_batch_event(
     session: &Mutex<RendererSession>,
-    catalog: &DropState,
-    checkpoint: &std::path::Path,
-) -> ConversionEvent {
-    if let ConversionEvent::Finished { saved_for_later_ids, saved_for_later_error, .. } = &mut event {
-        match persist_successes(session, catalog, checkpoint) {
-            Ok(ids) => *saved_for_later_ids = Some(ids),
-            Err(error) => *saved_for_later_error = Some(error),
-        }
-    }
-    event
-}
-
-#[cfg(all(windows, feature = "experimental-batch"))]
-fn persist_successes(
-    session: &Mutex<RendererSession>,
-    catalog: &DropState,
-    checkpoint: &std::path::Path,
-) -> Result<Vec<String>, String> {
-    let sources: HashMap<_, _> = session.lock().map_err(|_| "Batch session unavailable.")?
-        .latest.values().filter_map(|saved| match &saved.event {
-            ConversionEvent::File { file_id, source_path, status: "success", .. } =>
-                Some((file_id.clone(), source_path.clone())),
-            _ => None,
-        }).collect();
-    let mut ids: Vec<_> = sources.keys().cloned().collect();
-    ids.sort_unstable();
-    if !ids.is_empty() {
-        let root = checkpoint.parent().ok_or("Saved queue directory unavailable.")?;
-        crate::saved_for_later::save(root, catalog, ids.clone(), sources)?;
-    }
-    Ok(ids)
+    id: u64,
+    event: ConversionEvent,
+) -> Option<SequencedEvent> {
+    session.lock().ok()?.record(id, event)
 }
 
 #[cfg(windows)]
@@ -1746,6 +1721,12 @@ mod tests {
             .map(|f| f["id"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(ids.len(), 3);
+        let id_for = |name: &str| list["files"].as_array().unwrap().iter()
+            .find(|file| file["name"] == name).unwrap()["id"].as_str().unwrap().to_owned();
+        let manual_request = |id: String| serde_json::from_value(serde_json::json!({ "fileIds": [id] })).unwrap();
+        crate::saved_for_later::manual::save_selected(&root, &catalog, manual_request(id_for("photo.jpg"))).unwrap();
+        let existing = serde_json::to_value(crate::saved_for_later::list(&root).unwrap()).unwrap();
+        assert_eq!(existing.as_array().unwrap().len(), 1);
         let defaults = Settings::defaults(bin.join("cjxl.exe").to_str().unwrap(), 16);
         let request = ApiBatchRequest {
             save_successful_for_later: false,
@@ -1808,24 +1789,19 @@ mod tests {
         assert!(unsupported.exists());
         let mut session = RendererSession::default();
         session.begin(batch, vec![]);
-        let terminal = events.last().unwrap().clone();
-        for event in events.into_iter().take_while(|event| !matches!(event, ConversionEvent::Finished { .. })) {
-            session.record(batch, event).unwrap();
-        }
-        // A renderer confirmation may never arrive. Only successful entries
-        // must already be durable at the terminal event boundary.
+        // Even with the legacy remove-successes flag set, a terminal event
+        // must not add converted files to the user's manually saved list.
+        session.save_successful_for_later = true;
         let session = Mutex::new(session);
-        let checkpoint = root.join("batch-queue.json");
-        let saved = save_at_completion(terminal.clone(), &session, &catalog, &checkpoint);
-        let saved = serde_json::to_value(saved).unwrap();
-        assert_eq!(saved["savedForLaterIds"].as_array().unwrap().len(), 2);
-        assert!(saved.get("savedForLaterError").is_none());
+        let before_finish = serde_json::to_value(crate::saved_for_later::list(&root).unwrap()).unwrap();
+        assert_eq!(before_finish.as_array().unwrap().len(), 1);
+        assert_eq!(before_finish[0]["id"], existing[0]["id"]);
+        for event in events {
+            record_batch_event(&session, batch, event).unwrap();
+        }
+        assert_eq!(serde_json::to_value(crate::saved_for_later::list(&root).unwrap()).unwrap(), before_finish);
+        crate::saved_for_later::manual::save_selected(&root, &catalog, manual_request(id_for("unsupported.pfm"))).unwrap();
         assert_eq!(crate::saved_for_later::list(&root).unwrap().len(), 2);
-        fs::remove_file(&checkpoint).unwrap();
-        let failed = save_at_completion(terminal, &session, &catalog, &checkpoint);
-        let failed = serde_json::to_value(failed).unwrap();
-        assert!(failed["savedForLaterError"].is_string());
-        assert!(failed.get("savedForLaterIds").is_none());
         fs::remove_dir_all(root).unwrap();
     }
     #[cfg(all(windows, feature = "experimental-original-actions"))]

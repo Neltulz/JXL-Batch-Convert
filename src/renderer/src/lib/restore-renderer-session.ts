@@ -44,6 +44,8 @@ export function restoreRendererSession(
       const snapshot = await window.desktop.restoreRendererSession({ fileIds: saved.fileIds });
       if (disposed) return;
       if (fresh) {
+        await model.restoreLogs(snapshot);
+        if (disposed) return;
         model.statuses = {};
         model.results = {};
         model.files = snapshot.files;
@@ -70,6 +72,7 @@ export function restoreRendererSession(
         model.sessionPendingIds = snapshot.batchFileIds.filter((id) => !terminal.has(id));
       }
       for (const event of snapshot.events) apply(event);
+      model.endLogReplay();
       cursor.sequence = Math.max(cursor.sequence, snapshot.sequence);
       pending.sort((a, b) => (a.sessionSequence ?? Number.MAX_SAFE_INTEGER) - (b.sessionSequence ?? Number.MAX_SAFE_INTEGER));
       for (const event of pending) apply(event);
@@ -88,5 +91,5 @@ export function restoreRendererSession(
       }
     }
   })();
-  return () => { disposed = true; unsubscribe?.(); batcher.dispose(); };
+  return () => { disposed = true; unsubscribe?.(); batcher.dispose(); model.flushLogs(); };
 }

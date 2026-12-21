@@ -2,7 +2,7 @@
 use std::{path::Path, sync::Arc};
 use tauri::{State, WebviewWindow};
 
-fn validate(window: &WebviewWindow) -> Result<(), String> {
+pub(crate) fn validate(window: &WebviewWindow) -> Result<(), String> {
     let url = window.url().map_err(|_| "Untrusted window.")?;
     let trusted = window.label() == "main"
         && url.username().is_empty()

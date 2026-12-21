@@ -2,10 +2,11 @@
   import { onMount } from 'svelte';
   import type { AppController, LogEntry } from '../lib/controller.svelte';
   import type { ConversionResult } from '../../../shared/types';
-  import { bytes } from '../lib/format';
+  import { conversionOutputSize as outputSize } from '../lib/conversion-output-size';
   import { readLogView, saveLogView } from '../lib/preferences/log-view';
   import { toasts } from '../lib/toasts';
   import { compactLogProgress } from '../lib/compact-log-progress';
+  import { diagnosticEntries } from '../lib/diagnostic-entries';
   import { groupLogActions, type ActionHeading, type ActionFile, type GroupedResult, type GroupedWarning } from '../lib/group-log-actions';
   import { noLagTooltip } from './ui/overlays/no-lag-tooltip';
   import Button from './ui/controls/Button.svelte';
@@ -61,7 +62,7 @@
       else if (labels.get(key) !== id) labels.set(key, null);
     };
     for (const id of model.sessionBatchIds) {
-      const result = model.results[id];
+      const result = model.logResults[id];
       add(result?.name, id);
       add(result?.original?.sourcePath, id);
     }
@@ -87,7 +88,7 @@
   const rows = $derived.by((): LogRow[] => {
     const earlierResults: BaseLogRow[] = [];
     const resultsByEvent = new Map<number, BaseLogRow>();
-    for (const [fileId, result] of model.running ? liveResults : Object.entries(model.results)) {
+    for (const [fileId, result] of model.running ? liveResults : Object.entries(model.logResults)) {
       if (model.clearedLogResults[fileId] !== result &&
           (!failedOnly || isIssue(result.status) || originalNeedsAttention(result))) {
         const latest = latestFileEvents.get(fileId);
@@ -107,7 +108,7 @@
           const existing = resultsByEvent.get(entry.id);
           if (existing) return existing;
           const fileId = entry.fileResultId;
-          const result = fileId && model.running && entry.level === 'success' ? model.results[fileId] : undefined;
+          const result = fileId && model.running && entry.level === 'success' ? model.logResults[fileId] : undefined;
           if (fileId && result && result.status === 'success' && model.clearedLogResults[fileId] !== result &&
               latestFileEvents.get(fileId)?.id === entry.id && matchesResult(entry, result))
             return { key: 'result-' + fileId, fileId, result, event: entry, ...logBatchContext.get(entry.id) };
@@ -132,7 +133,7 @@
 
   onMount(() => {
     const timer = setInterval(() => {
-      if (model.running) liveResults = Object.entries(model.results);
+      if (model.running) liveResults = Object.entries(model.logResults);
     }, 500);
     return () => clearInterval(timer);
   });
@@ -181,7 +182,7 @@
       heading,
       detail,
       description: fileDetails(message, input ?? entry.moveCandidate?.sourcePath ?? file?.path,
-        output ?? entry.moveCandidate?.outputPath ?? (file ? model.results[file.id]?.outputPath : undefined))
+        output ?? entry.moveCandidate?.outputPath ?? (file ? model.logResults[file.id]?.outputPath : undefined))
     };
   }
 
@@ -192,22 +193,8 @@
     return { text: message, rows };
   }
 
-  function outputSize(result: ConversionResult): string {
-    const { inputBytes, outputBytes } = result;
-    if (inputBytes === undefined || outputBytes === undefined) return 'Converted';
-    const sizes = bytes(inputBytes) + ' → ' + bytes(outputBytes);
-    if (inputBytes <= 0 || outputBytes === inputBytes) return sizes;
-    const change = Math.abs(inputBytes - outputBytes);
-    const amount = 100 * change / inputBytes;
-    const percent = amount < 0.1 ? '<0.1' : amount.toLocaleString(undefined, { maximumFractionDigits: 1 });
-    return (inputBytes > outputBytes ? 'Saved ' : 'Larger by ') + bytes(change) + ' (' +
-      percent + '%) · ' + sizes;
-  }
-
   function clear(): void {
-    model.logs = [];
-    model.summary = null;
-    model.clearedLogResults = { ...model.results };
+    model.clearCurrentLog();
     expandedActions = new Set();
     resetKey++;
   }
@@ -236,10 +223,7 @@
       await window.desktop.copyDiagnostics({
         kind,
         issuesOnly: copyIssuesOnly,
-        entries: model.logs
-          .filter(({ level }) => !copyIssuesOnly || isIssue(level))
-          .slice(-limit)
-          .map(({ level, message }) => ({ level, message: message.slice(0, maxLength) })),
+        entries: diagnosticEntries(model.logs, model.files, model.statuses, model.logResults, copyIssuesOnly, limit, maxLength),
         ...(model.error ? { error: model.error.slice(0, 4000) } : {})
       });
       toasts.show({ message: kind === 'short' ? 'Short log copied.' : 'Verbose diagnostics copied.', tone: 'success', key: 'copy-diagnostics' });
@@ -264,8 +248,8 @@
         <span class="switch-track" aria-hidden="true"></span>
         Show failures
       </Button>
-      {#if Object.keys(model.results).length}
-        <Button size="sm" onclick={() => model.exportResults()}>Export results…</Button>
+      {#if Object.keys(model.logResults).length}
+        <Button size="sm" onclick={() => model.exportResults(Object.values(model.logResults))}>Export results…</Button>
       {/if}
     </div>
     <div class="toolbar-group" role="group" aria-label="Copy log">
@@ -387,7 +371,7 @@
 
 {#if confirmClear}
   <ConfirmDialog open destructive title="Clear conversion log?"
-    message="Clear the displayed conversion log and summary? Conversion results and files are not deleted. New log entries will still appear."
+    message="Move the current conversion log and summary to Log History? Conversion results and files are not deleted. New log entries will still appear."
     confirmLabel="Clear log" oncancel={() => (confirmClear = false)}
     onconfirm={() => { confirmClear = false; clear(); }} />
 {/if}

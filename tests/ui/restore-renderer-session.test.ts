@@ -10,6 +10,29 @@ const file = (id: string) => ({ id, name: `${id}.png`, path: `C:\\${id}.png`, di
 const event = (value: Record<string, unknown>, sessionSequence: number) => ({ ...value, batchId: 1, sessionSequence }) as SequencedConversionEvent;
 afterEach(() => { sessionStorage.clear(); Reflect.deleteProperty(window, 'desktop'); vi.restoreAllMocks(); });
 
+it('restores a finished batch without adding converted files to saved for later', async () => {
+  saveSessionQueue([one, two], one);
+  const saveForLater = vi.fn();
+  Object.defineProperty(window, 'desktop', { configurable: true, value: {
+    subscribeConversion: async () => () => {}, saveForLater,
+    bootstrap: vi.fn().mockRejectedValue('offline'),
+    restoreRendererSession: async () => ({ batchId: 1, batchFileIds: [one, two], sequence: 3,
+      saveSuccessfulForLater: true, running: false, paused: false, cancelling: false, interrupted: false,
+      files: [file(one), file(two)], events: [
+        event({ type: 'file', fileId: one, name: 'one.png', status: 'success', message: 'done' }, 1),
+        event({ type: 'file', fileId: two, name: 'two.png', status: 'error', message: 'failed' }, 2),
+        event({ type: 'finished', summary: { succeeded: 1, failed: 1, skipped: 0, cancelled: false } }, 3)
+      ] })
+  } });
+  const model = new AppController();
+  const ready = vi.fn();
+  const stop = restoreRendererSession(model, async () => { model.ready = true; }, { sequence: 0 }, ready, vi.fn());
+  await vi.waitFor(() => expect(ready).toHaveBeenCalledOnce());
+  expect(model.files.map((entry) => entry.id)).toEqual([two]);
+  expect(saveForLater).not.toHaveBeenCalled();
+  stop();
+});
+
 it('restores the conversion phase before the first job finishes', async () => {
   Object.defineProperty(window, 'desktop', { configurable: true, value: {
     subscribeConversion: async () => () => {},

@@ -10,7 +10,7 @@
   let open = $state(false);
   let page = $state(0);
   let forget = $state<{ id: string; name: string } | null>(null);
-  let dismissPending = $state(false);
+  let forgetAll = $state<string[] | null>(null);
   let anchor = $state<HTMLDivElement>();
   const flyoutId = $props.id();
   function closeFlyout(): void {
@@ -39,26 +39,18 @@
   <span class="label-full">Saved for later ({model.savedForLater.length})</span><span class="label-short" aria-hidden="true">Saved ({model.savedForLater.length})</span>
 </Button>
 </div>
-{#if model.pendingSavedForLaterIds.length}
-  <Button size="sm" class="saved-trigger" aria-label="Retry saving converted files for later" disabled={unavailable} onclick={() => void model.retrySaveSucceededForLater()}>
-    <span class="label-full">Retry saving converted files</span><span class="label-short" aria-hidden="true">Retry save</span>
-  </Button>
-  <Button size="sm" variant="ghost" class="saved-trigger" aria-label="Dismiss saving reminder" disabled={unavailable} onclick={() => { dismissPending = true; }}>
-    <span class="label-full">Dismiss saving reminder</span><span class="label-short" aria-hidden="true">Dismiss</span>
-  </Button>
-{/if}
 {#if open && anchor}
   <section id={flyoutId} class="saved-flyout" popover="manual" aria-label="Saved for later" use:savedFlyout={{ anchor, close: closeFlyout }}>
     <header><h2>Saved for later</h2><Button size="sm" variant="ghost" aria-label="Close saved for later" disabled={model.savedForLaterBusy} onclick={closeFlyout}>Close</Button></header>
     <div class="saved-list">
       <p class="hint">Files saved from the queue appear here. Restore adds available originals back to the queue; it does not undo conversion or move files.</p>
-      {#if model.pendingSavedForLaterIds.length}<p class="error" role="status">Some converted entries could not be saved for later. Use Retry saving converted files to try again.</p>{/if}
       {#each generalErrors as error}<p class="error" role="alert">{#if error.path}{error.path}: {/if}{error.message}</p>{/each}
       {#if !model.savedForLater.length}
         <p>No files are saved for later.</p>
       {:else}
         <div class="actions">
           <Button disabled={unavailable} onclick={() => void model.restoreSavedForLater(model.savedForLater.map((item) => item.id))}>Restore all</Button>
+          <Button variant="danger" disabled={unavailable} onclick={() => { forgetAll = model.savedForLater.map((item) => item.id); }}>Remove all from saved</Button>
         </div>
         <ul aria-label="Saved files">
           {#each visible as item (item.id)}
@@ -92,12 +84,12 @@
     oncancel={() => { forget = null; }}
     onconfirm={() => { const selected = forget; forget = null; if (selected && !unavailable) void model.forgetSavedForLater([selected.id]); }} />
 {/if}
-{#if dismissPending}
-  <ConfirmDialog open title="Dismiss saving reminder?"
-    message="Stop retrying these unsaved entries? They will not be added to Saved for later. No image files will be deleted."
-    confirmLabel="Dismiss reminder"
-    oncancel={() => { dismissPending = false; }}
-    onconfirm={() => { dismissPending = false; if (!unavailable) model.dismissPendingSavedForLater(); }} />
+{#if forgetAll}
+  <ConfirmDialog open title="Remove all saved entries?"
+    message={`Remove all ${forgetAll.length} entries from Saved for later? Your image files will not be deleted.`}
+    confirmLabel="Remove all"
+    oncancel={() => { forgetAll = null; }}
+    onconfirm={() => { const selected = forgetAll; forgetAll = null; if (selected && !unavailable) void model.forgetSavedForLater(selected); }} />
 {/if}
 
 <style>

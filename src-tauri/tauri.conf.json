@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "JXL Batch Convert",
-  "version": "0.2.46",
+  "version": "0.2.50",
   "identifier": "com.creepios.jxlbatchconvert",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -15,7 +15,9 @@
   },
   "bundle": {
     "active": false,
+    "homepage": "https://github.com/Neltulz/JXL-Batch-Convert",
     "resources": {
+      "../SUPPORT.txt": "SUPPORT.txt",
       "../bin/cjxl.exe": "bin/cjxl.exe",
       "../bin/djxl.exe": "bin/djxl.exe",
       "../bin/jxlinfo.exe": "bin/jxlinfo.exe",

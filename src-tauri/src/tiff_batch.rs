@@ -77,6 +77,13 @@ pub async fn execute(
         Ok(false) => (),
     }
     let mut destination = job.destination.clone();
+    // An ICC-to-sRGB conversion changes source samples. Never advertise a
+    // lossless comparison result for that case; keep the source protected.
+    let comparison = if crate::tiff_reference::needs_color_normalization(&job.source).unwrap_or(true) {
+        None
+    } else {
+        comparison
+    };
     let comparing = comparison.is_some();
     let result = async {
         if control.is_cancelled() || cancel.load(Ordering::Acquire) {
@@ -90,9 +97,9 @@ pub async fn execute(
             .parent()
             .ok_or_else(|| io::Error::other("Output directory missing"))?;
         let needed = JobResources {
-            memory_bytes: 1024u64.max(reserves.job_memory_mib()) * 1024 * 1024,
-            temporary_bytes: 160 * 1024 * 1024,
-            output_bytes: crate::near_comparison::output_budget(40 * 1024 * 1024, comparing),
+            memory_bytes: 2048u64.max(reserves.job_memory_mib()) * 1024 * 1024,
+            temporary_bytes: 320 * 1024 * 1024,
+            output_bytes: crate::near_comparison::output_budget(160 * 1024 * 1024, comparing),
         };
         let needed = crate::near_comparison::pair_resources(needed, comparison.as_deref());
         let _reservation = budget.reserve(needed, cancel, |required, active| {
@@ -129,6 +136,7 @@ pub async fn execute(
 
         let has_icc = converted.has_icc;
         let has_ancillary = converted.has_ancillary;
+        let color_normalized = converted.color_normalized;
         drop(_reservation);
         let converted = converted.for_publication(cancel).await?;
         let receipt = crate::output_commit::commit_tiff(
@@ -138,7 +146,7 @@ pub async fn execute(
             cancel,
             timestamps,
         )?;
-        Ok((receipt, has_icc, has_ancillary))
+        Ok((receipt, has_icc, has_ancillary, color_normalized))
     }
     .await;
     if result
@@ -159,21 +167,23 @@ pub async fn execute(
         )));
     }
     match result {
-        Ok((receipt, has_icc, has_ancillary)) => {
+        Ok((receipt, has_icc, has_ancillary, color_normalized)) => {
             let depth = receipt.depth;
             let source_color = if has_icc {
                 "Embedded ICC"
             } else {
                 "sRGB (assumed)"
             };
-            let message = if has_ancillary {
+            let message = if color_normalized {
+                "TIFF color profile was converted to sRGB; original metadata remains protected"
+            } else if has_ancillary {
                 "TIFF descriptive metadata remains in the retained original"
             } else {
                 "Original retained for review"
             };
             Outcome::Success {
                 value: MixedReceipt::Tiff(Some(receipt)),
-                record: json!({"name":name,"status":"success","outputPath":destination,"encoding":if encoding.encoder().distance == 0.0 {"pixel-lossless"} else {"lossy-pixels"},"distance":encoding.encoder().distance,"effort":encoding.encoder().effort,"sourceColor":source_color,"outputBitDepth":depth,"message":message}),
+                record: json!({"name":name,"status":"success","outputPath":destination,"encoding":if color_normalized {"color-normalized"} else if encoding.encoder().distance == 0.0 {"pixel-lossless"} else {"lossy-pixels"},"distance":encoding.encoder().distance,"effort":encoding.encoder().effort,"sourceColor":source_color,"outputBitDepth":depth,"message":message}),
             }
         }
         Err(error)

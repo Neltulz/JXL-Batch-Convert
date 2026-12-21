@@ -2,19 +2,57 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { flushSync } from 'svelte';
 import {
   Dialog,
+  Drawer,
   ConfirmDialog,
   Popover,
   Tooltip
 } from '../../src/renderer/src/components/ui/overlays';
 import { cleanup, installPopoverStub, keyboard, render, text } from './helpers';
+import { hideTooltip } from '../../src/renderer/src/components/ui/overlays/no-lag-tooltip';
 let restorePopover: () => void;
 beforeEach(() => {
   restorePopover = installPopoverStub();
 });
 afterEach(async () => {
   await cleanup();
+  hideTooltip(undefined, true);
   restorePopover();
   vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+it.each(['dialog', 'drawer'] as const)('does not show the close tooltip when a %s opens or reopens', (kind) => {
+  vi.useFakeTimers();
+  const showModal = HTMLDialogElement.prototype.showModal;
+  vi.spyOn(HTMLDialogElement.prototype, 'showModal').mockImplementation(function (this: HTMLDialogElement) {
+    showModal.call(this);
+    // Happy DOM does not implement the browser's dialog focusing steps.
+    this.querySelector<HTMLElement>('[autofocus]')?.focus();
+  });
+  const root = kind === 'dialog'
+    ? render(Dialog, { title: 'Details', open: true, children: text('Information') })
+    : render(Drawer, { title: 'Details', open: true, children: text('Information') });
+  const dialog = root.querySelector('dialog')!;
+  const heading = root.querySelector('h2')!;
+  const close = root.querySelector<HTMLButtonElement>('header button')!;
+  expect(document.activeElement).toBe(heading);
+  expect(close.hasAttribute('aria-describedby')).toBe(false);
+  expect(document.getElementById('shared-no-lag-tooltip')?.textContent ?? '').not.toContain('Close');
+
+  // Keyboard focus and pointer hover still provide the close-button tooltip.
+  flushSync(() => close.focus());
+  expect(close.getAttribute('aria-describedby')).toContain('shared-no-lag-tooltip');
+  flushSync(() => heading.focus());
+  const hover = new Event('pointerenter');
+  Object.defineProperties(hover, { pointerType: { value: 'mouse' }, clientX: { value: 20 }, clientY: { value: 20 } });
+  flushSync(() => close.dispatchEvent(hover));
+  vi.advanceTimersByTime(120);
+  expect(close.getAttribute('aria-describedby')).toContain('shared-no-lag-tooltip');
+  flushSync(() => { close.dispatchEvent(new Event('pointerleave')); dialog.close(); });
+  hideTooltip(undefined, true);
+  flushSync(() => dialog.showModal());
+  expect(document.activeElement).toBe(heading);
+  expect(close.hasAttribute('aria-describedby')).toBe(false);
 });
 it('opens a native dialog, returns its result and restores focus on close', () => {
   const opener = document.createElement('button');

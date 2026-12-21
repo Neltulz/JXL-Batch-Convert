@@ -80,6 +80,7 @@ fn mixed_tiff_continues_after_unsupported_image_and_preserves_originals() {
         decoder: &decoder,
     };
     let mut v = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+    v["compareNearLossless"] = json!(false);
     for (key, value) in [
         ("originalAction", json!("keep")),
         ("protectedOriginalAction", json!("keep")),

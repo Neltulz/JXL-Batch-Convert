@@ -116,6 +116,14 @@ fn png_color_label(path: &Path, assume: bool) -> Option<&'static str> {
     None
 }
 
+fn naming_extension(path: &Path) -> io::Result<String> {
+    match crate::image_signature::extension(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound =>
+            Ok(path.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase()),
+        result => result,
+    }
+}
+
 pub fn base(
     source: &Path,
     global: &Settings,
@@ -198,11 +206,9 @@ pub(crate) fn base_with_review_and_avif_depth(
             }
         }
     }
-    let extension = source
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let extension = naming_extension(source)?;
+    // Used only for format-dependent labels. All reads and output stems use the actual source.
+    let format_path = source.with_extension(&extension);
     let mapped_color = match color {
         Some(Color::RequireMetadata) => Some(output_naming::ColorChoice::Metadata),
         Some(Color::Srgb) => Some(output_naming::ColorChoice::Srgb),
@@ -214,7 +220,7 @@ pub(crate) fn base_with_review_and_avif_depth(
     };
     let straight = extension == "iff" && matches!(alpha, Some(IffAlpha::Straight));
     let src = Source {
-        path: source,
+        path: &format_path,
         name,
         directory: parent,
         relative_directory: &normalized_relative,
@@ -338,7 +344,13 @@ pub(crate) fn base_with_review_and_avif_depth(
     if settings.append_names && settings.filename_color
         && matches!(extension.as_str(), "jpg" | "jpeg" | "jpe" | "jfif")
         && settings.force_vardct && v["assumeUntaggedSrgb"] == true {
-        labels.push("sRGB-assumed");
+        // Tagged JPEGs are either verified as sRGB or color-managed to sRGB;
+        // the assumption label is appropriate only when no ICC is present.
+        labels.push(if matches!(crate::jpeg_icc::assemble(source), Ok(Some(_))) {
+            "sRGB"
+        } else {
+            "sRGB-assumed"
+        });
     }
     if straight {
         labels.push("alpha-straight");
@@ -367,7 +379,7 @@ pub(crate) fn pixel_lossless_base(source: &Path, global: &Settings, per_file: Op
     value["outputBitDepth"] = "auto".into();
     value["alphaDistance"] = 0.into();
     value["keepInvisible"] = true.into();
-    let extension = source.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let extension = naming_extension(source)?;
     if matches!(extension.as_str(), "jpg" | "jpeg" | "jpe" | "jfif") {
         value["forceVardct"] = true.into();
     }

@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { AppController } from '../lib/controller.svelte';
   import type { MenuDefinition } from './menu/types';
-  import type { Theme } from '../../../shared/types';
+  import type { HelpDestination, Theme } from '../../../shared/types';
   import MenuBar from './menu/MenuBar.svelte';
   import MenuIcon from './menu/MenuIcon.svelte';
   import AboutDialog from './AboutDialog.svelte';
@@ -12,6 +12,9 @@
   let openDialog = $state<RestorableDialog | null>(readOpenDialog());
   let confirmReset = $state(false);
   let confirmImport = $state(false);
+  function openHelp(destination: HelpDestination): void {
+    void model.perform(() => window.desktop.openHelpLink(destination));
+  }
   function setDialog(value: RestorableDialog | null): void {
     openDialog = value;
     saveOpenDialog(value);
@@ -164,6 +167,10 @@
       id: 'help',
       label: 'Help',
       items: [
+        { kind: 'item', id: 'updates', label: 'Check for updates…', action: () => openHelp('releases') },
+        { kind: 'item', id: 'feedback', label: 'Report a problem or suggest an improvement…', action: () => openHelp('issues') },
+        { kind: 'item', id: 'website', label: 'Project website…', action: () => openHelp('project') },
+        { kind: 'separator', id: 'help-about-separator' },
         {
           kind: 'item',
           id: 'about',
@@ -215,6 +222,7 @@
   />{/if}
 {#if openDialog === 'about'}<AboutDialog
     info={model.info}
+    onopen={openHelp}
     onclose={() => {
       setDialog(null);
     }}

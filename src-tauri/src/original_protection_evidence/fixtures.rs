@@ -154,6 +154,7 @@ fn run(
     let mut settings = serde_json::to_value(Settings::defaults("", 4)).unwrap();
     for (k, v) in [
         ("originalAction", json!("move")),
+        ("protectedOriginalAction", json!("keep")),
         ("keepOriginalIfNotSmaller", json!(false)),
         ("outputMode", json!("original")),
         ("existingAction", json!("skip")),

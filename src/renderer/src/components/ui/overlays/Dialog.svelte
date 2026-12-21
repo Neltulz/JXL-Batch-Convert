@@ -45,7 +45,9 @@
   }}
 >
   <header>
-    <h2 id={`${id}-title`}>{title}</h2>
+    <!-- Focus the title on open so the close button's tooltip only appears on interaction. -->
+    <!-- svelte-ignore a11y_autofocus -->
+    <h2 id={`${id}-title`} tabindex="-1" autofocus>{title}</h2>
     {#if dismissible}
       <IconButton label="Close dialog" onclick={() => element?.close('cancel')}>
         <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
@@ -143,6 +145,7 @@
     overflow-wrap: anywhere;
     text-wrap: balance;
   }
+  h2:focus { outline: none; }
   header :global(button) {
     flex: none;
   }

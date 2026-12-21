@@ -58,6 +58,7 @@ export function installTauriBridge(): void {
     importSettings: () => invoke("import_settings"),
     openSettings: () => invoke("open_settings"),
     openUserData: () => invoke("open_user_data"),
+    openHelpLink: (destination) => invoke("open_help_link", { destination }),
     selectEncoder: () => invoke("select_encoder"),
     getEncoderCapabilities: () => invoke("encoder_capabilities"),
     selectOutputDirectory: () => invoke("select_output_directory"),

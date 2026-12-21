@@ -7,7 +7,8 @@ import { validThumbnail } from './thumbnails';
 export function fileDetailsTooltip(
   file: InputFile,
   details: FileDetails | undefined,
-  loading: boolean
+  loading: boolean,
+  statusReason?: string
 ): TooltipContent {
   const metadata = details?.metadata ?? {};
   const alpha = metadata.alphaChannel ?? file.alphaChannel;
@@ -41,6 +42,7 @@ export function fileDetailsTooltip(
       value: metadata.sampleType === 'floating-point' ? 'Floating point' : 'Integer'
     });
   if (metadata.hdr) rows.push({ label: 'Dynamic range', value: metadata.hdr });
+  if (statusReason) rows.push({ label: 'Status', value: statusReason });
   if (loading) rows.push({ label: 'Image details', value: 'Loading…' });
   else if (details?.metadataError)
     rows.push({ label: 'Image details', value: details.metadataError });

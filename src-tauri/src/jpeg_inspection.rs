@@ -45,7 +45,9 @@ fn inspect_with_progressive(path: &Path, progressive: bool) -> io::Result<JpegEv
     }
 }
 pub(crate) fn inspect_lossy_bytes(bytes: &[u8]) -> io::Result<JpegEvidence> {
-    inspect_bytes(bytes).or_else(|_| inspect_progressive(bytes))
+    inspect_bytes(bytes).or_else(|baseline| {
+        inspect_progressive(bytes).map_err(|_| baseline)
+    })
 }
 
 fn inspect_bytes(bytes: &[u8]) -> io::Result<JpegEvidence> {
@@ -102,9 +104,7 @@ fn inspect_bytes(bytes: &[u8]) -> io::Result<JpegEvidence> {
                 if data.len() != 15
                     || data[0] != 8
                     || data[5] != 3
-                    || data[6] != 1
-                    || data[9] != 2
-                    || data[12] != 3
+                    || !matches!([data[6], data[9], data[12]], [1, 2, 3] | [0, 1, 2])
                 {
                     return Err(invalid("Unsupported JPEG frame layout"));
                 }
@@ -122,7 +122,7 @@ fn inspect_bytes(bytes: &[u8]) -> io::Result<JpegEvidence> {
                         return Err(invalid("Invalid JPEG sampling"));
                     }
                 }
-                sof = Some((width, height));
+                sof = Some((width, height, data[6]));
             }
             0xda => {
                 if !jfif
@@ -131,9 +131,9 @@ fn inspect_bytes(bytes: &[u8]) -> io::Result<JpegEvidence> {
                     || sof.is_none()
                     || data.len() != 10
                     || data[0] != 3
-                    || data[1] != 1
-                    || data[3] != 2
-                    || data[5] != 3
+                    || data[1] != sof.unwrap().2
+                    || data[3] != sof.unwrap().2 + 1
+                    || data[5] != sof.unwrap().2 + 2
                     || data[7..] != [0, 63, 0]
                 {
                     return Err(invalid("Unsupported JPEG scan"));
@@ -163,7 +163,7 @@ fn inspect_bytes(bytes: &[u8]) -> io::Result<JpegEvidence> {
                             expected_restart = 0xd0 + (expected_restart - 0xd0 + 1) % 8;
                         }
                         0xd9 if pos == bytes.len() => {
-                            let (width, height) = sof.unwrap();
+                            let (width, height, _) = sof.unwrap();
                             return Ok(JpegEvidence {
                                 width,
                                 height,
@@ -419,6 +419,21 @@ mod tests {
         data[scan + 9] = 2;
         data[scan + 12] = 0;
         assert_eq!((inspect_lossy_bytes(&data).unwrap().width, inspect_lossy_bytes(&data).unwrap().height), (3, 2));
+        data[scan + 9] = 3;
+        assert!(inspect_lossy_bytes(&data).is_err());
+    }
+    #[test]
+    fn baseline_jfif_accepts_zero_based_component_ids() {
+        let mut data = marker_fixture();
+        let sof = data.windows(2).position(|v| v == [0xff, 0xc0]).unwrap();
+        data[sof + 10] = 0;
+        data[sof + 13] = 1;
+        data[sof + 16] = 2;
+        let scan = data.windows(2).position(|v| v == [0xff, 0xda]).unwrap();
+        data[scan + 5] = 0;
+        data[scan + 7] = 1;
+        data[scan + 9] = 2;
+        assert!(inspect_lossy_bytes(&data).is_ok());
         data[scan + 9] = 3;
         assert!(inspect_lossy_bytes(&data).is_err());
     }

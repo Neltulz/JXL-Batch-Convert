@@ -28,6 +28,7 @@ fn main() {
         "dismiss_original_reviews",
         "open_settings",
         "open_user_data",
+        "open_help_link",
         "bootstrap",
         "save_settings",
         "import_settings",

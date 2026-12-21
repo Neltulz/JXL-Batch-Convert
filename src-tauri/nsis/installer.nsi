@@ -741,6 +741,15 @@ Section Install
   ; Create start menu shortcut
   !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
     Call CreateOrUpdateStartMenuShortcut
+    ${If} $NoShortcutMode <> 1
+      StrCpy $R6 "$SMPROGRAMS"
+      !if "${STARTMENUFOLDER}" != ""
+        StrCpy $R6 "$SMPROGRAMS\$AppStartMenuFolder"
+        CreateDirectory "$R6"
+      !endif
+      CreateShortcut "$R6\${PRODUCTNAME} - Help.lnk" "$INSTDIR\SUPPORT.txt"
+      WriteINIStr "$R6\${PRODUCTNAME} - Website.url" "InternetShortcut" "URL" "https://github.com/Neltulz/JXL-Batch-Convert"
+    ${EndIf}
   !insertmacro MUI_STARTMENU_WRITE_END
 
   ; Create desktop shortcut for silent and passive installers
@@ -846,6 +855,19 @@ Section Uninstall
 
     ; Remove start menu shortcut
     !insertmacro MUI_STARTMENU_GETFOLDER Application $AppStartMenuFolder
+    StrCpy $R6 "$SMPROGRAMS"
+    !if "${STARTMENUFOLDER}" != ""
+      StrCpy $R6 "$SMPROGRAMS\$AppStartMenuFolder"
+    !endif
+    !insertmacro IsShortcutTarget "$R6\${PRODUCTNAME} - Help.lnk" "$INSTDIR\SUPPORT.txt"
+    Pop $0
+    ${If} $0 = 1
+      Delete "$R6\${PRODUCTNAME} - Help.lnk"
+    ${EndIf}
+    ReadINIStr $0 "$R6\${PRODUCTNAME} - Website.url" "InternetShortcut" "URL"
+    ${If} $0 == "https://github.com/Neltulz/JXL-Batch-Convert"
+      Delete "$R6\${PRODUCTNAME} - Website.url"
+    ${EndIf}
     !insertmacro IsShortcutTarget "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
     Pop $0
     ${If} $0 = 1

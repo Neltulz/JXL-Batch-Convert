@@ -563,18 +563,8 @@ fn run_resolved_observed_with_layout<
             extension,
         });
     }
-    if raw_settings["noise"] == true && inputs.iter().any(|input| !matches!(input.extension.as_str(), "png" | "jpg" | "jpeg" | "jpe" | "jfif")) {
-        return Err(io::Error::new(io::ErrorKind::Unsupported,
-            "Photon noise is currently supported for PNG and JPEG input only."));
-    }
     let effective_jpeg = |id: &str| choices.encoding.get(id).and_then(Option::as_ref)
         .map_or_else(|| encoding.encoder().clone(), |v| v.apply_to(encoding.encoder()));
-    if raw_settings["noise"] == true && inputs.iter().any(|input|
-        matches!(input.extension.as_str(), "jpg" | "jpeg" | "jpe" | "jfif")
-            && !effective_jpeg(input.id).needs_jpeg_pixel_encoding()) {
-        return Err(io::Error::new(io::ErrorKind::Unsupported,
-            "Photon noise requires JPEG pixel re-encoding."));
-    }
     observer(crate::checkpointed_batch::CheckpointNotice::Progress(
         crate::batch_scheduler::BatchEvent::Preparing { completed: 0, total: inputs.len() },
     ));
@@ -617,7 +607,7 @@ fn run_resolved_observed_with_layout<
         // first hash. Check the same handle again after reading the header
         // because writable mappings can outlive their original handle.
         #[cfg(windows)]
-        let pin = if extension == "png" || is_tiff || (is_avif && customized_output) {
+        let pin = if crate::image_signature::candidate(extension) || is_tiff || (is_avif && customized_output) {
             let parent = source
                 .parent()
                 .ok_or_else(|| io::Error::other("Missing source parent"))?;
@@ -686,6 +676,18 @@ fn run_resolved_observed_with_layout<
         };
         #[cfg(not(windows))]
         let avif_depth: Option<u8> = None;
+        let extension = crate::image_signature::extension(source)?;
+        let is_jpeg = matches!(extension.as_str(), "jpg" | "jpeg" | "jpe" | "jfif");
+        if raw_settings["noise"] == true {
+            if !is_jpeg && extension != "png" {
+                return Err(io::Error::new(io::ErrorKind::Unsupported,
+                    "Photon noise is currently supported for PNG and JPEG input only."));
+            }
+            if is_jpeg && !effective_jpeg(id).needs_jpeg_pixel_encoding() {
+                return Err(io::Error::new(io::ErrorKind::Unsupported,
+                    "Photon noise requires JPEG pixel re-encoding."));
+            }
+        }
         let base = if unsupported {
             source.clone()
         } else if matches!(extension.as_str(), "png" | "jxl") || is_jpeg {
@@ -718,10 +720,10 @@ fn run_resolved_observed_with_layout<
             }
         }
         #[cfg(not(windows))]
-        if extension == "png" {
+        if crate::image_signature::candidate(&extension) {
             snapshot.assert_unchanged(cancel)?;
         }
-        Ok((identity, base, avif_depth, unsupported))
+        Ok((identity, base, avif_depth, unsupported, extension))
     }, |completed, total| {
         let interval = (total / 20).max(1);
         if completed == total || completed % interval == 0 {
@@ -730,7 +732,7 @@ fn run_resolved_observed_with_layout<
             ));
         }
     })?;
-    for (input, (identity, base, avif_depth, unsupported)) in inputs.into_iter().zip(plans) {
+    for (input, (identity, base, avif_depth, unsupported, extension)) in inputs.into_iter().zip(plans) {
         if control.is_cancelled() || cancel.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -741,7 +743,7 @@ fn run_resolved_observed_with_layout<
             id,
             source,
             relative,
-            extension,
+            extension: declared_extension,
             ..
         } = input;
         let is_jpeg = matches!(extension.as_str(), "jpg" | "jpeg" | "jpe" | "jfif");
@@ -872,7 +874,7 @@ fn run_resolved_observed_with_layout<
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| io::Error::other("Invalid source name"))?;
-        let mut file = json!({"id":id,"path":source,"name":name,"directory":directory,"extension":format!(".{extension}"),"size":identity.size});
+        let mut file = json!({"id":id,"path":source,"name":name,"directory":directory,"extension":format!(".{declared_extension}"),"size":identity.size});
         if !unsupported {
             file["plannedOutput"] = json!(destination);
         }
@@ -900,7 +902,7 @@ fn run_resolved_observed_with_layout<
                 iff_alpha,
             };
             let value = serde_json::to_value(&stored).map_err(io::Error::other)?;
-            crate::per_file_settings::StoredChoices::parse(&value, id, &extension)
+            crate::per_file_settings::StoredChoices::parse(&value, id, &declared_extension)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             file["reviewedChoices"] = value;
         }
@@ -1484,6 +1486,13 @@ mod tests {
     }
     #[test]
     fn real_default_settings_convert_png_and_jpeg_with_auto_threads() {
+        check_png_and_jpeg_with_auto_threads(false);
+    }
+    #[test]
+    fn mismatched_png_and_jpeg_route_without_renaming_originals() {
+        check_png_and_jpeg_with_auto_threads(true);
+    }
+    fn check_png_and_jpeg_with_auto_threads(mislabeled: bool) {
         let root = std::env::temp_dir().join(format!("jxl-default-mixed-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         let bin = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1494,7 +1503,7 @@ mod tests {
         let decoder = bin.join("djxl.exe");
         let inspector = bin.join("jxlinfo.exe");
         let magick = bin.join("imagemagick/magick.exe");
-        let png = root.join("a.png");
+        let png = root.join(if mislabeled { "a.jpg" } else { "a.png" });
         let jpeg = root.join("b.jpg");
         let bmp = root.join("unsupported.bmp");
         fs::write(&png, PNG).unwrap();
@@ -1511,6 +1520,11 @@ mod tests {
             Duration::from_secs(30),
         )
         .unwrap();
+        let jpeg = if mislabeled {
+            let path = root.join("b.png");
+            fs::rename(jpeg, &path).unwrap();
+            path
+        } else { jpeg };
         let original_png = fs::read(&png).unwrap();
         let original_jpeg = fs::read(&jpeg).unwrap();
         let ids = [
@@ -1523,7 +1537,11 @@ mod tests {
             (ids[1].clone(), jpeg.clone()),
             (ids[2].clone(), bmp.clone()),
         ]);
-        let settings = Settings::defaults(encoder.to_str().unwrap(), 16);
+        // This conversion-only entry point has no original-action supervisor.
+        let mut value = serde_json::to_value(Settings::defaults(encoder.to_str().unwrap(), 16)).unwrap();
+        value["originalAction"] = json!("keep");
+        value["protectedOriginalAction"] = json!("keep");
+        let settings = Settings::parse(value).unwrap();
         let checkpoint = root.join("queue.json");
         let tools = Tools {
             encoder: &encoder,
@@ -1534,6 +1552,16 @@ mod tests {
             encoder: &encoder,
             decoder: &decoder,
         };
+        let mut choices = crate::per_file_settings::Choices::default();
+        if mislabeled {
+            for (id, path) in ids[..2].iter().zip([&png, &jpeg]) {
+                choices.encoding.insert(id.clone(), Some(crate::per_file_settings::EncodingOverride {
+                    effort: Some(6), distance: None, output_bit_depth: None,
+                }));
+                let identity = SourceSnapshot::capture(path, &AtomicBool::new(false)).unwrap().identity;
+                choices.identities.insert(id.clone(), Some(identity));
+            }
+        }
         let result = run_resolved_observed_with_layout(
             |id| {
                 paths
@@ -1547,7 +1575,7 @@ mod tests {
             None,
             &ids,
             &settings,
-            &crate::per_file_settings::Choices::default(),
+            &choices,
             checkpoint.clone(),
             &root.join("journal"),
             &root,
@@ -1565,6 +1593,13 @@ mod tests {
             .read()
             .unwrap()
             .unwrap();
+        if mislabeled {
+            assert_eq!(saved.files[0]["extension"], ".jpg");
+            assert_eq!(saved.files[1]["extension"], ".png");
+            for file in &saved.files[..2] {
+                assert_eq!(file["reviewedChoices"]["encoding"]["effort"], 6);
+            }
+        }
         assert_eq!(saved.settings["encoderThreads"], "auto");
         assert_eq!(saved.settings["jpegFallback"], true);
         assert_eq!(saved.settings["originalAction"], "keep");
@@ -1628,7 +1663,12 @@ mod tests {
                 .find(|e| e.id == ids[0])
                 .unwrap()
                 .disposition,
-            crate::queue_recovery::Disposition::IdentityUnverified
+            if mislabeled {
+                // The stored encoding override was reviewed for the old identity.
+                crate::queue_recovery::Disposition::SourceChangedNeedsReview
+            } else {
+                crate::queue_recovery::Disposition::IdentityUnverified
+            }
         );
         // The private conversion service does not itself run the separate
         // post-drain original action supervisor.
@@ -2026,6 +2066,9 @@ mod tests {
             decoder: &decoder,
         };
         let checkpoint = root.join("checkpoint.json");
+        let mut raw = serde_json::to_value(safe_settings()).unwrap();
+        raw["compareNearLossless"] = json!(false);
+        raw["compareJpegTranscode"] = json!(false);
         let report = run_resolved_observed(
             |id| {
                 paths
@@ -2034,7 +2077,7 @@ mod tests {
                     .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "unauthorized"))
             },
             &ids,
-            &safe_settings(),
+            &Settings::parse(raw).unwrap(),
             &choices,
             checkpoint.clone(),
             &root.join("journal"),

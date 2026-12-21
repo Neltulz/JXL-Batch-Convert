@@ -67,6 +67,46 @@ it('reports clipboard failures', async () => {
   expect(get(toasts).visible.some((toast) => toast.message.includes('Clipboard unavailable') && toast.tone === 'error')).toBe(true);
 });
 
+it('includes an unlogged queue review in diagnostics and avoids duplicating a logged outcome', async () => {
+  const copyDiagnostics = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(window, 'desktop', { configurable: true, value: { copyDiagnostics } });
+  const model = new AppController();
+  model.files = [{ id: 'one', name: 'photo.png', path: 'C:\\in\\photo.png', directory: 'C:\\in', extension: '.png', size: 1 }];
+  model.statuses = { one: 'needs-review' };
+  model.results = { one: { name: 'photo.png', status: 'needs-review', message: 'No completed conversion was recorded. You can retry this file.', outputPath: 'C:\\out\\photo.jxl' } };
+  const root = render(ConversionLog, { model });
+  const button = [...root.querySelectorAll<HTMLButtonElement>('button')].find((node) => node.textContent?.trim() === 'Copy diagnostics')!;
+  flushSync(() => button.click());
+  await tick();
+  expect(copyDiagnostics).toHaveBeenLastCalledWith(expect.objectContaining({ entries: [{ level: 'needs-review', message: 'photo.png: No completed conversion was recorded. You can retry this file.\nSource: C:\\in\\photo.png\nOutput: C:\\out\\photo.jxl' }] }));
+  flushSync(() => { model.logs = [{ id: 1, level: 'needs-review', fileResultId: 'one', message: 'photo.png: No completed conversion was recorded. You can retry this file.\nSource: C:\\in\\photo.png' }]; });
+  flushSync(() => button.click());
+  await tick();
+  expect(copyDiagnostics.mock.calls.at(-1)?.[0].entries).toHaveLength(1);
+  flushSync(() => { model.logs = []; model.files = []; });
+  flushSync(() => button.click());
+  await tick();
+  expect(copyDiagnostics).toHaveBeenLastCalledWith(expect.objectContaining({ entries: [{ level: 'needs-review', message: 'photo.png: No completed conversion was recorded. You can retry this file.\nOutput: C:\\out\\photo.jxl' }] }));
+});
+
+it('retains a review in copied diagnostics after a large batch trims its log event', async () => {
+  const copyDiagnostics = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(window, 'desktop', { configurable: true, value: { copyDiagnostics } });
+  const model = new AppController();
+  model.files = [{ id: 'review', name: 'review.jpg', path: 'C:\\in\\review.jpg', directory: 'C:\\in', extension: '.jpg', size: 1 }];
+  model.handleConversion({ type: 'file', fileId: 'review', name: 'review.jpg', status: 'needs-review',
+    message: 'Output publication needs review. Original kept.', outputPath: 'C:\\out\\review.jxl', reviewIssue: 'output-uncertain' });
+  for (let index = 0; index < 1300; index++)
+    model.handleConversion({ type: 'file', fileId: `done-${index}`, name: `done-${index}.jpg`, status: 'success', message: 'Converted.' });
+  expect(model.logs.some((entry) => entry.fileResultId === 'review')).toBe(false);
+  const root = render(ConversionLog, { model });
+  const button = [...root.querySelectorAll<HTMLButtonElement>('button')].find((node) => node.textContent?.trim() === 'Copy diagnostics')!;
+  flushSync(() => button.click());
+  await tick();
+  expect(copyDiagnostics).toHaveBeenLastCalledWith(expect.objectContaining({ entries: [{ level: 'needs-review',
+    message: 'review.jpg: Output publication needs review. Original kept.\nSource: C:\\in\\review.jpg\nOutput: C:\\out\\review.jxl' }] }));
+});
+
 it('clears result rows from the log without erasing conversion state', () => {
   const model = new AppController();
   model.logs = [{ id: 1, level: 'success', message: 'Converted' }];

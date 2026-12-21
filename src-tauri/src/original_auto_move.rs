@@ -566,6 +566,8 @@ mod tests {
     #[test]
     fn policy_requires_explicit_supported_settings_and_uses_configured_names() {
         let mut v = serde_json::to_value(crate::settings::Settings::defaults("", 4)).unwrap();
+        v["originalAction"] = "keep".into();
+        v["protectedOriginalAction"] = "keep".into();
         assert!(AutomaticMovePolicy::from_settings(
             &crate::settings::Settings::parse(v.clone()).unwrap()
         )

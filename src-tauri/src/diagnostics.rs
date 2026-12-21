@@ -166,7 +166,7 @@ pub fn inspect_checkpoint(directory: &Path) -> CheckpointInfo {
                 redacted(reason)
             ))
         })
-        .take(25)
+        .take(200)
         .collect();
     let per_file_settings = checkpoint
         .files
@@ -263,7 +263,7 @@ pub fn format(
     if matches!(request.kind, Kind::Verbose) {
         if !checkpoint.failed_files.is_empty() {
             lines.push(String::new());
-            lines.push("Recorded failed files (up to 25):".into());
+            lines.push("Recorded failed files (up to 200):".into());
             lines.extend(checkpoint.failed_files.iter().cloned());
         }
         lines.extend([

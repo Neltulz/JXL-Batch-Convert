@@ -389,7 +389,8 @@ it('composes the About dialog with package-provided title/version and its existi
   const close = vi.fn();
   const root = render(AboutDialog, {
     info: { title: 'JXL Batch Convert', version: '9.8.7', settingsPath: '', encoderExists: true },
-    onclose: close
+    onclose: close,
+    onopen: vi.fn()
   });
   expect(root.querySelector('dialog')!.open).toBe(true);
   expect(root.querySelector('h2')!.textContent).toBe('JXL Batch Convert v9.8.7');

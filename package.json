@@ -1,6 +1,6 @@
 {
   "name": "jxl-batch-convert-tauri",
-  "version": "0.2.46",
+  "version": "0.2.50",
   "private": true,
   "type": "module",
   "scripts": {
@@ -30,6 +30,7 @@
     "@sveltejs/vite-plugin-svelte": "^7.3.2",
     "@tauri-apps/cli": "2.11.5",
     "@types/node": "^22.0.0",
+    "fake-indexeddb": "^6.2.9",
     "happy-dom": "^21.0.4",
     "svelte": "^5.59.2",
     "svelte-check": "^4.7.8",

@@ -21,7 +21,7 @@ These rules apply to all agents working in this repository and its subdirectorie
 ## No screen control or device access
 
 - Do not take control of the user's screen, desktop, mouse, keyboard, browser, or application windows. Do not use computer-use tools, remote desktop tools, UI automation, simulated input, or equivalent mechanisms.
-- Do not take, request, capture, or inspect screenshots, screen recordings, desktop streams, window captures, or other captures of the user's screen.
+- Do not take, request, or capture screenshots, screen recordings, desktop streams, window captures, or other captures of the user's screen. You may inspect screenshots explicitly attached by the user; this does not permit inspecting other screen captures or accessing the user's screen.
 - Do not access, activate, view, listen to, record, or stream from the user's webcam, camera, microphone, or other audio/video capture devices.
 - Do not read the user's clipboard, monitor keystrokes, inspect unrelated open windows or tabs, or use other mechanisms to observe the user's activity.
 - Do not bypass these restrictions through shell commands, scripts, libraries, browser automation, helper applications, remote debugging, or delegated agents.
@@ -31,5 +31,5 @@ These rules apply to all agents working in this repository and its subdirectorie
 
 - Use repository files, source inspection, terminal commands, syntax checks, automated tests, and project-specific logs or program output for development and verification.
 - Do not launch an interactive GUI unless the user explicitly asks you to launch it. An explicit launch request permits launching only; it does not permit observing or controlling the GUI.
-- When visual or interactive verification is needed, describe the steps for the user to perform manually and ask for a written description of the result. Do not request screenshots, recordings, or device access.
+- When visual or interactive verification is needed, describe the steps for the user to perform manually and ask for a written description of the result. You may inspect screenshots the user has explicitly attached. Do not request screenshots, recordings, or device access.
 - If verification cannot be completed within these boundaries, report that limitation clearly and continue any permitted work.

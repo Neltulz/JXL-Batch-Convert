@@ -37,79 +37,34 @@ it('moves only successfully saved selected queue entries into the saved list', a
   expect(model.savedForLaterErrors[0].message).toBe('Unavailable');
 });
 
-it('uses the native durable save result without issuing a second save', async () => {
+it.each([true, false])('batch completion removes successful queue entries only when enabled (%s), without saving', (clear) => {
   const model = new AppController();
-  model.files = [file('a')]; model.statuses = { a: 'success' };
-  model.restoreSessionBatch(['a', 'removed'], ['a', 'removed'], true);
+  model.files = [file('a'), file('b'), file('outside')];
+  model.statuses = { a: 'success', b: 'error', outside: 'success' };
+  model.savedForLater = [{ id: 'manual', path: 'C:\\manual.png', name: 'manual.png', size: 10 }];
+  model.selectAllFiles();
+  model.restoreSessionBatch(['a', 'b'], ['a'], clear);
   const saveForLater = vi.fn();
-  const listSavedForLater = vi.fn().mockResolvedValue([{ id: 'saved-a', path: 'C:\\a.png', name: 'a.png', size: 10 }]);
-  Object.defineProperty(window, 'desktop', { configurable: true, value: { saveForLater, listSavedForLater, bootstrap: vi.fn().mockRejectedValue('offline') } });
-  model.handleConversion({ type: 'finished', summary, savedForLaterIds: ['a', 'removed'] });
-  expect(model.files).toHaveLength(0);
+  const saveQueuedForLater = vi.fn();
+  Object.defineProperty(window, 'desktop', { configurable: true, value: { saveForLater, saveQueuedForLater, bootstrap: vi.fn().mockRejectedValue('offline') } });
+  model.handleConversion({ type: 'finished', summary });
+  expect(model.files.map((entry) => entry.id)).toEqual(clear ? ['b', 'outside'] : ['a', 'b', 'outside']);
+  expect(model.selectedFileIds).toEqual(clear ? ['b', 'outside'] : ['a', 'b', 'outside']);
+  expect(model.savedForLater.map((entry) => entry.id)).toEqual(['manual']);
   expect(saveForLater).not.toHaveBeenCalled();
-  await vi.waitFor(() => expect(model.savedForLater).toHaveLength(1));
+  expect(saveQueuedForLater).not.toHaveBeenCalled();
 });
 
-it('retains files and offers retry when native saving fails', () => {
+it('does not save converted files when replaying a legacy completion event', () => {
   const model = new AppController();
   model.files = [file('a')]; model.statuses = { a: 'success' };
   model.restoreSessionBatch(['a'], ['a'], true);
-  Object.defineProperty(window, 'desktop', { configurable: true, value: { bootstrap: vi.fn().mockRejectedValue('offline') } });
-  model.handleConversion({ type: 'finished', summary, savedForLaterError: 'Storage unavailable' });
-  expect(model.files).toHaveLength(1);
-  expect(model.pendingSavedForLaterIds).toEqual(['a']);
-  expect(model.error).toContain('Storage unavailable');
-});
-
-it('prevents a new batch from replacing pending retry data until it is dismissed', async () => {
-  const model = new AppController();
-  model.files = [file('a')];
-  model.pendingSavedForLaterIds = ['a'];
-  await model.start();
-  expect(model.preflight).toBeNull();
-  expect(model.error).toContain('retry or dismiss');
-  model.dismissPendingSavedForLater();
-  expect(model.pendingSavedForLaterIds).toEqual([]);
-  expect(model.files).toHaveLength(1);
-  expect(model.error).toBe('');
-});
-
-it('saves every successful batch id, including an original already removed from the active queue', async () => {
-  const model = new AppController();
-  model.files = [file('a')];
-  model.statuses = { a: 'success', b: 'success' };
-  model.restoreSessionBatch(['a', 'b'], ['a', 'b'], true);
-  model.clearSuccessful = true;
-  let finish!: (value: unknown) => void;
-  const saveForLater = vi.fn(() => new Promise((resolve) => { finish = resolve; }));
+  const saveForLater = vi.fn();
   Object.defineProperty(window, 'desktop', { configurable: true, value: { saveForLater, bootstrap: vi.fn().mockRejectedValue('offline') } });
-  model.handleConversion({ type: 'finished', summary });
-  expect(model.savedForLaterBusy).toBe(true);
-  expect(saveForLater).toHaveBeenCalledWith(['a', 'b']);
-  expect(model.files).toHaveLength(1);
-  finish({ entries: [{ id: 'saved', path: 'C:\\a.png', name: 'a.png', size: 10 }], savedIds: ['a', 'b'], errors: [] });
-  await vi.waitFor(() => expect(model.savedForLaterBusy).toBe(false));
+  model.handleConversion({ type: 'finished', summary, savedForLaterError: 'old save failure' });
   expect(model.files).toHaveLength(0);
-  expect(model.savedForLater).toHaveLength(1);
-});
-
-it('keeps unsuccessful saves in the queue and surfaces the error', async () => {
-  const model = new AppController();
-  model.files = [file('a')]; model.statuses = { a: 'success' }; model.restoreSessionBatch(['a'], ['a'], true); model.clearSuccessful = true;
-  const saveForLater = vi.fn().mockRejectedValueOnce(new Error('Storage unavailable'))
-    .mockResolvedValueOnce({ entries: [], savedIds: ['a'], errors: [] });
-  Object.defineProperty(window, 'desktop', { configurable: true, value: {
-    saveForLater,
-    bootstrap: vi.fn().mockRejectedValue('offline')
-  }});
-  model.handleConversion({ type: 'finished', summary });
-  await vi.waitFor(() => expect(model.savedForLaterBusy).toBe(false));
-  expect(model.files).toHaveLength(1);
-  expect(model.error).toContain('Storage unavailable');
-  expect(model.pendingSavedForLaterIds).toEqual(['a']);
-  await model.retrySaveSucceededForLater();
-  expect(model.pendingSavedForLaterIds).toEqual([]);
-  expect(model.files).toHaveLength(0);
+  expect(saveForLater).not.toHaveBeenCalled();
+  expect(model.error).not.toContain('old save failure');
 });
 
 it('restores only backend-authorized entries and keeps reported failures', async () => {

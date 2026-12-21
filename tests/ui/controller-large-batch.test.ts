@@ -74,7 +74,7 @@ it('retains large-batch outcomes while updating moved and archived originals', (
 });
 
 
-it('saves successful conversions before removing them from the queue', async () => {
+it('removes successful conversions from the queue without saving them for later', () => {
   const model = new AppController();
   model.files = [
     { id: 'a', path: 'C:\\in\\a.png', name: 'a.png', directory: 'C:\\in', extension: '.png', size: 1 },
@@ -89,8 +89,7 @@ it('saves successful conversions before removing them from the queue', async () 
   const saveForLater = vi.fn().mockResolvedValue({ entries: [{ id: 'saved-a', path: 'C:\\in\\a.png', name: 'a.png', size: 1 }], savedIds: ['a'], errors: [] });
   Object.defineProperty(window, 'desktop', { configurable: true, value: { saveForLater, bootstrap: () => Promise.reject(new Error('offline')) } });
   model.handleConversion({ type: 'finished', summary: { succeeded: 1, failed: 1, skipped: 0, cancelled: false } });
-  expect(model.files.map((file) => file.id)).toEqual(['a', 'b']);
-  await vi.waitFor(() => expect(model.files.map((file) => file.id)).toEqual(['b']));
-  expect(saveForLater).toHaveBeenCalledWith(['a']);
+  expect(model.files.map((file) => file.id)).toEqual(['b']);
+  expect(saveForLater).not.toHaveBeenCalled();
   Reflect.deleteProperty(window, 'desktop');
 });

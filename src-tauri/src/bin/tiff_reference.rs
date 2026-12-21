@@ -14,7 +14,7 @@ use tiff::{
     ColorType,
 };
 const MAX_FILE: u64 = 64 * 1024 * 1024;
-const MAX_PIXELS: usize = 16 * 1024 * 1024;
+const MAX_PIXELS: usize = 128 * 1024 * 1024;
 const MAX_TAG_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]
@@ -28,6 +28,7 @@ struct Image<'a> {
     height: u32,
     depth: u8,
     alpha: bool,
+    ycbcr: bool,
     pixels: Vec<u8>,
     tags: Tags<'a>,
 }
@@ -89,6 +90,8 @@ fn validate_ifd(data: &[u8]) -> io::Result<Tags<'_>> {
     let mut seen = HashSet::new();
     let mut tags = Tags::default();
     let mut has_non_srgb_chromaticities = false;
+    let mut jpeg = false;
+    let mut ycbcr = false;
     for i in 0..count {
         let p = first + i * 12;
         let tag = u16at(p)?;
@@ -118,7 +121,8 @@ fn validate_ifd(data: &[u8]) -> io::Result<Tags<'_>> {
                 | 319
                 | 338
                 | 339
-                | 270..=272 | 285 | 305 | 306 | 315 | 316 | 33432 | 700 | 34675
+                | 270..=272 | 285 | 305 | 306 | 315 | 316 | 347 | 530 | 531 | 532 | 700
+                | 33432 | 33723 | 34377 | 34665 | 34675
         ) || !seen.insert(tag)
         {
             return Err(invalid());
@@ -147,6 +151,22 @@ fn validate_ifd(data: &[u8]) -> io::Result<Tags<'_>> {
             .get(value_at..value_at.checked_add(size).ok_or_else(invalid)?)
             .ok_or_else(invalid)?;
         match tag {
+            259 if ty == 3 && n == 1 && u16at(value_at)? == 7 => jpeg = true,
+            259 if ty == 3 && n == 1 && u16at(value_at)? == 6 => return Err(invalid()),
+            262 if ty == 3 && n == 1 && u16at(value_at)? == 6 => ycbcr = true,
+            347 if ty == 7 && size >= 4 => (),
+            // Conversion below is defined only for full-resolution chroma and
+            // the TIFF default YCbCr coefficients and reference range.
+            530 if ty == 3 && n == 2 && u16at(value_at)? == 1 && u16at(value_at + 2)? == 1 => (),
+            531 if ty == 3 && n == 1 && matches!(u16at(value_at)?, 1 | 2) => (),
+            532 if ty == 5 && n == 6 => {
+                for (i, expected) in [0u32, 255, 128, 255, 128, 255].into_iter().enumerate() {
+                    let num = u32at(value_at + i * 8)?;
+                    let den = u32at(value_at + i * 8 + 4)?;
+                    if den == 0 || u64::from(num) != u64::from(expected) * u64::from(den) { return Err(invalid()); }
+                }
+            }
+            347 | 530 | 531 | 532 => return Err(invalid()),
             // Full-resolution primary image only. SubIFDs and any second IFD
             // are rejected separately.
             254 if ty != 4 || n != 1 || u32at(value_at)? != 0 => return Err(invalid()),
@@ -176,12 +196,23 @@ fn validate_ifd(data: &[u8]) -> io::Result<Tags<'_>> {
             }
             270..=272 | 285 | 305 | 306 | 315 | 316 | 33432 if ty == 2 => tags.ancillary = true,
             700 if matches!(ty, 1 | 7) => tags.ancillary = true,
+            33723 | 34377 if matches!(ty, 1 | 7) => tags.ancillary = true,
+            34665 if ty == 4 && n == 1 => {
+                let offset = u32at(value_at)? as usize;
+                if offset < 8 { return Err(invalid()); }
+                let count = u16at(offset)? as usize;
+                if count > 256 || offset.checked_add(2 + count * 12 + 4)
+                    .is_none_or(|end| end > data.len()) { return Err(invalid()); }
+                tags.ancillary = true;
+            }
+            33723 | 34377 | 34665 => return Err(invalid()),
             270..=272 | 285 | 305 | 306 | 315 | 316 | 33432 | 700 => return Err(invalid()),
             34675 if matches!(ty, 1 | 7) && size >= 132 => tags.icc = Some(value),
             34675 => return Err(invalid()),
             _ => (),
         }
     }
+    if jpeg != ycbcr || (ycbcr && !seen.contains(&530)) { return Err(invalid()); }
     if tags.icc.is_none() && has_non_srgb_chromaticities {
         return Err(invalid());
     }
@@ -219,11 +250,14 @@ fn decode(data: &[u8], assume_srgb: bool) -> io::Result<Image<'_>> {
         return Err(invalid());
     }
     let (width, height) = decoder.dimensions().map_err(|_| invalid())?;
-    let (depth, alpha) = match decoder.colortype().map_err(|_| invalid())? {
+    let color = decoder.colortype().map_err(|_| invalid())?;
+    let ycbcr = matches!(color, ColorType::YCbCr(8));
+    let (depth, alpha) = match color {
         ColorType::RGB(8) => (8, false),
         ColorType::RGBA(8) => (8, true),
         ColorType::RGB(16) => (16, false),
         ColorType::RGBA(16) => (16, true),
+        ColorType::YCbCr(8) => (8, false),
         _ => return Err(invalid()),
     };
     let samples = decoder
@@ -255,7 +289,7 @@ fn decode(data: &[u8], assume_srgb: bool) -> io::Result<Image<'_>> {
     if width > 8192 || height > 8192 {
         return Err(invalid());
     }
-    let bytes = match decoder.read_image().map_err(|_| invalid())? {
+    let mut bytes = match decoder.read_image().map_err(|_| invalid())? {
         DecodingResult::U8(v) if depth == 8 => v,
         DecodingResult::U16(v) if depth == 16 => v.into_iter().flat_map(u16::to_be_bytes).collect(),
         _ => return Err(invalid()),
@@ -263,11 +297,22 @@ fn decode(data: &[u8], assume_srgb: bool) -> io::Result<Image<'_>> {
     if bytes.len() != size {
         return Err(invalid());
     }
+    if ycbcr {
+        for pixel in bytes.chunks_exact_mut(3) {
+            let y = f64::from(pixel[0]);
+            let cb = f64::from(pixel[1]) - 128.0;
+            let cr = f64::from(pixel[2]) - 128.0;
+            pixel[0] = (y + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
+            pixel[1] = (y - 0.344136 * cb - 0.714136 * cr).round().clamp(0.0, 255.0) as u8;
+            pixel[2] = (y + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
+        }
+    }
     Ok(Image {
         width,
         height,
         depth,
         alpha,
+        ycbcr,
         pixels: bytes,
         tags,
     })
@@ -298,6 +343,7 @@ fn run() -> io::Result<()> {
         height,
         depth,
         alpha,
+        ycbcr,
         pixels,
         tags,
     } = decode(&data, assume_srgb)?;
@@ -306,13 +352,15 @@ fn run() -> io::Result<()> {
     let profile = tags.icc.unwrap_or_default();
     stdout.write_all(profile)?;
     let (profile_bytes, ancillary) = (profile.len(), tags.ancillary);
-    eprintln!("{{\"width\":{width},\"height\":{height},\"depth\":{depth},\"alpha\":{alpha},\"profile_bytes\":{profile_bytes},\"ancillary\":{ancillary}}}");
+    eprintln!("{{\"width\":{width},\"height\":{height},\"depth\":{depth},\"alpha\":{alpha},\"ycbcr\":{ycbcr},\"profile_bytes\":{profile_bytes},\"ancillary\":{ancillary}}}");
     Ok(())
 }
 fn main() {
     if let Err(error) = run() {
         if error.kind() == io::ErrorKind::InvalidInput {
             eprintln!("TIFF without an ICC profile requires the sRGB assumption");
+        } else if error.kind() == io::ErrorKind::Unsupported {
+            eprintln!("{error}");
         } else {
             eprintln!("Unsupported or invalid TIFF");
         }
@@ -417,6 +465,39 @@ mod tests {
         let data = fixture(8, None, None, false, false, true);
         assert!(decode(&data, true).unwrap().tags.ancillary);
         assert!(decode(&data, false).is_err());
+    }
+    #[test]
+    fn rejects_obsolete_jpeg_compression() {
+        let mut data = fixture(8, None, None, false, false, false);
+        let le = &data[..2] == b"II";
+        let read_u32 = |bytes: [u8; 4]| if le { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) };
+        let read_u16 = |bytes: [u8; 2]| if le { u16::from_le_bytes(bytes) } else { u16::from_be_bytes(bytes) };
+        let ifd = read_u32(data[4..8].try_into().unwrap()) as usize;
+        let count = read_u16(data[ifd..ifd + 2].try_into().unwrap()) as usize;
+        let tag = (0..count).map(|i| ifd + 2 + i * 12)
+            .find(|&p| read_u16(data[p..p + 2].try_into().unwrap()) == 259).unwrap();
+        let jpeg = if le { 6u16.to_le_bytes() } else { 6u16.to_be_bytes() };
+        data[tag + 8..tag + 10].copy_from_slice(&jpeg);
+        let error = match validate_ifd(&data) { Ok(_) => panic!("JPEG compression was accepted"), Err(e) => e };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+    #[test]
+    fn decodes_jpeg_ycbcr_with_independent_rgb_reference() {
+        let magick = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("bin/imagemagick/magick.exe");
+        if !magick.is_file() { return; }
+        let root = std::env::temp_dir().join(format!("tiff-jpeg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("jpeg.tif");
+        let status = std::process::Command::new(&magick).args(["-size", "32x24", "gradient:red-blue", "-colorspace", "YCbCr", "-sampling-factor", "1x1", "-compress", "jpeg"]).arg(&source).status().unwrap();
+        assert!(status.success());
+        let input = std::fs::read(&source).unwrap();
+        let image = decode(&input, true).unwrap();
+        let expected = std::process::Command::new(&magick).arg(&source).args(["-depth", "8", "RGB:-"]).output().unwrap();
+        assert!(expected.status.success());
+        assert_eq!(image.pixels.len(), expected.stdout.len());
+        assert!(image.pixels.iter().zip(&expected.stdout).all(|(a, b)| a.abs_diff(*b) <= 3));
+        assert_eq!(std::fs::read(&source).unwrap(), input);
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn rejects_associated_alpha_orientation_invalid_profiles_pages_and_corruption() {

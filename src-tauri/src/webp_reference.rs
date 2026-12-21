@@ -1,7 +1,7 @@
 //! Private independent WebP RGB/RGBA reference, not an IPC endpoint.
 //! The child runs with a Windows per-process commit limit. This does not cap
 //! all memory-mapped allocations. Only narrow untagged still WebP is accepted.
-use crate::{process_runner::run_tool_binary_limited, source_identity::SourceSnapshot};
+use crate::{process_runner::run_raster_binary_limited, source_identity::SourceSnapshot};
 use serde::Deserialize;
 use std::{io, path::Path, sync::atomic::AtomicBool, time::Duration};
 
@@ -28,10 +28,7 @@ pub fn read(
     if !assume_srgb
         || !source.is_absolute()
         || !helper.is_absolute()
-        || !source
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("webp"))
+        || crate::image_signature::extension(source)? != "webp"
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -41,13 +38,14 @@ pub fn read(
     let snapshot = SourceSnapshot::capture(source, cancel)?;
     let pin = snapshot.pin_read_only(cancel)?;
     let args = [source.as_os_str().into(), "--assume-srgb".into()];
-    let (pixels, stderr) = run_tool_binary_limited(
+    let (pixels, stderr) = run_raster_binary_limited(
         helper,
         &args,
         cancel,
         Duration::from_secs(30),
-        16 * 1024 * 1024,
+        48 * 1024 * 1024,
         512 * 1024 * 1024,
+        None,
     )
     .map_err(|error| match error {
         crate::process_runner::ToolError::Cancelled => {
@@ -64,6 +62,16 @@ pub fn read(
             io::ErrorKind::Unsupported,
             "WebP requires an untagged static image",
         ),
+        crate::process_runner::ToolError::Failed {
+            code: Some(1),
+            stderr,
+            ..
+        } if matches!(stderr.trim(),
+            "Animated WebP conversion is not yet supported"
+                | "WebP decoded samples exceed the 48 MiB verification limit") =>
+        {
+            io::Error::new(io::ErrorKind::Unsupported, stderr.trim().to_owned())
+        }
         other => io::Error::other(other),
     })?;
     pin.assert_unchanged(cancel)?;
@@ -93,10 +101,17 @@ mod tests {
     use super::*;
     use std::{fs, process::Command, sync::atomic::Ordering};
 
+    fn built_helper() -> std::path::PathBuf {
+        let target = std::env::var_os("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
+        target.join("debug/webp_reference.exe")
+    }
+
     #[test]
     fn real_webp_rgb_rgba_and_unsupported_profile() {
         let project = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let helper = project.join("target/debug/webp_reference.exe");
+        let helper = built_helper();
         let magick = project.join("bin/imagemagick/magick.exe");
         assert!(helper.is_file(), "build webp_reference helper before tests");
         let root = std::env::temp_dir().join(format!("jxl-webp-ref-{}", uuid::Uuid::new_v4()));
@@ -234,12 +249,72 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        assert!(read(&animated, &helper, true, &cancel).is_err());
+        assert_eq!(
+            read(&animated, &helper, true, &cancel).err().unwrap().to_string(),
+            "Animated WebP conversion is not yet supported"
+        );
         let malformed = root.join("malformed.webp");
         let mut broken = before.clone();
         broken.push(0);
         fs::write(&malformed, broken).unwrap();
         assert!(read(&malformed, &helper, true, &cancel).is_err());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn converts_static_image_above_the_old_twelve_mib_limit() {
+        let project = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let root = std::env::temp_dir().join(format!("jxl-webp-large-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("large.webp");
+        assert!(Command::new(project.join("bin/imagemagick/magick.exe"))
+            .args(["-size", "2100x2100", "xc:red", "-define", "webp:lossless=true"])
+            .arg(&source).status().unwrap().success());
+        let cancel = AtomicBool::new(false);
+        let before = fs::read(&source).unwrap();
+        let snapshot = SourceSnapshot::capture(&source, &cancel).unwrap();
+        let samples = read(&source, &built_helper(), true, &cancel).unwrap();
+        assert_eq!(samples.pixels.len(), 2100 * 2100 * 3);
+        drop(samples);
+        let converted = crate::pixel_conversion::convert_webp(
+            &source, &root, &root.join("journal"), &root,
+            crate::pixel_conversion::Tools {
+                encoder: &project.join("bin/cjxl.exe"),
+                decoder: &project.join("bin/djxl.exe"),
+                inspector: &project.join("bin/jxlinfo.exe"),
+            },
+            &built_helper(), true, &cancel,
+            Duration::from_secs(120), &snapshot.identity, None,
+            &crate::pixel_conversion::PngEncoding::default(),
+        ).unwrap();
+        drop(converted);
+        assert_eq!(fs::read(&source).unwrap(), before);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires explicitly selected WebP sources"]
+    fn selected_static_webps_convert_without_changing_sources() {
+        let project = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let root = std::env::temp_dir().join(format!("jxl-selected-webp-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let cancel = AtomicBool::new(false);
+        let paths = std::env::var_os("JXL_TEST_WEBPS").expect("WebP sources");
+        for source in std::env::split_paths(&paths) {
+            let before = SourceSnapshot::capture(&source, &cancel).unwrap().identity;
+            let converted = crate::pixel_conversion::convert_webp(
+                &source, &root, &root.join("journal"), &root,
+                crate::pixel_conversion::Tools {
+                    encoder: &project.join("bin/cjxl.exe"),
+                    decoder: &project.join("bin/djxl.exe"),
+                    inspector: &project.join("bin/jxlinfo.exe"),
+                },
+                &built_helper(), true, &cancel, Duration::from_secs(180), &before, None,
+                &crate::pixel_conversion::PngEncoding::default(),
+            ).unwrap_or_else(|error| panic!("{}: {error}", source.display()));
+            drop(converted);
+            assert_eq!(SourceSnapshot::capture(&source, &cancel).unwrap().identity, before);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 }

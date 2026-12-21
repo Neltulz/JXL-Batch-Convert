@@ -6,6 +6,10 @@
 //! The current staging and process runner modules still have documented race
 //! and process-tree limitations; this is not ready for production use.
 
+mod png_metadata;
+#[cfg(windows)]
+mod webp_animation;
+
 use crate::{
     encoder_arguments::{encoder_arguments, EncoderSettings, OutputBitDepth},
     output_transaction::{StagedOutput, VerifiedStage},
@@ -384,6 +388,7 @@ pub(crate) fn convert_bmp_lossless_with_limit(
 pub(crate) struct WebpConverted {
     _converted: ConvertedStage,
     pub(crate) lossy: bool,
+    pub(crate) animated: bool,
 }
 #[cfg(windows)]
 impl crate::near_comparison::Candidate for WebpConverted {
@@ -393,7 +398,7 @@ impl crate::near_comparison::Candidate for WebpConverted {
 #[cfg(windows)]
 impl WebpConverted {
     pub(crate) async fn for_publication(self, cancel: &AtomicBool) -> io::Result<Self> {
-        Ok(Self { _converted: self._converted.for_publication(cancel).await?, lossy: self.lossy })
+        Ok(Self { _converted: self._converted.for_publication(cancel).await?, lossy: self.lossy, animated: self.animated })
     }
     pub(crate) fn into_converted(self) -> ConvertedStage {
         self._converted
@@ -436,8 +441,15 @@ pub(crate) fn convert_webp(
         return Err(invalid("WebP source changed since acceptance"));
     }
     let source_pin = source_snapshot.pin_read_only(cancel)?;
-    let rgb = crate::webp_reference::read(source, helper, true, cancel)?;
-    if rgb.pixels.len() > 12 * 1024 * 1024 {
+    let rgb = match crate::webp_reference::read(source, helper, true, cancel) {
+        Err(error) if error.kind() == io::ErrorKind::Unsupported
+            && error.to_string() == "Animated WebP conversion is not yet supported" => {
+                return webp_animation::convert(source, destination_dir, journal_dir, tools, helper,
+                    cancel, remaining()?, expected, output_limit, encoding);
+            }
+        other => other?,
+    };
+    if rgb.pixels.len() > 48 * 1024 * 1024 {
         return Err(invalid("WebP samples exceed verification budget"));
     }
     let mut scratch = crate::restricted_scratch::RestrictedScratch::create(scratch_root)?;
@@ -485,7 +497,7 @@ pub(crate) fn convert_webp(
         return Err(invalid("WebP output stage changed"));
     }
     let stage_pin = stage_snapshot.pin_read_only(cancel)?;
-    let decoded = crate::process_runner::run_tool_binary(
+    let decoded = crate::process_runner::run_png_verification_binary(
         tools.decoder,
         &[
             converted.stage.path().as_os_str().into(),
@@ -497,7 +509,7 @@ pub(crate) fn convert_webp(
         ],
         cancel,
         remaining()?,
-        16 * 1024 * 1024,
+        56 * 1024 * 1024,
     )
     .map_err(io::Error::other)?;
     crate::png_samples::compare(
@@ -522,6 +534,7 @@ pub(crate) fn convert_webp(
     Ok(WebpConverted {
         _converted: converted,
         lossy: encoding.encoder().distance != 0.0,
+        animated: false,
     })
 }
 
@@ -1276,17 +1289,7 @@ pub(crate) fn convert_jpeg_lossless_with_limit(
     expected: &SourceIdentity,
     output_limit: Option<u64>,
 ) -> io::Result<ConvertedStage> {
-    if !source.is_absolute()
-        || !source
-            .extension()
-            .and_then(|v| v.to_str())
-            .is_some_and(|s| {
-                matches!(
-                    s.to_ascii_lowercase().as_str(),
-                    "jpg" | "jpeg" | "jpe" | "jfif"
-                )
-            })
-    {
+    if !source.is_absolute() || !matches!(crate::image_signature::extension(source)?.as_str(), "jpg" | "jpeg" | "jpe" | "jfif") {
         return Err(invalid("Expected an absolute JPEG source path"));
     }
     let deadline = Instant::now()
@@ -1350,11 +1353,19 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 /// Accept static sRGB PNGs and safely framed text/resolution metadata.
 /// Other color profiles and unsupported image layouts remain rejected.
-fn inspect_png(path: &Path, assume_untagged: bool) -> io::Result<(SourceInfo, bool)> {
-    inspect_png_bounded(path, assume_untagged, MAX_SOURCE_BYTES)
+#[derive(Default)]
+pub(crate) struct PngNotes {
+    pub assumed: bool,
+    pub gamma_045: bool,
+    pub trailing: bool,
 }
 
-fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Result<(SourceInfo, bool)> {
+#[cfg(test)]
+fn inspect_png(path: &Path, assume_untagged: bool) -> io::Result<(SourceInfo, bool)> {
+    inspect_png_bounded(path, assume_untagged, MAX_SOURCE_BYTES).map(|(info, notes)| (info, notes.assumed))
+}
+
+fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Result<(SourceInfo, PngNotes)> {
     let mut data = Vec::new();
     File::open(path)?
         .take(limit + 1)
@@ -1370,6 +1381,8 @@ fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Re
         (None, false, false, false, false);
     let (mut indexed, mut palette_entries, mut transparency, mut physical) = (false, None, false, false);
     let (mut gamma, mut chromaticity, mut icc, mut background, mut timestamp) = (false, false, false, false, false);
+    let mut metadata = png_metadata::Ancillary::default();
+    let mut notes = PngNotes::default();
     while offset < data.len() {
         if data.len() - offset < 12 {
             return Err(invalid("Truncated PNG chunk"));
@@ -1382,6 +1395,9 @@ fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Re
             .ok_or_else(|| invalid("Invalid PNG chunk length"))?;
         let name = &data[offset + 4..offset + 8];
         let body = &data[offset + 8..offset + 8 + length];
+        if !png_metadata::valid_crc(&data[offset..chunk_end]) {
+            return Err(invalid("Invalid PNG chunk checksum"));
+        }
         match name {
             b"IHDR" if offset == 8 && dimensions.is_none() && body.len() == 13 => {
                 let width = u32::from_be_bytes(body[..4].try_into().unwrap());
@@ -1398,7 +1414,9 @@ fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Re
                     || height == 0
                     || !supported_depth
                     || !matches!(color, 0 | 2 | 3 | 4 | 6)
-                    || body[10..] != [0, 0, 0]
+                    || body[10..12] != [0, 0]
+                    || body[12] > 1
+                    || (indexed && body[12] != 0)
                 {
                     return Err(invalid(
                         "Only static supported sRGB PNG formats are accepted",
@@ -1412,6 +1430,10 @@ fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Re
                     matches!(color, 0 | 4),
                     source_depth,
                 ));
+            }
+            b"caBX" | b"eXIf" | b"sBIT" | b"oFFs" if dimensions.is_some() => {
+                metadata.accept(&data[offset..chunk_end], data[25], data[24], data_started, palette_entries.is_some())?;
+                if data_started { data_ended = true; }
             }
             b"sRGB"
                 if dimensions.is_some()
@@ -1429,9 +1451,13 @@ fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Re
                     && !gamma
                     && !data_started
                     && palette_entries.is_none()
-                    && body == 45455u32.to_be_bytes() =>
+                    && (body == 45455u32.to_be_bytes() || body == 45000u32.to_be_bytes()) =>
             {
                 gamma = true;
+                notes.gamma_045 = body == 45000u32.to_be_bytes();
+            }
+            b"gAMA" if body.len() == 4 && body != 45455u32.to_be_bytes() => {
+                return Err(invalid("Unsupported PNG gamma"));
             }
             b"iCCP" if dimensions.is_some() && !icc && !srgb && !data_started && palette_entries.is_none() => {
                 let end = body.iter().position(|b| *b == 0).filter(|end| (1..=79).contains(end))
@@ -1440,7 +1466,7 @@ fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Re
                 let mut profile = Vec::new();
                 flate2::read::ZlibDecoder::new(&body[end + 2..]).take(3145).read_to_end(&mut profile)
                     .map_err(|_| invalid("Invalid PNG color profile"))?;
-                if !crate::srgb_profile::is_windows_srgb(&profile) {
+                if !crate::srgb_profile::is_windows_srgb(&profile) && !png_metadata::compact_urgb(&profile, data[25], data[24]) {
                     return Err(invalid("Unsupported PNG color profile"));
                 }
                 icc = true;
@@ -1508,7 +1534,16 @@ fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Re
             {
                 data_started = true
             }
-            b"IEND" if data_started && !end && body.is_empty() && chunk_end == data.len() => {
+            b"IEND" if data_started && !end && body.is_empty() => {
+                if chunk_end != data.len() {
+                    if &data[chunk_end..] != png_metadata::IEND && !png_metadata::stale_image_tail(&data[chunk_end..]) {
+                        return Err(invalid("PNG contains trailing data after IEND"));
+                    }
+                    notes.trailing = true;
+                    end = true;
+                    data_ended = true;
+                    break;
+                }
                 data_ended = true;
                 end = true;
             }
@@ -1526,7 +1561,10 @@ fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Re
     let (width, height, depth, alpha_channel, gray, _) =
         dimensions.ok_or_else(|| invalid("PNG dimensions missing"))?;
     let has_alpha = alpha_channel || transparency;
-    let assumed = !srgb;
+    if notes.gamma_045 && (srgb || gray || indexed || chromaticity) {
+        return Err(invalid("Unsupported or conflicting PNG gamma metadata"));
+    }
+    notes.assumed = !srgb;
     Ok((
         SourceInfo {
             width,
@@ -1536,18 +1574,17 @@ fn inspect_png_bounded(path: &Path, assume_untagged: bool, limit: u64) -> io::Re
             depth,
             has_alpha,
             alpha_proven_opaque: !has_alpha,
-            colorspace: if gray { "sRGB-gray" } else { "sRGB" }.into(),
+            colorspace: if notes.gamma_045 { "RGB-gamma-0.45" } else if gray { "sRGB-gray" } else { "sRGB" }.into(),
             profiles: vec![],
-            source_srgb_proven: true,
+            source_srgb_proven: !notes.gamma_045,
         },
-        assumed,
+        notes,
     ))
 }
 
-// The inspector accepts only known sRGB color chunks. Normalize those chunks
-// in the encoder input so cjxl emits an enumerated sRGB color space. Gamma-only
-// sources require the user's sRGB assumption. The original remains unchanged
-// and is independently decoded for sample verification.
+// Normalize recognized sRGB chunks only in the encoder input. An explicit
+// 0.45 transfer is preserved and verified separately. The original remains
+// unchanged and is independently decoded for sample verification.
 fn normalize_png_color_chunks(source: &Path, limit: u64, assumed: bool) -> io::Result<Option<Vec<u8>>> {
     let mut data = Vec::new();
     File::open(source)?.take(limit + 1).read_to_end(&mut data)?;
@@ -1556,12 +1593,22 @@ fn normalize_png_color_chunks(source: &Path, limit: u64, assumed: bool) -> io::R
     }
     let mut offset = 8usize;
     let mut changed = false;
+    let mut kept_exif = false;
     while offset + 12 <= data.len() {
         let len = u32::from_be_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
         let end = offset.checked_add(12).and_then(|v| v.checked_add(len))
             .filter(|v| *v <= data.len()).ok_or_else(|| invalid("Invalid PNG chunk length"))?;
-        if matches!(&data[offset + 4..offset + 8], b"iCCP" | b"cHRM")
-            || (assumed && &data[offset + 4..offset + 8] == b"gAMA") {
+        if &data[offset..end] == png_metadata::IEND && end < data.len() {
+            if &data[end..] != png_metadata::IEND && !png_metadata::stale_image_tail(&data[end..]) { return Err(invalid("Invalid PNG tail")); }
+            data.truncate(end);
+            changed = true;
+            break;
+        }
+        let kind = &data[offset + 4..offset + 8];
+        // Inspection allowed only upright EXIF and at most one identical repeat.
+        let duplicate_exif = kind == b"eXIf" && std::mem::replace(&mut kept_exif, true);
+        if duplicate_exif || matches!(kind, b"iCCP" | b"cHRM" | b"caBX" | b"sBIT" | b"oFFs")
+            || (assumed && &data[offset + 4..offset + 8] == b"gAMA" && data[offset + 8..end - 4] == 45455u32.to_be_bytes()) {
             data.drain(offset..end);
             changed = true;
             continue;
@@ -1686,11 +1733,20 @@ pub(crate) fn png_properties(
     cancelled: &AtomicBool,
     assume_untagged: bool,
 ) -> io::Result<(crate::resource_estimate::ImageDimensions, bool)> {
+    png_batch_properties(source, expected, cancelled, assume_untagged).map(|(dimensions, notes)| (dimensions, notes.assumed))
+}
+
+pub(crate) fn png_batch_properties(
+    source: &Path,
+    expected: &SourceIdentity,
+    cancelled: &AtomicBool,
+    assume_untagged: bool,
+) -> io::Result<(crate::resource_estimate::ImageDimensions, PngNotes)> {
     let snapshot = SourceSnapshot::capture(source, cancelled)?;
     if snapshot.identity != *expected {
         return Err(invalid("Source changed since it was added to the batch"));
     }
-    let (info, assumed) = inspect_png(source, assume_untagged)?;
+    let (info, notes) = inspect_png_bounded(source, assume_untagged, MAX_SOURCE_BYTES)?;
     snapshot.assert_unchanged(cancelled)?;
     Ok((
         crate::resource_estimate::ImageDimensions {
@@ -1698,7 +1754,7 @@ pub(crate) fn png_properties(
             height: info.height.into(),
             frames: info.frames.into(),
         },
-        assumed,
+        notes,
     ))
 }
 
@@ -1848,12 +1904,7 @@ pub(crate) fn convert_png_with_budget(
     output_limit: Option<u64>,
     limits: crate::png_samples::Limits,
 ) -> io::Result<ConvertedStage> {
-    if !source.is_absolute()
-        || source
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_none_or(|s| !s.eq_ignore_ascii_case("png"))
-    {
+    if !source.is_absolute() || crate::image_signature::extension(source)? != "png" {
         return Err(invalid("Expected an absolute PNG source path"));
     }
     let deadline = Instant::now()
@@ -1863,7 +1914,7 @@ pub(crate) fn convert_png_with_budget(
     if expected.is_some_and(|identity| *identity != snapshot.identity) {
         return Err(invalid("Source changed since it was added to the batch"));
     }
-    let (info, assumed_srgb) = inspect_png_bounded(source, encoding.assumes_untagged_srgb(), limits.encoded as u64)?;
+    let (info, notes) = inspect_png_bounded(source, encoding.assumes_untagged_srgb(), limits.encoded as u64)?;
     let png_limit = limits.decoder_limit(&info)?;
     let output_depth = encoding.encoder().output_bit_depth.resolve(info.depth);
     #[cfg(windows)]
@@ -1872,7 +1923,7 @@ pub(crate) fn convert_png_with_budget(
     let stage = crate::batch_staging::create_jxl(destination_dir, journal_dir)?;
     let stage_path = stage.path().to_owned();
     let perform = || -> io::Result<VerifiedStage> {
-        let normalized = normalize_png_color_chunks(source, limits.encoded as u64, assumed_srgb)?;
+        let normalized = normalize_png_color_chunks(source, limits.encoded as u64, notes.assumed)?;
         if let Some(png) = normalized {
             #[cfg(windows)]
             {
@@ -2004,6 +2055,9 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         for (name, tagged, values, accepted) in [
             ("standard", true, vec![45455u32], true),
+            ("gamma045", false, vec![45000u32], true),
+            ("gamma045-conflict", true, vec![45000u32], false),
+            ("gamma045-duplicate", false, vec![45000u32, 45000], false),
             ("conflicting", true, vec![50000u32], false),
             ("duplicate", true, vec![45455u32, 45455], false),
             ("untagged", false, vec![45455u32], true),
@@ -2024,6 +2078,10 @@ mod tests {
             drop(writer);
             drop(file);
             assert_eq!(inspect_png(&path, true).is_ok(), accepted, "{name}");
+            if name == "gamma045" {
+                assert!(inspect_png(&path, false).is_err());
+                assert!(normalize_png_color_chunks(&path, 4096, true).unwrap().is_none());
+            }
             if name == "untagged" {
                 assert!(inspect_png(&path, false).is_err());
                 assert!(inspect_png(&path, true).unwrap().1);

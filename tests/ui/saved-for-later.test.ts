@@ -51,6 +51,22 @@ it('confirms forgetting an entry and clearly preserves image files', () => {
   expect(forget).toHaveBeenCalledWith(['saved-0']);
 });
 
+it('removes all saved entries across pages only after confirmation', () => {
+  const { root, model, forget } = setup(28);
+  const button = [...root.querySelectorAll<HTMLButtonElement>('.saved-flyout button')]
+    .find((item) => item.textContent?.trim() === 'Remove all from saved')!;
+  flushSync(() => button.click());
+  expect(root.textContent).toContain('all 28 entries');
+  expect(root.textContent).toContain('image files will not be deleted');
+  expect(forget).not.toHaveBeenCalled();
+  clickDialogButton(root, 'Cancel');
+  expect(forget).not.toHaveBeenCalled();
+  flushSync(() => button.click());
+  const ids = model.savedForLater.map((item) => item.id);
+  clickDialogButton(root, 'Remove all');
+  expect(forget).toHaveBeenCalledWith(ids);
+});
+
 it('paginates large saved lists, displays restore errors, and disables changes during a batch', () => {
   const { root, model } = setup(28);
   flushSync(() => { model.savedForLaterErrors = [{ path: 'C:\\pictures\\image-0.png', fileId: 'saved-0', message: 'The original is unavailable.' }]; });
@@ -62,32 +78,5 @@ it('paginates large saved lists, displays restore errors, and disables changes d
   flushSync(() => { model.running = true; });
   expect(root.querySelector<HTMLButtonElement>('[aria-label="Restore image-27.png to queue"]')!.disabled).toBe(true);
   expect([...root.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.textContent?.trim() === 'Restore all')!.disabled).toBe(true);
-});
-
-it('offers a retry when converted files could not be saved', () => {
-  const model = new AppController();
-  model.ready = true;
-  model.pendingSavedForLaterIds = ['not-yet-saved'];
-  const retry = vi.spyOn(model, 'retrySaveSucceededForLater').mockResolvedValue();
-  const root = render(SavedForLater, { model });
-  const button = root.querySelector<HTMLButtonElement>('[aria-label="Retry saving converted files for later"]')!;
-  expect(button).not.toBeNull();
-  flushSync(() => button.click());
-  expect(retry).toHaveBeenCalledOnce();
-  flushSync(() => { model.running = true; });
-  expect(button.disabled).toBe(true);
-});
-
-it('confirms before dismissing an unsaved retry without deleting files', () => {
-  const model = new AppController();
-  model.ready = true;
-  model.pendingSavedForLaterIds = ['not-yet-saved'];
-  const dismiss = vi.spyOn(model, 'dismissPendingSavedForLater');
-  const root = render(SavedForLater, { model });
-  flushSync(() => root.querySelector<HTMLButtonElement>('[aria-label="Dismiss saving reminder"]')!.click());
-  expect(root.textContent).toContain('No image files will be deleted');
-  expect(dismiss).not.toHaveBeenCalled();
-  clickDialogButton(root, 'Dismiss reminder');
-  expect(dismiss).toHaveBeenCalledOnce();
-  expect(model.pendingSavedForLaterIds).toEqual([]);
+  expect([...root.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.textContent?.trim() === 'Remove all from saved')!.disabled).toBe(true);
 });

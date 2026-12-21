@@ -151,6 +151,7 @@ fn mixed_gif_continues_after_unsupported_image_and_preserves_originals() {
         decoder: &decoder,
     };
     let mut v = serde_json::to_value(Settings::defaults("", 16)).unwrap();
+    v["compareNearLossless"] = json!(false);
     v["originalAction"] = json!("keep");
     v["protectedOriginalAction"] = json!("keep");
     let settings = Settings::parse(v).unwrap();

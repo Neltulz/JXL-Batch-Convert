@@ -22,6 +22,25 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   Reflect.deleteProperty(window, 'desktop');
 });
+
+it('shows the reason for a review status in the file information tooltip', () => {
+  const restorePopover = installPopoverStub();
+  try {
+    Object.defineProperty(window, 'desktop', { configurable: true, value: {
+      getThumbnail: vi.fn().mockResolvedValue(null), getFileDetails: vi.fn().mockResolvedValue({ metadata: {} }),
+      getPreviewDetails: vi.fn().mockResolvedValue({})
+    } });
+    const model = new AppController();
+    model.files = [{ id: 'one', name: 'photo.png', path: 'C:\\in\\photo.png', directory: 'C:\\in', extension: '.png', size: 1 }];
+    model.statuses = { one: 'needs-review' };
+    model.results = { one: { name: 'photo.png', status: 'needs-review', message: 'No completed conversion was recorded.' } };
+    const root = render(FileQueue, { model });
+    const info = root.querySelector<HTMLElement>('[aria-label="File information for photo.png"]')!;
+    flushSync(() => info.focus());
+    expect(document.getElementById('shared-no-lag-tooltip')?.textContent).toContain('No completed conversion was recorded.');
+    info.blur();
+  } finally { restorePopover(); }
+});
 it('renders a three-line card with a thumbnail and keeps selection/removal separate', async () => {
   const getThumbnail = vi
     .fn()

@@ -217,5 +217,5 @@
     overflow: hidden;
     white-space: nowrap;
   }
-  .hint { font-size: inherit; }
+  .hint { font-size: inherit; padding-inline: 10px; }
 </style>

@@ -141,7 +141,7 @@ fn decode(encoded: &[u8], cancel: &AtomicBool, sample_limit: usize) -> io::Resul
             | png::ColorType::Grayscale
             | png::ColorType::GrayscaleAlpha
     ) || !matches!(depth, png::BitDepth::Eight | png::BitDepth::Sixteen)
-        || interlaced
+        || (interlaced && reader.output_buffer_size() > MAX_SAMPLES)
     {
         return Err(invalid("Unsupported PNG sample format"));
     }

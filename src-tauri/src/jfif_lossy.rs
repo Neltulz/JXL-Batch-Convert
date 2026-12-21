@@ -17,7 +17,6 @@ use std::{
     time::{Duration, Instant},
 };
 const LIMIT: usize = 64 * 1024 * 1024;
-const MAX_LOSSY_PIXELS: u64 = 64 * 1024 * 1024;
 fn dimensions(source: &Path) -> io::Result<crate::resource_estimate::ImageDimensions> {
     let frame = crate::jpeg_metadata::inspect(std::fs::File::open(source)?)?;
     Ok(crate::resource_estimate::ImageDimensions {
@@ -26,11 +25,20 @@ fn dimensions(source: &Path) -> io::Result<crate::resource_estimate::ImageDimens
         frames: 1,
     })
 }
+fn color_conversion_stderr_is_safe(stderr: &str) -> bool {
+    // ImageMagick can warn about malformed XMP that is being discarded. Do
+    // not allow any color/profile warning, unknown warning, or truncated log.
+    stderr.len() < 16_000 && stderr.lines().all(|line| {
+        let line = line.trim();
+        line.is_empty() || line == "magick.exe: ParseError missing > @ warning/xml-tree.c/NewXMLTree/1817."
+    })
+}
 pub struct LossyJfifStage {
     stage: StagedOutput,
     verified: VerifiedStage,
     source: SourceSnapshot,
     ancillary_metadata: bool,
+    normalized_color: bool,
     pixel_lossless: bool,
     _source_pin: crate::source_identity::ReadPin,
     _stage_pin: crate::source_identity::ReadPin,
@@ -87,6 +95,7 @@ pub(crate) async fn execute(
     let checkpoint_failed = AtomicBool::new(false);
     let started = Instant::now();
     let mut ancillary_metadata = false;
+    let mut normalized_color = false;
     let result = async {
         if control.is_cancelled() || cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(
@@ -105,6 +114,25 @@ pub(crate) async fn execute(
                 "JFIF decoder missing",
             ));
         };
+        if comparison.is_some() {
+            // A lossless encoding after an ICC-to-sRGB transform is not
+            // necessarily lossless with respect to the original samples.
+            // Keep byte-exact JPEG comparison available, but don't advertise
+            // transformed pixels as a source-pixel-lossless candidate.
+            let reservation = JobResources {
+                memory_bytes: 192 * 1024 * 1024,
+                temporary_bytes: 0,
+                output_bytes: 0,
+            };
+            let _inspection = budget.reserve(reservation, cancel, |needed, active| {
+                probe_resources(job.destination.parent().unwrap_or_else(|| Path::new(".")), &job.journal_dir, needed, active, reserves)
+            })?;
+            let approved = reference_decoder.parent().ok_or_else(|| bad("Missing decoder directory"))?.join("sRGB.icc");
+            if crate::jpeg_icc::inspect_photo(&job.source, &approved)?.normalize_profile {
+                comparison = None;
+            }
+            snapshot.assert_unchanged(cancel)?;
+        }
         let directory = job
             .destination
             .parent()
@@ -204,6 +232,7 @@ pub(crate) async fn execute(
         if let Some(pixel) = comparison.filter(|c| c.won()) {
             let stage = pixel.activate(stage, &job.destination, cancel)?;
             ancillary_metadata = stage.ancillary_metadata;
+            normalized_color = stage.normalized_color;
             let plan = &pixel.plan;
             let mut update = |old: &Path, new: &Path| plan.checkpoint.revise_active_output(plan.id, old, new);
             let retry = plan.rename_new.then_some(crate::output_commit::RenameRetry {
@@ -215,6 +244,7 @@ pub(crate) async fn execute(
             return Ok(crate::mixed_batch::MixedReceipt::LossyJfif(Some(receipt)));
         }
         ancillary_metadata = stage.ancillary_metadata;
+        normalized_color = stage.normalized_color;
         if let Some(plan) = fallback.filter(|_| matches!(encoding.output_bit_depth, OutputBitDepth::Auto)
             && stage.verified.identity().size > stage.source.identity.size) {
             let destination = crate::mixed_output_plan::choose(
@@ -345,7 +375,7 @@ pub(crate) async fn execute(
             let destination = receipt.destination.clone();
             Outcome::Success {
                 value: crate::mixed_batch::MixedReceipt::LossyJfif(Some(receipt)),
-                record: json!({"name":name,"status":"success","outputPath":destination,"encoding":"lossy-jfif","distance":distance,"effort":effort,"outputBitDepth":match encoding.output_bit_depth { OutputBitDepth::Auto => json!("auto"), OutputBitDepth::Bits(bits) => json!(bits) },"sourceColor":"sRGB-assumed","originalAction":"kept","message":if ancillary_metadata { "Some JPEG metadata may not be preserved; original kept." } else { "Re-encoded JPEG pixels; original kept." }}),
+                record: json!({"name":name,"status":"success","outputPath":destination,"encoding":"lossy-jfif","distance":distance,"effort":effort,"outputBitDepth":match encoding.output_bit_depth { OutputBitDepth::Auto => json!("auto"), OutputBitDepth::Bits(bits) => json!(bits) },"sourceColor":if normalized_color { "ICC converted to sRGB" } else { "sRGB-assumed" },"originalAction":"kept","message":if normalized_color { "JPEG color profile converted to sRGB; metadata may not be preserved. Original kept." } else if ancillary_metadata { "Some JPEG metadata may not be preserved; original kept." } else { "Re-encoded JPEG pixels; original kept." }}),
             }
         }
         Ok(_) => Outcome::Fatal(io::Error::other("Unexpected JPEG conversion receipt")),
@@ -378,7 +408,7 @@ impl LossyJfifStage {
     pub(crate) fn pixel_lossless(&self) -> bool { self.pixel_lossless }
     pub(crate) fn has_ancillary_metadata(&self) -> bool { self.ancillary_metadata }
     pub(crate) async fn for_publication(self, cancel: &AtomicBool) -> io::Result<Self> {
-        let Self {stage, verified, source, ancillary_metadata, pixel_lossless, _source_pin, _stage_pin, } = self;
+        let Self {stage, verified, source, ancillary_metadata, normalized_color, pixel_lossless, _source_pin, _stage_pin, } = self;
         drop((_source_pin, _stage_pin));
         let (stage, verified, source) = crate::publication_phase::Detached::new(stage, verified, source).resume(cancel).await?;
         let _source_pin = source.pin_read_only(cancel)?;
@@ -387,7 +417,7 @@ impl LossyJfifStage {
             return Err(io::Error::other("JXL stage changed before it could be pinned"));
         }
         let _stage_pin = stage_snapshot.pin_read_only(cancel)?;
-        Ok(Self {stage, verified, source, ancillary_metadata, pixel_lossless, _source_pin, _stage_pin, })
+        Ok(Self {stage, verified, source, ancillary_metadata, normalized_color, pixel_lossless, _source_pin, _stage_pin, })
     }
 
     pub fn path(&self) -> &Path {
@@ -413,6 +443,7 @@ impl LossyJfifStage {
             verified,
             source,
             ancillary_metadata: _,
+            normalized_color: _,
             pixel_lossless: _,
             _source_pin,
             _stage_pin,
@@ -559,7 +590,7 @@ fn convert_inner(
     let source_pin = snapshot.pin_read_only(cancel)?;
     let frame = dimensions(source)?;
     let pixels = frame.width * frame.height;
-    if pixels > MAX_LOSSY_PIXELS {
+    if pixels > crate::jpeg_icc::MAX_LOSSY_PIXELS {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "JPEG dimensions exceed the re-encoding limit",
@@ -588,6 +619,10 @@ fn convert_inner(
         )
     })?;
     let info = &photo.frame;
+    if pixel_lossless && photo.normalize_profile {
+        return Err(io::Error::new(io::ErrorKind::Unsupported,
+            "Pixel lossless comparison is unavailable after JPEG color-profile conversion"));
+    }
     if u64::from(info.width) != frame.width || u64::from(info.height) != frame.height {
         return Err(bad("JPEG dimensions changed during inspection"));
     }
@@ -598,6 +633,9 @@ fn convert_inner(
         digest: pixel_lossless.then(sha2::Sha256::new),
     };
     let mut reference_args: Vec<std::ffi::OsString> = vec![
+            // A malformed or incompatible embedded ICC can otherwise emit a
+            // warning while ImageMagick exits successfully with unconverted pixels.
+            "-regard-warnings".into(),
             "-limit".into(),
             "thread".into(),
             "1".into(),
@@ -618,6 +656,9 @@ fn convert_inner(
     if photo.normalize_profile {
         reference_args.push("-profile".into());
         reference_args.push(approved_srgb.as_os_str().into());
+        // The pixels have been oriented and color-managed. Do not copy the
+        // old orientation or profile into the normalized intermediate.
+        reference_args.push("-strip".into());
     }
     reference_args.extend([
             "-colorspace".into(),
@@ -627,7 +668,7 @@ fn convert_inner(
     ]);
     let mut rgb_args = reference_args.clone();
     rgb_args.push("RGB:-".into());
-    crate::stage_process::run_to_sink_limited_with_input(
+    let reference_stderr = crate::stage_process::run_to_sink_limited_with_input(
         reference_decoder,
         &rgb_args,
         &mut rgb,
@@ -638,6 +679,9 @@ fn convert_inner(
         std::process::Stdio::from(std::fs::File::open(source)?),
     )
     .map_err(io::Error::other)?;
+    if photo.normalize_profile && !color_conversion_stderr_is_safe(&reference_stderr) {
+        return Err(bad("JPEG color profile could not be converted reliably"));
+    }
     let reference_digest = rgb.finish(samples)?;
     snapshot.assert_unchanged(cancel)?;
     let stage = crate::batch_staging::create_jxl(destination_dir, journal)?;
@@ -645,9 +689,13 @@ fn convert_inner(
     if photo.normalize_profile {
         let mut png_args = reference_args;
         png_args.push("PNG:-".into());
-        let png = crate::process_runner::run_png_verification_binary_with_input(
-            reference_decoder, &png_args, cancel, remaining(deadline)?, LIMIT, Some(std::fs::File::open(source)?),
+        let (png, stderr) = crate::process_runner::run_raster_binary_limited(
+            reference_decoder, &png_args, cancel, remaining(deadline)?, LIMIT,
+            estimate.memory_bytes as usize, Some(std::fs::File::open(source)?),
         ).map_err(io::Error::other)?;
+        if !color_conversion_stderr_is_safe(&stderr) {
+            return Err(bad("JPEG color profile could not be converted reliably"));
+        }
         let args = encoder_arguments(Path::new("-"), Path::new("-"), encoding, 1, false)
             .into_iter().map(Into::into).collect::<Vec<_>>();
         crate::stage_process::encode_from_png(tools.encoder, &args, &png, &stage,
@@ -680,10 +728,16 @@ fn convert_inner(
     if report.stdout.len() >= 64000 || report.stderr.len() >= 16000 {
         return Err(bad("Inspector output truncated"));
     }
+    let normalized_orientation = if photo.normalize_profile { 1 } else { info.orientation };
+    let (normalized_width, normalized_height) = if photo.normalize_profile && info.orientation >= 5 {
+        (info.height, info.width)
+    } else {
+        (info.width, info.height)
+    };
     let declared = SourceInfo {
-        width: info.width.into(),
-        height: info.height.into(),
-        orientation: info.orientation,
+        width: normalized_width.into(),
+        height: normalized_height.into(),
+        orientation: normalized_orientation,
         frames: 1,
         depth: 8,
         has_alpha: false,
@@ -733,14 +787,14 @@ fn convert_inner(
     if !metadata.verified
         || !crate::verification::verify_exact_orientation(
             &report,
-            info.orientation,
+            normalized_orientation,
         )
     {
         return Err(bad(
             "JPEG output metadata or orientation verification failed",
         ));
     }
-    if let Some(exif) = photo.exif.as_ref() {
+    if let Some(exif) = photo.exif.as_ref().filter(|_| !photo.normalize_profile) {
         let extracted = crate::process_runner::run_tool_binary(
             tools.decoder,
             &[
@@ -801,6 +855,7 @@ fn convert_inner(
         verified,
         source: snapshot,
         ancillary_metadata: photo.ancillary_metadata,
+        normalized_color: photo.normalize_profile,
         pixel_lossless,
         _source_pin: source_pin,
         _stage_pin: stage_pin,
@@ -810,6 +865,22 @@ fn convert_inner(
 mod tests {
     use super::*;
     use std::fs;
+    #[test]
+    fn discarded_xmp_warning_never_masks_color_diagnostics() {
+        let xml = "magick.exe: ParseError missing > @ warning/xml-tree.c/NewXMLTree/1817.";
+        let cms = "magick.exe: unable to transform colorspace `-', Unsupported device class '0x6e6f7065' (#8) @ warning/profile.c/CMSExceptionHandler/644.";
+        assert!(color_conversion_stderr_is_safe(""));
+        assert!(color_conversion_stderr_is_safe(&format!("{xml}\r\n{xml}\r\n")));
+        for diagnostic in [
+            format!("{xml}\r\n{cms}"),
+            format!("{cms}\n{xml}"),
+            format!("{xml} {cms}"),
+            format!("{xml}\nunknown warning"),
+            format!("{xml:16000}"),
+        ] {
+            assert!(!color_conversion_stderr_is_safe(&diagnostic));
+        }
+    }
     #[cfg(windows)]
     #[test]
     #[ignore = "requires an explicitly selected JPEG source"]
@@ -836,7 +907,8 @@ mod tests {
                 encoder: &bin.join("cjxl.exe"), decoder: &bin.join("djxl.exe"), inspector: &bin.join("jxlinfo.exe"),
             }, &bin.join("imagemagick/magick.exe"), true, &lossless, &ResourceBudget::default(),
                 ResourceReserves::new(64, 128).unwrap(), Duration::from_secs(120), &cancel, &id, true);
-            assert!(result.is_ok(), "lossless comparison failed: {:?}", result.err());
+            assert!(matches!(result, Err(ref error) if error.kind() == io::ErrorKind::Unsupported),
+                "normalized colors must not be reported as source-pixel lossless");
         }
     }
     #[cfg(windows)]
@@ -1282,6 +1354,66 @@ mod tests {
         assert_eq!(fs::read(&source).unwrap(), malformed);
         fs::remove_dir_all(root).unwrap();
     }
+    #[cfg(windows)]
+    #[test]
+    fn successful_decoder_exit_with_icc_warning_cannot_publish_unconverted_pixels() {
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("bin");
+        let magick = bin.join("imagemagick/magick.exe");
+        let profile = bin.join("imagemagick/sRGB.icc");
+        let root = std::env::temp_dir().join(format!("jfif-icc-warning-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("bad-class.jpg");
+        let cancel = AtomicBool::new(false);
+        let timeout = Duration::from_secs(30);
+        crate::process_runner::run_tool(
+            &magick,
+            &[
+                "-size".into(), "13x7".into(), "gradient:red-blue".into(),
+                "-profile".into(), profile.as_os_str().into(), source.as_os_str().into(),
+            ],
+            &cancel,
+            timeout,
+        ).unwrap();
+        let mut bytes = fs::read(&source).unwrap();
+        let app2 = bytes.windows(12).position(|v| v == b"ICC_PROFILE\0").unwrap();
+        // Preserve the APP2 framing, RGB space, tag table and length. Only the
+        // device class is invalid, so the CMS must reject the transformation.
+        let class = app2 + 14 + 12;
+        bytes[class..class + 4].copy_from_slice(b"nope");
+        fs::write(&source, &bytes).unwrap();
+        let snapshot = SourceSnapshot::capture(&source, &cancel).unwrap();
+        assert!(crate::jpeg_icc::inspect_photo(&source, &profile).unwrap().normalize_profile);
+
+        // The bundled decoder produces a full frame and exits successfully,
+        // even with -regard-warnings. Its diagnostics are the only failure signal.
+        let (pixels, stderr) = crate::process_runner::run_raster_binary_limited(
+            &magick,
+            &[
+                "-regard-warnings".into(), "JPEG:-".into(), "-auto-orient".into(),
+                "-profile".into(), profile.as_os_str().into(), "-strip".into(),
+                "-colorspace".into(), "sRGB".into(), "-depth".into(), "8".into(), "RGB:-".into(),
+            ],
+            &cancel, timeout, 13 * 7 * 3, 768 * 1024 * 1024, Some(fs::File::open(&source).unwrap()),
+        ).unwrap();
+        assert_eq!(pixels.len(), 13 * 7 * 3);
+        assert!(stderr.contains("Unsupported device class"), "{stderr}");
+        let result = convert(
+            &source, &root, &root.join("journal"),
+            Tools {
+                encoder: &bin.join("cjxl.exe"), decoder: &bin.join("djxl.exe"),
+                inspector: &bin.join("jxlinfo.exe"),
+            },
+            &magick, true, 1.0, 4, &ResourceBudget::default(),
+            ResourceReserves::new(64, 128).unwrap(), timeout, &cancel, &snapshot.identity,
+        );
+        let error = result.err().expect("unconverted RGB samples must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "JPEG color profile could not be converted reliably");
+        snapshot.assert_unchanged(&cancel).unwrap();
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn real_exif_orientation_and_srgb_icc_are_verified_with_original_retained() {
         let bin = Path::new(env!("CARGO_MANIFEST_DIR"))

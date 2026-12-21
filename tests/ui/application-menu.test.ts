@@ -4,7 +4,31 @@ import ApplicationMenu from '../../src/renderer/src/components/ApplicationMenu.s
 import { AppController } from '../../src/renderer/src/lib/controller.svelte';
 import { cleanup, render } from './helpers';
 
-afterEach(cleanup);
+afterEach(async () => { await cleanup(); Reflect.deleteProperty(window, 'desktop'); });
+
+it('opens only the selected support destination from Help and About', () => {
+  const openHelpLink = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(window, 'desktop', { configurable: true, value: { openHelpLink } });
+  const model = new AppController();
+  const root = render(ApplicationMenu, { model });
+  const button = (label: string) => [...root.querySelectorAll<HTMLButtonElement>('button')].find((entry) => entry.textContent?.trim() === label)!;
+  for (const [label, destination] of [
+    ['Check for updates…', 'releases'],
+    ['Report a problem or suggest an improvement…', 'issues'],
+    ['Project website…', 'project']
+  ] as const) {
+    flushSync(() => button('Help').click());
+    flushSync(() => button(label).click());
+    expect(openHelpLink).toHaveBeenLastCalledWith(destination);
+  }
+  flushSync(() => button('Help').click());
+  flushSync(() => button('About JXL Batch Convert…').click());
+  expect(root.querySelector('dialog')).not.toBeNull();
+  openHelpLink.mockClear();
+  flushSync(() => button('Project website').click());
+  expect(openHelpLink).toHaveBeenCalledOnce();
+  expect(openHelpLink).toHaveBeenLastCalledWith('project');
+});
 
 it('groups advanced file actions in an icon-labelled submenu and invokes them', () => {
   const model = new AppController();

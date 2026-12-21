@@ -192,6 +192,7 @@ mod jxr_sdr_conversion;
 mod jxr_verification;
 #[allow(dead_code)]
 mod mixed_batch;
+mod image_signature;
 #[allow(dead_code)]
 mod mixed_service;
 #[allow(dead_code)]
@@ -339,6 +340,7 @@ mod settings;
 #[allow(dead_code)]
 mod settings_commands;
 mod settings_open_commands;
+mod help_commands;
 mod history_visibility;
 mod settings_import_commands;
 #[allow(dead_code)]
@@ -501,6 +503,7 @@ pub fn run() {
         recovery_inspection::inspect_recovery_entry,
         settings_open_commands::open_settings,
         settings_open_commands::open_user_data,
+        help_commands::open_help_link,
         settings_commands::bootstrap,
         settings_commands::save_settings,
         settings_import_commands::import_settings,
@@ -530,6 +533,7 @@ pub fn run() {
         recovery_inspection::inspect_recovery_entry,
         settings_open_commands::open_settings,
         settings_open_commands::open_user_data,
+        help_commands::open_help_link,
         settings_commands::bootstrap,
         settings_commands::save_settings,
         settings_import_commands::import_settings,
@@ -613,6 +617,7 @@ pub fn run() {
         recovery_inspection::inspect_recovery_entry,
         settings_open_commands::open_settings,
         settings_open_commands::open_user_data,
+        help_commands::open_help_link,
         settings_commands::bootstrap,
         settings_commands::save_settings,
         settings_import_commands::import_settings,
@@ -645,6 +650,7 @@ pub fn run() {
         recovery_inspection::inspect_recovery_entry,
         settings_open_commands::open_settings,
         settings_open_commands::open_user_data,
+        help_commands::open_help_link,
         settings_commands::bootstrap,
         settings_commands::save_settings,
         settings_import_commands::import_settings,

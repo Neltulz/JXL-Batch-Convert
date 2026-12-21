@@ -7,12 +7,12 @@ use crate::{
 };
 use serde::Deserialize;
 use std::{
-    io::{self, Cursor},
+    io::{self, Cursor, Read, Seek, SeekFrom},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
-const MAX_PIXELS: usize = 16 * 1024 * 1024;
+const MAX_PIXELS: usize = 128 * 1024 * 1024;
 pub(crate) const MAX_PROFILE: usize = 1024 * 1024;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +21,7 @@ struct Metadata {
     height: u32,
     depth: u8,
     alpha: bool,
+    ycbcr: bool,
     profile_bytes: usize,
     ancillary: bool,
 }
@@ -29,6 +30,7 @@ pub struct Reference {
     pub height: u32,
     pub depth: u8,
     pub alpha: bool,
+    pub ycbcr: bool,
     pub icc: Option<Vec<u8>>,
     pub ancillary: bool,
     pixels: Vec<u8>,
@@ -37,6 +39,31 @@ pub struct Reference {
 }
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// Conservative preflight used only to decide whether source-exact pixel
+/// lossless comparison is meaningful. Conversion performs full validation.
+pub(crate) fn needs_color_normalization(source: &Path) -> io::Result<bool> {
+    let mut file = std::fs::File::open(source)?;
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header)?;
+    let le = match &header[..4] { b"II\x2a\0" => true, b"MM\0\x2a" => false, _ => return Err(invalid("Invalid TIFF header")) };
+    let u16v = |b: [u8; 2]| if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) };
+    let u32v = |b: [u8; 4]| if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) };
+    file.seek(SeekFrom::Start(u32v(header[4..8].try_into().unwrap()) as u64))?;
+    let mut count = [0u8; 2]; file.read_exact(&mut count)?;
+    let count = u16v(count);
+    if count > 256 { return Err(invalid("Invalid TIFF directory")); }
+    let (mut ycbcr, mut icc) = (false, false);
+    for _ in 0..count {
+        let mut entry = [0u8; 12]; file.read_exact(&mut entry)?;
+        match u16v(entry[..2].try_into().unwrap()) {
+            262 if u16v(entry[2..4].try_into().unwrap()) == 3 && u32v(entry[4..8].try_into().unwrap()) == 1 => ycbcr = u16v(entry[8..10].try_into().unwrap()) == 6,
+            34675 => icc = true,
+            _ => (),
+        }
+    }
+    Ok(ycbcr && icc)
 }
 
 fn validate_rgb_icc(profile: &[u8]) -> io::Result<()> {
@@ -123,7 +150,8 @@ pub fn read(
                 io::ErrorKind::Unsupported,
                 "TIFF layout, alpha or metadata needs review",
             ),
-            "TIFF without an ICC profile requires the sRGB assumption" => {
+            "TIFF without an ICC profile requires the sRGB assumption"
+            | "JPEG-compressed TIFF conversion is not yet supported" => {
                 io::Error::new(io::ErrorKind::Unsupported, stderr.trim())
             }
             _ => io::Error::other(crate::process_runner::ToolError::Failed {
@@ -146,6 +174,7 @@ pub fn read(
         || meta.width > 8192
         || meta.height > 8192
         || !matches!(meta.depth, 8 | 16)
+        || (meta.ycbcr && (meta.alpha || meta.depth != 8))
         || meta.profile_bytes > MAX_PROFILE
         || (!assume_srgb && meta.profile_bytes == 0)
         || sample_bytes.and_then(|size| size.checked_add(meta.profile_bytes)) != Some(pixels.len())
@@ -166,6 +195,7 @@ pub fn read(
         height: meta.height,
         depth: meta.depth,
         alpha: meta.alpha,
+        ycbcr: meta.ycbcr,
         icc,
         ancillary: meta.ancillary,
         pixels,
@@ -184,7 +214,7 @@ impl Reference {
     /// PNG must come from an independent bounded JXL decoder; exact mode checks
     /// all samples, lossy mode checks geometry, precision, color and exact alpha.
     pub fn verify_png(&self, data: &[u8], lossless: bool, cancel: &AtomicBool) -> io::Result<()> {
-        if data.len() > 20 * 1024 * 1024 || cancel.load(Ordering::Relaxed) {
+        if data.len() > 160 * 1024 * 1024 || cancel.load(Ordering::Relaxed) {
             return Err(invalid("Invalid TIFF verification input"));
         }
         let mut decoder = png::Decoder::new(Cursor::new(data));

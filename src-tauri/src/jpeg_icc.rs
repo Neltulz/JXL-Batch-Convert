@@ -8,6 +8,9 @@ use std::{
 };
 const MAX_JPEG: u64 = 64 * 1024 * 1024;
 const MAX_PROFILE: usize = 4 * 1024 * 1024;
+// Shared by JPEG re-encoding admission and ICC profile extraction. Both
+// account for 64 bytes per pixel plus fixed overhead in the job reservation.
+pub(crate) const MAX_LOSSY_PIXELS: u64 = 80 * 1024 * 1024;
 fn invalid() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -168,7 +171,24 @@ fn assemble_bytes(bytes: &[u8]) -> io::Result<Option<RgbProfile>> {
     }
     Ok(Some(validate(profile)?))
 }
-/// Validate and remove only recognized APP1/APP2 before parsing the original
+// Only recognize one complete APP11 superbox with a C2PA description and
+// one contained manifest. Framing is not evidence of authenticity. Signed
+// provenance belongs to the original, never to the re-encoded pixels.
+fn single_c2pa_box(data: &[u8]) -> bool {
+    const DESCRIPTION: &[u8] = b"\0\0\0\x1ejumdc2pa\0\x11\0\x10\x80\0\0\xaa\0\x38\x9b\x71\x03c2pa\0";
+    data.len() >= 79
+        && data.starts_with(b"JP")
+        && matches!(&data[4..8], [0, 0, 0, 0] | [0, 0, 0, 1])
+        && data[8..12] == ((data.len() - 8) as u32).to_be_bytes()
+        && &data[12..16] == b"jumb"
+        && &data[16..46] == DESCRIPTION
+        && data[46..50] == ((data.len() - 46) as u32).to_be_bytes()
+        && &data[50..54] == b"jumb"
+        && &data[58..78] == b"jumdc2ma\0\x11\0\x10\x80\0\0\xaa\0\x38\x9b\x71"
+        && (25..=data.len() - 54).contains(&(u32::from_be_bytes(data[54..58].try_into().unwrap()) as usize))
+}
+
+/// Validate and remove only recognized metadata before parsing the original
 /// JPEG frame. Unexpected metadata remains visible to the strict JPEG parser.
 pub struct PhotoEvidence {
     pub frame: crate::jpeg_inspection::JpegEvidence,
@@ -200,11 +220,14 @@ pub fn inspect_photo(path: &Path, approved_srgb: &Path) -> io::Result<PhotoEvide
         if profile.bytes() != validate(approved)?.bytes()
             && !known_windows_profile && !normalize_profile
         {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Unsupported JPEG color profile"));
+            // Normalize other valid RGB profiles through the color-managed
+            // independent decoder, retaining the source as protected metadata.
+            normalize_profile = true;
         }
     }
     let mut exif = None;
     let mut ancillary_metadata = false;
+    let (mut ducky, mut c2pa) = (false, false);
     let mut jfif = false;
     let mut adobe_ycbcr = false;
     let mut unmarked_ycbcr = false;
@@ -264,6 +287,20 @@ pub fn inspect_photo(path: &Path, approved_srgb: &Path) -> io::Result<PhotoEvide
                 }
             }
             0xed if data.starts_with(b"Photoshop 3.0\0") => { ancillary_metadata = true; }
+            // Photoshop Save for Web quality only, followed by the terminator.
+            0xec if !ducky && data.len() == 15 && data.starts_with(b"Ducky\0\x01\0\x04\0\0\0")
+                && data[12] <= 100 && data[13..] == [0, 0] => {
+                ducky = true;
+                ancillary_metadata = true;
+            }
+            0xeb if !c2pa && single_c2pa_box(data) => {
+                c2pa = true;
+                ancillary_metadata = true;
+            }
+            // Comments are ancillary; retain the original under the metadata
+            // protection policy instead of feeding the comment to the strict
+            // frame inspector or claiming that it survived conversion.
+            0xfe => { ancillary_metadata = true; }
             0xee if data.len() == 12 && data.starts_with(b"Adobe") && data[11] == 1 && !adobe_ycbcr => { adobe_ycbcr = true; }
             0xe0 if data.starts_with(b"JFIF\0") => { jfif = true; cleaned.extend_from_slice(&bytes[start..end]); }
             _ => cleaned.extend_from_slice(&bytes[start..end]),
@@ -284,9 +321,6 @@ pub fn inspect_photo(path: &Path, approved_srgb: &Path) -> io::Result<PhotoEvide
     let mut frame = crate::jpeg_inspection::inspect_lossy_bytes(&cleaned)?;
     if let Some(value) = exif.as_ref() {
         frame.orientation = value.orientation;
-    }
-    if normalize_profile && exif.is_some() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "JPEG profile conversion with EXIF needs review"));
     }
     ancillary_metadata |= normalize_profile;
     Ok(PhotoEvidence { frame, exif, icc, ancillary_metadata, windows_srgb, normalize_profile })
@@ -341,7 +375,7 @@ pub fn verify_jxl_profile(
 }
 
 fn profile_cache_limits(pixels: u64) -> io::Result<(u64, u64)> {
-    if pixels == 0 || pixels > 64 * 1024 * 1024 {
+    if pixels == 0 || pixels > MAX_LOSSY_PIXELS {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid JPEG pixel count"));
     }
     let pixel_cache = pixels.checked_mul(32).ok_or_else(invalid)?;
@@ -410,14 +444,59 @@ mod tests {
     }
     #[test]
     fn profile_cache_limits_scale_within_jpeg_memory_reservation() {
-        for pixels in [1, 4096 * 4096, 64 * 1024 * 1024] {
+        for pixels in [1, 4096 * 4096, MAX_LOSSY_PIXELS] {
             let (memory, map) = profile_cache_limits(pixels).unwrap();
             assert!(memory >= pixels * 32);
             assert!(memory + map <= (768 * 1024 * 1024u64).max(pixels * 64 + 384 * 1024 * 1024));
         }
         assert!(profile_cache_limits(0).is_err());
-        assert!(profile_cache_limits(64 * 1024 * 1024 + 1).is_err());
+        assert!(profile_cache_limits(MAX_LOSSY_PIXELS + 1).is_err());
     }
+    #[test]
+    fn bounded_quality_and_provenance_markers_require_protected_originals() {
+        let root = std::env::temp_dir().join(format!("jpeg-ancillary-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("source.jpg");
+        let check = |marker: u8, data: &[u8], duplicate: bool| {
+            let mut bytes = vec![0xff, 0xd8];
+            let mut segment = |kind: u8, payload: &[u8]| {
+                bytes.extend([0xff, kind]);
+                bytes.extend(((payload.len() + 2) as u16).to_be_bytes());
+                bytes.extend(payload);
+            };
+            segment(marker, data);
+            if duplicate { segment(marker, data); }
+            segment(0xdb, &[0; 65]);
+            segment(0xc4, &[0; 17]);
+            segment(0xc0, &[8, 0, 2, 0, 3, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
+            segment(0xda, &[3, 1, 0, 2, 0, 3, 0, 0, 63, 0]);
+            bytes.extend([0x31, 0xff, 0xd9]);
+            std::fs::write(&path, &bytes).unwrap();
+            let result = inspect_photo(&path, &root.join("unused.icc"));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            result
+        };
+        let mut quality = *b"Ducky\0\x01\0\x04\0\0\0P\0\0";
+        let mut provenance = [
+            b"JP\xf7\0\0\0\0\0\0\0\0\x47jumb".as_slice(),
+            b"\0\0\0\x1ejumdc2pa\0\x11\0\x10\x80\0\0\xaa\0\x38\x9b\x71\x03c2pa\0",
+            b"\0\0\0\x21jumb\0\0\0\x19jumdc2ma\0\x11\0\x10\x80\0\0\xaa\0\x38\x9b\x71\0",
+        ].concat();
+        for (marker, body) in [(0xec, quality.as_slice()), (0xeb, provenance.as_slice())] {
+            assert!(check(marker, body, false).unwrap().ancillary_metadata);
+            assert!(check(marker, body, true).is_err());
+            assert!(check(marker, &body[..body.len() - 1], false).is_err());
+        }
+        quality[12] = 101;
+        assert!(check(0xec, &quality, false).is_err());
+        for offset in [7, 11, 20, 49, 57, 62] {
+            provenance[offset] ^= 0x80;
+            assert!(check(0xeb, &provenance, false).is_err());
+            provenance[offset] ^= 0x80;
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn accepts_conventional_unmarked_jpeg_but_rejects_ambiguous_components() {
         let root = std::env::temp_dir().join(format!("jpeg-no-jfif-{}", uuid::Uuid::new_v4()));
@@ -430,6 +509,7 @@ mod tests {
             out.extend(data);
         };
         segment(&mut bytes, 0xdb, &[0; 65]);
+        segment(&mut bytes, 0xfe, b"source comment");
         segment(&mut bytes, 0xc4, &[0; 17]);
         segment(&mut bytes, 0xc0, &[8, 0, 2, 0, 3, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
         segment(&mut bytes, 0xda, &[3, 1, 0, 2, 0, 3, 0, 0, 63, 0]);
@@ -438,6 +518,7 @@ mod tests {
         let evidence = inspect_photo(&path, &root.join("unused.icc")).unwrap();
         assert_eq!((evidence.frame.width, evidence.frame.height), (3, 2));
         assert!(evidence.icc.is_none());
+        assert!(evidence.ancillary_metadata);
         let sof = bytes.windows(2).position(|v| v == [0xff, 0xc0]).unwrap();
         bytes[sof + 10] = b'R';
         std::fs::write(&path, &bytes).unwrap();
@@ -492,7 +573,7 @@ mod tests {
         changed[icc + 14 + 100] ^= 1;
         let other = root.join("other-profile.jpg");
         fs::write(&other, &changed).unwrap();
-        assert!(inspect_photo(&other, &profile).is_err());
+        assert!(inspect_photo(&other, &profile).unwrap().normalize_profile);
         assert_eq!(expected.bytes(), fs::read(&profile).unwrap());
         crate::process_runner::run_tool(
             &cjxl,
