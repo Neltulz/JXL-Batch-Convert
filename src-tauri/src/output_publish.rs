@@ -141,7 +141,7 @@ mod windows {
     use windows_sys::Win32::Storage::FileSystem::{
         FileRenameInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW,
         SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
         FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
@@ -215,10 +215,9 @@ mod windows {
         if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
-            || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        {
-            return Err(invalid("Directory is not a non-reparse directory"));
+        crate::windows_cloud::validate(&file, info.dwFileAttributes)?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(invalid("Expected a directory"));
         }
         if normalized(&final_path(&file)?)? != normalized(path)? {
             return Err(invalid("Directory identity or path is ambiguous"));

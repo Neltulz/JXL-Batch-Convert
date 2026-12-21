@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-forget-saved-for-later"
+description = "Enables the forget_saved_for_later command without any pre-configured scope."
+commands.allow = ["forget_saved_for_later"]
+
+[[permission]]
+identifier = "deny-forget-saved-for-later"
+description = "Denies the forget_saved_for_later command without any pre-configured scope."
+commands.deny = ["forget_saved_for_later"]

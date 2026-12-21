@@ -148,6 +148,19 @@ pub(crate) fn run_to_sink_limited<W: Write>(
     timeout: Duration,
     memory_limit: usize,
 ) -> Result<String, ToolError> {
+    run_to_sink_limited_with_input(executable, args, sink, maximum, cancel, timeout, memory_limit, Stdio::null())
+}
+
+pub(crate) fn run_to_sink_limited_with_input<W: Write>(
+    executable: &Path,
+    args: &[OsString],
+    sink: &mut W,
+    maximum: u64,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    memory_limit: usize,
+    input: Stdio,
+) -> Result<String, ToolError> {
     if memory_limit == 0 {
         return Err(ToolError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -162,7 +175,7 @@ pub(crate) fn run_to_sink_limited<W: Write>(
         cancel,
         timeout,
         Some(memory_limit),
-        Stdio::null(),
+        input,
     )
 }
 

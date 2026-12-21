@@ -51,5 +51,18 @@ it('moves the queue above settings, then collapses both sidebars into revealable
   });
   expect(root.querySelector('[data-layout="wide"]')).not.toBeNull();
   expect(root.querySelector('dialog')).toBeNull();
-  expect(root.querySelectorAll('[role="separator"]')).toHaveLength(2);
+  expect(root.querySelectorAll('[aria-label="Resize files to convert"], [aria-label="Resize conversion log"]')).toHaveLength(2);
+});
+it('keeps settings and encoding tabs outside their scrolling content panels', () => {
+  const model = new AppController();
+  model.ready = true;
+  const root = render(ConverterWorkspace, { model });
+  const mainTabs = root.querySelector('[role="tablist"][aria-label="Settings"]')!;
+  const encodingTabs = root.querySelector('[role="tablist"][aria-label="Encoding settings"]')!;
+  const encodingContent = root.querySelector('#encoding-settings-quality-panel')!;
+  expect(mainTabs.closest('.settings-panel-scroll')).toBeNull();
+  expect(encodingTabs.closest('[role="tabpanel"][id^="encoding-settings-"]')).toBeNull();
+  expect(encodingContent.contains(encodingTabs)).toBe(false);
+  expect(root.querySelector('#main-settings-output-panel .settings-page-scroll')).not.toBeNull();
+  expect(root.querySelector('#main-settings-recovery-panel .recovery-scroll')).not.toBeNull();
 });

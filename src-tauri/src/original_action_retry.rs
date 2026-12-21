@@ -1,7 +1,8 @@
 //! Original action retry. Only session receipts or authenticated failures can enter.
 //! Failed attempts retain the original policy; every attempt obtains fresh pins.
 use crate::{
-    original_move_coordinator::{MoveNotice, MoveRuntime},
+    original_move_coordinator::{wait_for_access, MoveNotice, MoveRuntime},
+    original_move_transaction::LockWait,
     original_protection_evidence::AutomaticReceipt,
     original_review_receipts::ReviewReceipt,
     output_commit::CommitReceipt,
@@ -80,7 +81,7 @@ pub struct RetryReview {
 mod tests;
 impl RetryReview {
     pub fn unavailable(id: &str) -> Self {
-        let message = "Saved original action could not be verified. Inspect recovery records. No action is available.";
+        let message = "Saved original action could not be verified. Check the original and output folders; retry is unavailable.";
         Self {
             id: id.into(),
             publication_id: None,
@@ -108,19 +109,37 @@ impl RetryEntry {
             .source_path()
             .parent()
             .ok_or_else(|| io::Error::other("Source folder unavailable"))?;
-        crate::original_eligibility::assess_protected_move(
-            receipt,
-            parent,
-            self.keep_if_not_smaller && !matches!(self.intent, RetryIntent::Move { .. }),
-            cancel,
-        )?
+        use crate::original_eligibility::{assess_protected_move, assess_strict_retry};
+        match &self.intent {
+            RetryIntent::Move { destination, .. } => {
+                assess_protected_move(receipt, destination, false, cancel)
+            }
+            RetryIntent::Delete | RetryIntent::Recycle { .. } => {
+                assess_strict_retry(receipt, parent, self.keep_if_not_smaller, cancel)
+            }
+        }?
         .ok_or_else(|| io::Error::other("Original retained by size policy"))
     }
+    // Authorization and catalog restoration run on a blocking worker before the move runtime.
+    fn pin_for_retry(&self, cancel: &AtomicBool) -> io::Result<crate::original_eligibility::Eligibility> {
+        if matches!(self.intent, RetryIntent::Move { .. }) {
+            return LockWait::default().retry(cancel, || self.pin_files(cancel));
+        }
+        self.pin_files(cancel)
+    }
     pub fn check_files(&self, cancel: &AtomicBool) -> io::Result<()> {
-        self.pin_files(cancel).map(drop)
+        self.pin_for_retry(cancel).map(drop)
     }
     pub fn check_review(&self, review: &mut RetryReview, cancel: &AtomicBool) {
-        if let Err(error) = self.check_files(cancel) {
+        // Inventory must not wait ten seconds per locked file. A sharing violation
+        // can be retried, but execution still requires every identity check.
+        if let Err(error) = self.pin_files(cancel) {
+            if matches!(self.intent, RetryIntent::Move { .. })
+                && LockWait::default().delay(&error).is_some()
+            {
+                review.message = "The original or JXL is in use. Retry move will wait briefly for access and verify both files before moving.".into();
+                return;
+            }
             review.retry_action = None;
             review.message = format!(
                 "Original {} needs review. Check the original and published JXL. {error}",
@@ -139,15 +158,23 @@ impl RetryEntry {
     ) -> io::Result<()> {
         let receipt = self.receipt.commit();
         if let Ok(path) = catalog.resolve_id(id) {
-            return if path == receipt.source_path() {
+            // Intake canonicalizes Windows paths (including the verbatim prefix).
+            // Compare the exact resolved names, never just file IDs or basenames.
+            // The move still verifies both snapshots and the catalog identity.
+            return if path == receipt.source_path()
+                || std::fs::canonicalize(&path)? == std::fs::canonicalize(receipt.source_path())?
+            {
                 Ok(())
             } else {
                 Err(io::Error::other("Original source path changed"))
             };
         }
-        let _pins = self.pin_files(cancel)?;
+        // Keep the authenticated conversion identity intact. A sync client may
+        // have updated ChangeTime before this MOVE, so restore the exact source
+        // currently held by the read pin. Removal pins still require equality.
+        let pins = self.pin_for_retry(cancel)?;
         catalog
-            .restore_retry_original(id, receipt.source_path(), receipt.source_identity(), cancel)
+            .restore_retry_original(id, receipt.source_path(), pins.source_identity(), cancel)
             .map_err(io::Error::other)
     }
     pub fn review(&self, id: &str) -> RetryReview {
@@ -183,7 +210,7 @@ impl RetryEntry {
             .load(std::sync::atomic::Ordering::Acquire)
         {
             return Err(io::Error::other(
-                "Original action may have completed. Review recovery records.",
+                "Original action may have completed. Check the original and destination folders before taking further action.",
             ));
         }
         match (&self.receipt, &self.intent) {
@@ -210,23 +237,21 @@ impl RetryEntry {
                 destination,
                 prepare_subfolder,
             } => {
-                let eligibility = original_eligibility::assess_protected_move(
-                    receipt,
-                    destination,
-                    false,
-                    cancel,
-                )?
+                let mut wait = LockWait::default();
+                let eligibility = wait_for_access(&mut wait, cancel, || {
+                    original_eligibility::assess_protected_move(receipt, destination, false, cancel)
+                })
+                .await?
                 .ok_or_else(|| io::Error::other("Original retained by size policy"))?;
                 let _folders = if *prepare_subfolder {
-                    Some(crate::original_auto_move::prepare_subfolder(
-                        receipt.source_path(),
-                        destination,
-                    )?)
+                    Some(wait_for_access(&mut wait, cancel, || {
+                        crate::original_auto_move::prepare_subfolder(receipt.source_path(), destination)
+                    }).await?)
                 } else {
                     None
                 };
                 // Preserve collisions and avoid invalidating an unchanged catalog entry.
-                if destination.try_exists()? {
+                if wait_for_access(&mut wait, cancel, || destination.try_exists()).await? {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
                         "Destination exists; move retained for retry. No file was overwritten.",

@@ -27,6 +27,9 @@ it('switches between the four encoding tabs and displays the selected settings',
     'Resource Limits'
   ]);
   expect(root.querySelector('[aria-label="Distance"]')).not.toBeNull();
+  const reset = [...root.querySelectorAll('button')].find((button) => button.textContent?.includes("Reset this page's settings"))!;
+  expect(reset.closest('.settings-page-scroll')).toBeNull();
+  expect(root.querySelector('[aria-label="Distance"]')?.closest('.settings-page-scroll')).not.toBeNull();
   for (const [index, control] of [
     [1, '[aria-label="About automatic CPU balancing"]'],
     [2, '[aria-label="About encoding mode"]'],

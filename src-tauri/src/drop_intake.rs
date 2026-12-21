@@ -31,6 +31,10 @@ struct Catalog {
     paths: HashMap<String, PathBuf>,
     relative_directories: HashMap<String, PathBuf>,
     recovered_identities: HashMap<String, crate::source_identity::SourceIdentity>,
+    // Last verified destination identity for saving references after a batch.
+    // Never used to authorize a read, conversion, or original action.
+    #[cfg(windows)]
+    moved_identities: HashMap<String, crate::source_identity::SourceIdentity>,
     // Keep physical recovery bindings for the life of the catalog, including
     // after a path is removed or moved, so hardlink aliases cannot drop them.
     recovered_history: HashMap<(String, String), crate::source_identity::SourceIdentity>,
@@ -90,7 +94,7 @@ impl CatalogMutationLease<'_> {
     }
     /// Atomically update the selected catalog entry only after a separately
     /// verified move. This does not authorize or perform filesystem mutation.
-    pub fn update_after_move(&self, destination: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    pub fn update_after_move(&self, destination: &Path, cancel: &AtomicBool) -> Result<crate::source_identity::SourceIdentity, String> {
         if !self.may_have_moved.get() {
             return Err("No move attempt was registered.".into());
         }
@@ -141,8 +145,9 @@ impl CatalogMutationLease<'_> {
             .relative_directories
             .insert(self.source_id.clone(), PathBuf::new());
         catalog.recovered_identities.remove(&self.source_id);
+        catalog.moved_identities.insert(self.source_id.clone(), snapshot.identity.clone());
         self.may_have_moved.set(false);
-        Ok(())
+        Ok(snapshot.identity)
     }
     /// On uncertain action outcome, remove the stale source entry. A future
     /// caller must use this before releasing the lease if its move may have run.
@@ -159,6 +164,7 @@ impl CatalogMutationLease<'_> {
         if catalog.paths.get(&self.source_id) == Some(&self.source_path) {
             catalog.ids.remove(&catalog_key(&self.source_path));
             catalog.paths.remove(&self.source_id);
+            catalog.moved_identities.remove(&self.source_id);
             catalog.relative_directories.remove(&self.source_id);
             catalog.recovered_identities.remove(&self.source_id);
         }
@@ -200,6 +206,7 @@ impl Drop for CatalogMutationLease<'_> {
                 {
                     catalog.ids.remove(&catalog_key(&self.source_path));
                     catalog.paths.remove(&self.source_id);
+                    catalog.moved_identities.remove(&self.source_id);
                     catalog.relative_directories.remove(&self.source_id);
                     catalog.recovered_identities.remove(&self.source_id);
                 }
@@ -235,41 +242,57 @@ impl DropState {
         expected: &crate::source_identity::SourceIdentity,
         cancel: &AtomicBool,
     ) -> Result<Vec<String>, String> {
+        self.discover_move_aliases(id, expected, cancel, &mut crate::original_move_transaction::LockWait::default())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Move admission retains OS errors so the batch can defer only genuine
+    /// sharing conflicts, rather than inferring them from error text.
+    #[cfg(windows)]
+    pub(crate) fn discover_move_aliases(
+        &self,
+        id: &str,
+        expected: &crate::source_identity::SourceIdentity,
+        cancel: &AtomicBool,
+        wait: &mut crate::original_move_transaction::LockWait,
+    ) -> std::io::Result<Vec<String>> {
         let catalog = self
             .catalog
             .lock()
-            .map_err(|_| "File catalog unavailable.")?;
+            .map_err(|_| std::io::Error::other("File catalog unavailable."))?;
         if catalog.mutation.is_some() {
-            return Err("Another catalog mutation is active.".into());
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "Another catalog mutation is active."));
         }
         let path = catalog
             .paths
             .get(id)
-            .ok_or("File is not in the authorized catalog.")?;
-        let snapshot = crate::source_identity::SourceSnapshot::capture(path, cancel)
-            .map_err(|_| "Source identity unavailable.")?;
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "File is not in the authorized catalog."))?;
+        let snapshot = wait.retry(cancel, || crate::source_identity::SourceSnapshot::capture(path, cancel))?;
         if &snapshot.identity != expected {
-            return Err("Source changed since conversion.".into());
+            return Err(crate::source_identity::identity_mismatch(expected, &snapshot.identity, "Source changed since conversion."));
         }
         let key = (expected.device.clone(), expected.inode.clone());
         let mut aliases = Vec::new();
         for (candidate, path) in &catalog.paths {
             if cancel.load(Ordering::Acquire) {
-                return Err("Catalog operation cancelled.".into());
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Catalog operation cancelled."));
             }
-            if crate::source_identity::catalog_identity_key(path)
-                .map_err(|_| "Catalog alias identity unavailable.")?
-                == key
-            {
+            let identity = match wait.retry(cancel, || crate::source_identity::catalog_identity_key(path)) {
+                Ok(identity) => identity,
+                // A removed unrelated queue entry cannot currently hold a
+                // reader or alias. The mutation reservation independently
+                // drains all catalog readers and prevents new ones.
+                Err(error) if candidate != id && error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if identity == key {
                 aliases.push(candidate.clone());
             }
         }
         if !aliases.iter().any(|candidate| candidate == id) {
-            return Err("Source alias identity changed.".into());
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Source alias identity changed."));
         }
-        snapshot
-            .assert_unchanged(cancel)
-            .map_err(|_| "Source changed during alias discovery.")?;
+        snapshot.assert_unchanged(cancel)?;
         aliases.sort();
         Ok(aliases)
     }
@@ -312,88 +335,92 @@ impl DropState {
         expected: &crate::source_identity::SourceIdentity,
         cancel: &AtomicBool,
     ) -> Result<CatalogMutationLease<'_>, String> {
-        self.begin_catalog_mutation_inner(id, expected, cancel, None)
+        self.begin_move_mutation_inner(id, expected, cancel, None, &mut crate::original_move_transaction::LockWait::default())
+            .map_err(|error| error.to_string())
     }
 
     #[cfg(windows)]
-    pub(crate) async fn wait_catalog_mutation(
+    pub(crate) async fn wait_move_mutation(
         &self,
         id: &str,
         expected: &crate::source_identity::SourceIdentity,
         cancel: &AtomicBool,
-    ) -> Result<CatalogMutationLease<'_>, String> {
+        wait: &mut crate::original_move_transaction::LockWait,
+    ) -> std::io::Result<CatalogMutationLease<'_>> {
         let token = uuid::Uuid::new_v4();
         {
-            let mut catalog = self.catalog.lock().map_err(|_| "File catalog unavailable.")?;
-            if catalog.mutation.is_some() { return Err("Another catalog mutation is active.".into()); }
-            if cancel.load(Ordering::Acquire) { return Err("Catalog operation cancelled.".into()); }
+            let mut catalog = self.catalog.lock().map_err(|_| std::io::Error::other("File catalog unavailable."))?;
+            if catalog.mutation.is_some() { return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "Another catalog mutation is active.")); }
+            if cancel.load(Ordering::Acquire) { return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Catalog operation cancelled.")); }
             catalog.mutation = Some(token);
         }
         let mut pending = PendingCatalogMutation { catalog: Arc::clone(&self.catalog), token, transferred: false };
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
         loop {
-            if cancel.load(Ordering::Acquire) { return Err("Catalog operation cancelled.".into()); }
+            if cancel.load(Ordering::Acquire) { return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Catalog operation cancelled.")); }
             let ready = {
-                let catalog = self.catalog.lock().map_err(|_| "File catalog unavailable.")?;
-                if catalog.mutation != Some(token) { return Err("Catalog reservation changed.".into()); }
+                let catalog = self.catalog.lock().map_err(|_| std::io::Error::other("File catalog unavailable."))?;
+                if catalog.mutation != Some(token) { return Err(std::io::Error::other("Catalog reservation changed.")); }
                 catalog.readers.is_empty()
             };
             if ready {
-                let lease = self.begin_catalog_mutation_inner(id, expected, cancel, Some(token))?;
+                let lease = self.begin_move_mutation_inner(id, expected, cancel, Some(token), wait)?;
                 pending.transferred = true;
                 return Ok(lease);
             }
-            if tokio::time::Instant::now() >= deadline { return Err("Catalog readers did not finish in time.".into()); }
+            if wait.is_immediate() { return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "Catalog readers are still active.")); }
+            if tokio::time::Instant::now() >= deadline { return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Catalog readers did not finish in time.")); }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
     }
 
     #[cfg(windows)]
-    fn begin_catalog_mutation_inner(
+    fn begin_move_mutation_inner(
         &self,
         id: &str,
         expected: &crate::source_identity::SourceIdentity,
         cancel: &AtomicBool,
         reservation: Option<uuid::Uuid>,
-    ) -> Result<CatalogMutationLease<'_>, String> {
+        wait: &mut crate::original_move_transaction::LockWait,
+    ) -> std::io::Result<CatalogMutationLease<'_>> {
         let mut catalog = self
             .catalog
             .lock()
-            .map_err(|_| "File catalog unavailable.")?;
+            .map_err(|_| std::io::Error::other("File catalog unavailable."))?;
         if catalog.mutation != reservation {
-            return Err("Another catalog mutation is active.".into());
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "Another catalog mutation is active."));
         }
         if !catalog.readers.is_empty() {
-            return Err("Catalog readers are still active.".into());
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "Catalog readers are still active."));
         }
         let path = catalog
             .paths
             .get(id)
             .cloned()
-            .ok_or("File is not in the authorized catalog.")?;
-        let snapshot = crate::source_identity::SourceSnapshot::capture(&path, cancel)
-            .map_err(|_| "Source identity unavailable.")?;
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "File is not in the authorized catalog."))?;
+        let snapshot = wait.retry(cancel, || crate::source_identity::SourceSnapshot::capture(&path, cancel))?;
         if &snapshot.identity != expected {
-            return Err("Source changed since conversion.".into());
+            return Err(crate::source_identity::identity_mismatch(expected, &snapshot.identity, "Source changed since conversion."));
         }
         let key = (expected.device.clone(), expected.inode.clone());
         let mut aliases = Vec::new();
         for (candidate, path) in &catalog.paths {
             if cancel.load(Ordering::Acquire) {
-                return Err("Catalog operation cancelled.".into());
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Catalog operation cancelled."));
             }
-            let candidate_key = crate::source_identity::catalog_identity_key(path)
-                .map_err(|_| "Catalog alias identity unavailable.")?;
+            let candidate_key = match wait.retry(cancel, || crate::source_identity::catalog_identity_key(path)) {
+                Ok(identity) => identity,
+                Err(error) if candidate != id && error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
             if candidate_key == key {
                 aliases.push(candidate.clone());
             }
         }
         if !aliases.iter().any(|candidate| candidate == id) {
-            return Err("Source alias identity changed.".into());
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Source alias identity changed."));
         }
-        snapshot
-            .assert_unchanged(cancel)
-            .map_err(|_| "Source changed during alias discovery.")?;
+        snapshot.assert_unchanged(cancel)?;
         aliases.sort();
         let token = reservation.unwrap_or_else(uuid::Uuid::new_v4);
         catalog.mutation = Some(token);
@@ -649,6 +676,28 @@ impl DropState {
             .map(|catalog| catalog.recovered_history.clone())
             .map_err(|_| "File catalog unavailable.".into())
     }
+    #[cfg(all(windows, feature = "experimental-batch"))]
+    pub(crate) fn saved_location(
+        &self,
+        id: &str,
+        admitted: &Path,
+    ) -> Result<(PathBuf, PathBuf, Option<crate::source_identity::SourceIdentity>), String> {
+        let catalog = self.catalog.lock().map_err(|_| "File catalog unavailable.")?;
+        if catalog.mutation.is_some() {
+            return Err("File catalog is temporarily unavailable.".into());
+        }
+        // Invalidated rows retain only the original, previously admitted path.
+        let Some(path) = catalog.paths.get(id) else {
+            return Ok((admitted.to_owned(), PathBuf::new(), None));
+        };
+        let relative = catalog.relative_directories.get(id).cloned().unwrap_or_default();
+        let moved = if path == admitted {
+            None
+        } else {
+            Some(catalog.moved_identities.get(id).cloned().ok_or("Moved original was not verified.")?)
+        };
+        Ok((path.clone(), relative, moved))
+    }
     pub(crate) fn resolve_queue_entry(&self, id: &str) -> Result<(PathBuf, PathBuf), String> {
         let catalog = self
             .catalog
@@ -784,12 +833,12 @@ pub struct IntakeError {
 }
 #[derive(Serialize)]
 pub struct IntakeResult {
-    files: Vec<InputFile>,
+    pub(crate) files: Vec<InputFile>,
     errors: Vec<IntakeError>,
     cancelled: bool,
 }
 
-fn display_path(path: &Path) -> String {
+pub(crate) fn display_path(path: &Path) -> String {
     let value = path.to_string_lossy();
     if cfg!(windows) {
         if let Some(rest) = value.strip_prefix(r"\\?\UNC\") {
@@ -839,6 +888,16 @@ pub(crate) fn build_result(
     discovery: catalog::IntakeResult,
     state: &DropState,
 ) -> Result<IntakeResult, String> {
+    build_result_after(discovery, state, || Ok(()))
+}
+
+/// Run the last fallible handoff under the catalog lock before registering any
+/// paths. Callers must not reenter the catalog from the commit callback.
+pub(crate) fn build_result_after(
+    discovery: catalog::IntakeResult,
+    state: &DropState,
+    commit: impl FnOnce() -> Result<(), String>,
+) -> Result<IntakeResult, String> {
     let mut catalog = state
         .catalog
         .lock()
@@ -847,6 +906,7 @@ pub(crate) fn build_result(
     if catalog.mutation.is_some() {
         return Err("File catalog is temporarily unavailable.".into());
     }
+    commit()?;
     let files = discovery
         .files
         .into_iter()
@@ -1014,6 +1074,38 @@ mod tests {
     }
     #[cfg(windows)]
     #[test]
+    fn alias_checks_wait_for_a_temporarily_locked_catalog_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = std::env::temp_dir().join(format!("jxl-catalog-lock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let source = root.join("source.png");
+        let other = root.join("other.png");
+        std::fs::write(&source, b"source").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        let state = DropState::default();
+        let result = build_result(catalog::discover(&[source.clone(), other.clone()], &[]), &state).unwrap();
+        let id = result.files.iter().find(|f| f.name == "source.png").unwrap().id.clone();
+        let cancel = AtomicBool::new(false);
+        let expected = crate::source_identity::SourceSnapshot::capture(&source, &cancel).unwrap().identity;
+        for (mutation, locked_path) in [(false, &other), (true, &other), (false, &source), (true, &source)] {
+            let locked = std::fs::OpenOptions::new().read(true).share_mode(0).open(locked_path).unwrap();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                drop(locked);
+            });
+            if mutation {
+                let lease = state.begin_catalog_mutation(&id, &expected, &cancel).unwrap();
+                assert_eq!(lease.aliases(), &[id.clone()]);
+            } else {
+                assert_eq!(state.discover_catalog_aliases(&id, &expected, &cancel).unwrap(), vec![id.clone()]);
+            }
+            release.join().unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn mutation_lease_finds_hardlink_aliases_and_blocks_catalog_changes() {
         let root = std::env::temp_dir().join(format!("jxl-catalog-lease-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
@@ -1083,10 +1175,27 @@ mod tests {
         cancel.store(false, Ordering::Release);
         assert!(state.resolve_id(&id).is_ok());
         std::fs::remove_file(&other).unwrap();
-        assert!(state
-            .begin_catalog_mutation(&id, &expected, &cancel)
-            .is_err());
+        // A stale unrelated queue entry must not block the valid original.
+        let before = state.discover_catalog_aliases(&id, &expected, &cancel).unwrap();
+        let lease = state.begin_catalog_mutation(&id, &expected, &cancel).unwrap();
+        assert_eq!(lease.aliases().len(), 2);
+        drop(lease);
+        // If the missing path reappears as a hardlink between the two scans,
+        // the changed alias set must be visible to the move coordinator.
+        std::fs::hard_link(&a, &other).unwrap();
+        if let Ok(lease) = state.begin_catalog_mutation(&id, &expected, &cancel) {
+            assert_ne!(lease.aliases(), before.as_slice());
+            assert!(lease.aliases().contains(&other_id));
+        } else {
+            // NTFS may update ChangeTime when a hardlink is created, in
+            // which case the stale full identity itself rejects the move.
+            let current = crate::source_identity::SourceSnapshot::capture(&a, &cancel).unwrap();
+            assert_ne!(current.identity, expected);
+        }
+        std::fs::remove_file(&other).unwrap();
         assert!(state.resolve_id(&id).is_ok());
+        std::fs::remove_file(&a).unwrap();
+        assert!(state.begin_catalog_mutation(&id, &expected, &cancel).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(windows)]

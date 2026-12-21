@@ -3,7 +3,7 @@
   import type { AppController } from '../lib/controller.svelte';
   import { clampSize } from '../lib/resize/size';
   import ResizableDivider from './ResizableDivider.svelte';
-  import ConversionLog from './ConversionLog.svelte';
+  import LogSidebar from './LogSidebar.svelte';
   import { sidebarSizes, type WorkspaceMode } from '../lib/layout/workspace';
   let { model, mode = 'wide' }: { model: AppController; mode?: WorkspaceMode } = $props();
   let available = $state(document.documentElement.clientWidth || 1000);
@@ -40,7 +40,7 @@
   }}
 />
 <aside style:width={`${width}px`} aria-label="Conversion log panel">
-  <ConversionLog {model} />
+  <LogSidebar {model} />
 </aside>
 
 <style>

@@ -43,6 +43,7 @@ it('shows default-enabled output date controls with individual and group resets'
     '[aria-label="Reset Output file dates group to default"]'
   )!;
   flushSync(() => group.click());
+  flushSync(() => root.querySelector<HTMLButtonElement>('dialog .variant-danger')!.click());
   expect(update).toHaveBeenLastCalledWith(
     expect.objectContaining({
       copyOutputCreationTime: true,
@@ -80,6 +81,7 @@ it('resets output controls and groups without changing unrelated settings', () =
     '[aria-label="Reset Output filenames group to default"]'
   )!;
   flushSync(() => group.click());
+  flushSync(() => root.querySelector<HTMLButtonElement>('dialog .variant-danger')!.click());
   expect(update).toHaveBeenLastCalledWith(
     expect.objectContaining({ outputPrefix: '', distance: 2 })
   );
@@ -123,7 +125,7 @@ it('provides resets for original handling, moved filenames, and the output folde
   model.ready = true;
   model.settings = {
     ...defaultSettings(),
-    originalAction: 'move',
+    originalAction: 'keep',
     keepOriginalIfNotSmaller: false,
     originalPrefix: 'pre',
     originalSuffix: 'post',

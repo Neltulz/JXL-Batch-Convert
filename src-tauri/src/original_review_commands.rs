@@ -110,7 +110,7 @@ pub async fn review_original(
             Ok(value) => value,
             Err(_) => {
                 if reviewed.receipt.mutation_possible.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err("Move may have completed. Inspect recovery records before taking further action.".into());
+                    return Err("Move may have completed. Check the original and destination folders before taking further action.".into());
                 }
                 let keep = reviewed.keep_if_not_smaller;
                 registry.insert_retry(id.clone(), crate::original_action_retry::RetryReceipt::Reviewed(reviewed), intent, keep).map_err(|_| "Move failed; retry state unavailable. Review recovery records.")?;

@@ -26,6 +26,7 @@ use std::{
 
 #[derive(Debug)]
 pub enum ProgressKind {
+    Warning { name: String, message: String },
     Accepted,
     Scheduler(BatchEvent),
     FileResult {
@@ -36,6 +37,7 @@ pub enum ProgressKind {
         input_bytes: Option<u64>,
         output_bytes: Option<u64>,
         review_issue: Option<String>,
+        publication_id: Option<String>,
     },
     OriginalAction {
         index: usize,
@@ -121,6 +123,8 @@ pub struct BatchCoordinator {
     next: AtomicU64,
     #[cfg(windows)]
     receipts: crate::original_review_receipts::ReceiptRegistry,
+    #[cfg(windows)]
+    pub(crate) background: crate::original_auto_move::background::BackgroundMoves,
 }
 impl Default for BatchCoordinator {
     fn default() -> Self {
@@ -130,6 +134,8 @@ impl Default for BatchCoordinator {
             next: AtomicU64::new(1),
             #[cfg(windows)]
             receipts: crate::original_review_receipts::ReceiptRegistry::default(),
+            #[cfg(windows)]
+            background: Default::default(),
         }
     }
 }
@@ -183,7 +189,7 @@ impl BatchCoordinator {
     /// Permit only the existing batch worker to perform its final, exclusive
     /// source-action phase. Other threads and new batches remain excluded.
     #[cfg(windows)]
-    pub(crate) fn enter_post_conversion(&self) -> io::Result<()> {
+    pub(crate) fn enter_post_conversion(&self) -> io::Result<u64> {
         let mut active = self
             .active
             .lock()
@@ -198,7 +204,7 @@ impl BatchCoordinator {
             ));
         }
         job.post_worker = Some(thread::current().id());
-        Ok(())
+        Ok(job.id)
     }
     /// All paths are selected by trusted backend code; IDs must already have
     /// native picker/drop authorization. Settings are validated fail-closed.
@@ -556,11 +562,30 @@ impl BatchCoordinator {
                         .enumerate()
                         .map(|(i, id)| (id.as_str(), i))
                         .collect();
+                    let mut jobs: Vec<_> = deferred.into_iter()
+                        .map(crate::original_auto_move::Job::Verified).collect();
+                    let mut protected_ids = std::collections::HashSet::new();
+                    for (index, receipt) in protected_moves {
+                        match context.policy.protected_destination(receipt.source_path()) {
+                            Ok(destination) => {
+                                let file_id = request.ids[index].clone();
+                                destinations.insert(file_id.clone(), destination.clone());
+                                protected_ids.insert(file_id.clone());
+                                jobs.push(crate::original_auto_move::Job::Protected {
+                                    file_id, receipt, destination,
+                                });
+                            }
+                            Err(error) => emit(ProgressKind::OriginalAction {
+                                index, status: "review", message: format!("Protected move requires review: {error}"),
+                                destination: None, can_move: false,
+                            }),
+                        }
+                    }
                     crate::original_auto_move::run_post_conversion(
                         &context.coordinator,
                         &context.runtime,
                         &request.journal,
-                        deferred,
+                        jobs,
                         cancel,
                         &notices,
                         |file_id, outcome| {
@@ -570,7 +595,11 @@ impl BatchCoordinator {
                             let (status, message, destination) = match outcome {
                                 crate::original_auto_move::Outcome::Moved => (
                                     "moved",
-                                    "Original moved.".to_owned(),
+                                    if protected_ids.contains(file_id) {
+                                        "Protected original moved."
+                                    } else {
+                                        "Original moved."
+                                    }.to_owned(),
                                     destinations.get(file_id).cloned(),
                                 ),
                                 crate::original_auto_move::Outcome::Kept => {
@@ -581,7 +610,11 @@ impl BatchCoordinator {
                                 ),
                                 crate::original_auto_move::Outcome::Review(error) => (
                                     "review",
-                                    format!("Original action requires review: {error}"),
+                                    if protected_ids.contains(file_id) {
+                                        format!("Protected move requires review: {error}")
+                                    } else {
+                                        format!("Original action requires review: {error}")
+                                    },
                                     None,
                                 ),
                             };
@@ -594,40 +627,6 @@ impl BatchCoordinator {
                             });
                         },
                     )?;
-                    for (index, receipt) in protected_moves {
-                        let retry_destination = context.policy.protected_destination(receipt.source_path());
-                        let result = retry_destination.as_ref()
-                            .map_err(|e| io::Error::other(e.to_string()))
-                            .and_then(|destination| {
-                                let intent = crate::original_action_retry::RetryIntent::Move {
-                                    destination: destination.clone(),
-                                    prepare_subfolder: true,
-                                };
-                                crate::original_retry_store::plan(
-                                    &request.ids[index], &receipt, None, &intent,
-                                    false,
-                                )?;
-                                tauri::async_runtime::block_on(context.runtime.move_protected(
-                                    &request.ids[index], &receipt, &context.policy, cancel, &notices,
-                                ))
-                            });
-                        if result.is_ok() {
-                            let _ = crate::original_retry_store::close_plan(&receipt);
-                        }
-                        let (status, message, destination) = match result {
-                            Ok(Some(path)) => ("moved", "Protected original moved.".to_owned(), Some(path)),
-                            Ok(None) => ("kept", "Protected original retained by size policy.".to_owned(), None),
-                            Err(error) => {
-                                if !cancel.load(Ordering::Acquire) {
-                                    if let Ok(destination) = retry_destination {
-                                        receipts.insert_retry(request.ids[index].clone(), crate::original_action_retry::RetryReceipt::Published(receipt), crate::original_action_retry::RetryIntent::Move { destination, prepare_subfolder: true }, false)?;
-                                    }
-                                }
-                                ("review", format!("Protected move requires review: {error}"), None)
-                            },
-                        };
-                        emit(ProgressKind::OriginalAction { index, status, message, destination, can_move: false });
-                    }
                     for (index, verified) in recycle {
                         let intent = crate::original_action_retry::RetryIntent::Recycle {
                             decoder: request.decoder.clone(),
@@ -655,7 +654,9 @@ impl BatchCoordinator {
                         emit(ProgressKind::OriginalAction { index, status, message, destination, can_move: false });
                     }
                     for notice in notice_receiver.try_iter() {
-                        if let crate::original_move_coordinator::MoveNotice::Invalidated { file_id } = notice {
+                        if let crate::original_move_coordinator::MoveNotice::Warning { name, message } = notice {
+                            emit(ProgressKind::Warning { name, message });
+                        } else if let crate::original_move_coordinator::MoveNotice::Invalidated { file_id } = notice {
                             if let Some(&index) = indices.get(file_id.as_str()) {
                                 emit(ProgressKind::OriginalAction { index, status: "invalidated", message: "Original entry invalidated; consult the original-action result.".into(), destination: None, can_move: false });
                             }
@@ -861,10 +862,24 @@ fn record_lossy(
         input_bytes: Some(input),
         output_bytes: Some(output),
         review_issue: None,
+        publication_id: None,
     }
 }
 
 fn record_result(
+    summary: &mut BatchSummary,
+    index: usize,
+    result: &JobResult<Completed<MixedReceipt>, BatchError<io::Error>>,
+) -> ProgressKind {
+    let mut event = summarize_result(summary, index, result);
+    #[cfg(windows)]
+    if let (JobResult::Success(Completed::Success(receipt)), ProgressKind::FileResult { publication_id, .. }) = (result, &mut event) {
+        *publication_id = receipt.publication_id().map(str::to_owned);
+    }
+    event
+}
+
+fn summarize_result(
     summary: &mut BatchSummary,
     index: usize,
     result: &JobResult<Completed<MixedReceipt>, BatchError<io::Error>>,
@@ -1153,6 +1168,7 @@ fn record_result(
         input_bytes,
         output_bytes,
         review_issue,
+        publication_id: None,
     }
 }
 impl Drop for BatchCoordinator {
@@ -1171,6 +1187,10 @@ impl Drop for BatchCoordinator {
     }
 }
 
+#[cfg(all(test, windows))]
+#[path = "dropbox_batch_tests.rs"]
+mod dropbox_batch_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1181,10 +1201,22 @@ mod tests {
         use std::{fs, path::Path};
         let root = std::env::temp_dir().join(format!("jxl-metadata-batch-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
-        let jpg = root.join("input.jpg");
+        // Production keeps its checkpoint and journals in app data, not beside
+        // Dropbox inputs. Let the opt-in integration test reproduce that layout.
+        let state_root = std::env::var_os("JXL_TEST_STATE_ROOT").map(|base| {
+            let path = std::path::PathBuf::from(base).join(format!("jxl-metadata-state-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&path).unwrap();
+            path
+        });
+        let state_dir = state_root.as_deref().unwrap_or(&root);
+        let input_jpeg = std::path::PathBuf::from(std::env::var_os("JXL_TEST_JPEG").unwrap());
+        let jpg = root.join(input_jpeg.file_name().unwrap());
         let png = root.join("input.png");
-        fs::copy(std::env::var_os("JXL_TEST_JPEG").unwrap(), &jpg).unwrap();
+        fs::copy(&input_jpeg, &jpg).unwrap();
         fs::copy(std::env::var_os("JXL_TEST_PNGS").unwrap(), &png).unwrap();
+        if let Some(milliseconds) = std::env::var("JXL_TEST_WAIT_MS").ok().and_then(|v| v.parse().ok()) {
+            std::thread::sleep(std::time::Duration::from_millis(milliseconds));
+        }
         let jpg_bytes = fs::read(&jpg).unwrap();
         let png_bytes = fs::read(&png).unwrap();
         let catalog = Arc::new(crate::drop_intake::DropState::default());
@@ -1212,18 +1244,25 @@ mod tests {
         let coordinator = Arc::new(BatchCoordinator::default());
         let (id, events) = coordinator.start_automatic(BatchRequest {
             catalog, ids, settings: Settings::parse(settings).unwrap(), choices: Default::default(),
-            checkpoint: root.join("queue.json"), journal: root.join("journal"), scratch_root: root.clone(),
+            checkpoint: state_dir.join("queue.json"), journal: state_dir.join("journal"), scratch_root: root.clone(),
             reference_decoder: bin.join("imagemagick/magick.exe"), encoder: bin.join("cjxl.exe"),
             decoder: bin.join("djxl.exe"), inspector: bin.join("jxlinfo.exe"),
         }, crate::thumbnail_commands::ThumbnailState::default()).unwrap();
         coordinator.drain(id).unwrap();
         let events: Vec<_> = events.into_iter().collect();
         assert_eq!(events.iter().filter(|event| matches!(&event.kind, ProgressKind::OriginalAction { status: "moved", .. })).count(), 2, "{events:?}");
-        assert_eq!(fs::read(root.join("_JXLBC_Originals/input.jpg")).unwrap(), jpg_bytes);
+        assert_eq!(fs::read(root.join("_JXLBC_Originals").join(jpg.file_name().unwrap())).unwrap(), jpg_bytes);
         assert_eq!(fs::read(root.join("_JXLBC_Originals/input.png")).unwrap(), png_bytes);
         assert!(!jpg.exists() && !png.exists());
         assert_eq!(fs::read_dir(root.join("_JXLBC_Output")).unwrap().count(), 2);
-        fs::remove_dir_all(root).unwrap();
+        drop(coordinator);
+        let cancel = AtomicBool::new(false);
+        crate::original_move_transaction::LockWait::default()
+            .retry(&cancel, || fs::remove_dir_all(&root)).unwrap();
+        if let Some(path) = state_root {
+            crate::original_move_transaction::LockWait::default()
+                .retry(&cancel, || fs::remove_dir_all(&path)).unwrap();
+        }
     }
     #[cfg(windows)]
     #[test]

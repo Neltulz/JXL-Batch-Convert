@@ -24,6 +24,7 @@
   } from '../../../../shared/types';
   import { defaultSettings } from '../../../../shared/settings';
   import Dialog from '../ui/overlays/Dialog.svelte';
+  import ConfirmDialog from '../ui/overlays/ConfirmDialog.svelte';
   import Button from '../ui/controls/Button.svelte';
   import Checkbox from '../ui/controls/Checkbox.svelte';
   import NumberInput from '../ui/controls/NumberInput.svelte';
@@ -85,6 +86,7 @@
   } = $props();
   const id = $props.id();
   let dialog = $state<HTMLDialogElement>();
+  let pendingClearId = $state<string | null>(null);
   let overrideErrors = $state<Partial<Record<keyof FileEncodingSettings, string>>>({});
   const globals = $derived(settings ?? defaultSettings());
   const isIff = $derived(file?.extension.toLowerCase() === '.iff');
@@ -348,7 +350,7 @@
               <legend class="sr-only">Encoding overrides</legend>
               {@render encodingSettings()}
             </fieldset>
-            {#if onclear}<Button disabled={busy} onclick={onclear}>Use global settings</Button>{/if}
+            {#if onclear}<Button variant="danger" disabled={busy || !file} onclick={() => { pendingClearId = file?.id ?? null; }}>Use global settings</Button>{/if}
           </SettingsGroup>
         </Disclosure>
       {/key}
@@ -515,7 +517,7 @@
   {/if}
   {#snippet footer()}
     <Button onclick={() => dialog?.close('cancel')}>Close</Button>
-    {#if onclear && !isIff}<Button disabled={busy} onclick={onclear}>
+    {#if onclear && !isIff}<Button variant="danger" disabled={busy || !file} onclick={() => { pendingClearId = file?.id ?? null; }}>
         Use global settings
       </Button>{/if}
     <Button
@@ -533,6 +535,11 @@
     </Button>
   {/snippet}
 </Dialog>
+{#if pendingClearId}<ConfirmDialog open destructive title="Use global settings?"
+  message="Clear this file's saved source review and per-file settings? The file will use the global settings instead."
+  confirmLabel="Clear file settings"
+  oncancel={() => { pendingClearId = null; }}
+  onconfirm={() => { const id = pendingClearId; pendingClearId = null; if (!busy && file?.id === id) onclear?.(); }} />{/if}
 
 <style>
   .iff-encoding {

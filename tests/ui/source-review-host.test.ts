@@ -262,6 +262,7 @@ it('can clear a reviewed file back to global settings before starting a batch', 
     item.textContent?.includes('Use global settings')
   )!;
   flushSync(() => clear.click());
+  flushSync(() => [...root.querySelectorAll<HTMLButtonElement>('dialog button')].find((item) => item.textContent?.trim() === 'Clear file settings')!.click());
   await model.start();
   await model.continueBatch();
   expect(startBatch).toHaveBeenCalledWith(

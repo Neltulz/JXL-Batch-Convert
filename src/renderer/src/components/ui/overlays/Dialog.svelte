@@ -71,7 +71,7 @@
     max-width: calc(100vw - var(--clearance));
     max-height: calc(100dvh - var(--clearance));
     flex-direction: column;
-    overflow: auto;
+    overflow: hidden;
     overscroll-behavior: contain;
     margin: auto;
     padding: 0;
@@ -131,11 +131,7 @@
     justify-content: space-between;
     padding: var(--row-space) var(--inset);
     border-bottom: 1px solid var(--border);
-    background: linear-gradient(
-      110deg,
-      color-mix(in srgb, var(--accent) 7%, var(--panel)),
-      var(--panel) 80%
-    );
+    background: var(--panel);
   }
   h2 {
     min-width: 0;
@@ -154,6 +150,7 @@
     min-height: 0;
     padding: var(--section-space) var(--inset);
     overflow: auto;
+    scrollbar-gutter: stable both-edges;
     scroll-padding-block: var(--section-space);
     overflow-wrap: anywhere;
     line-height: 1.6;
@@ -177,6 +174,8 @@
   @media (max-height: 360px) {
     dialog[open] {
       display: block;
+      overflow: auto;
+      scrollbar-gutter: stable both-edges;
     }
     .body {
       overflow: visible;

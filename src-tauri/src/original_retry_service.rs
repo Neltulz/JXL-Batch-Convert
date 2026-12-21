@@ -33,7 +33,7 @@ impl Candidate {
         }
         store::load(journal, id, decoder)
             .map(|v| Self::Saved(Box::new(v)))
-            .map_err(|_| "Retry expired or unverifiable. Refresh recovery records.".into())
+            .map_err(|_| "Retry expired or could not be verified. Refresh the log and check the original and output folders.".into())
     }
     fn entry(&self) -> &RetryEntry {
         match self {
@@ -55,7 +55,7 @@ impl Candidate {
     ) -> Result<Option<store::Claim>, String> {
         match self {
             Self::Saved(s) => s.claim(journal).map(Some).map_err(|_| {
-                "Saved retry changed or was already attempted. Refresh recovery records.".into()
+                "Saved retry changed or was already attempted. Refresh the log.".into()
             }),
             Self::Session(expected) => {
                 if !registry
@@ -159,12 +159,12 @@ impl RetryService<'_> {
             // Auxiliary display evidence uses the original checkpoint ID, even
             // when the live catalog assigned a new ID after restart.
             if store::save_outcome(journal, previous, receipt, completed).is_err() && expected.durable {
-                return Err("The original action completed, but its result could not be saved. Review the listed files in Recovery.".into());
+                return Err("The original action completed, but its result could not be saved. Check the original and destination folders.".into());
             }
         }
         if let Some(claim) = claim {
             claim.finish(result.is_ok(),receipt).map_err(|_| {
-                "Retry status could not be saved. Review the original and recovery records before taking further action."
+                "Retry status could not be saved. Check the original and destination folders before taking further action."
             })?;
         }
         if !expected.durable && result.is_ok() {
@@ -173,9 +173,9 @@ impl RetryService<'_> {
         }
         let mut updated = result.map_err(|error| {
             let advice = if uncertain {
-                "Original action may have completed. Inspect recovery records before taking further action."
+                "Original action may have completed. Check the original and destination folders before taking further action."
             } else {
-                "Original retained. Check the original, published JXL and destination, then refresh Recovery."
+                "Original retained. Check the original, published JXL and destination, then refresh the log."
             };
             format!("{advice} {error}")
         })?;

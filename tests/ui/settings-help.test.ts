@@ -13,10 +13,14 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-it('defaults comparison off and migrates old settings without turning it on', () => {
+it('defaults comparison on and migrates old settings without turning it on', () => {
   const settings = defaultSettings();
-  expect(settings.compareNearLossless).toBe(false);
-  expect(settings.compareJpegTranscode).toBe(false);
+  expect(settings.compareNearLossless).toBe(true);
+  expect(settings.compareJpegTranscode).toBe(true);
+  expect(settings.originalAction).toBe('move');
+  expect(settings.protectedOriginalAction).toBe('move');
+  expect(settingsSchema.parse({ ...settings, compareNearLossless: false, compareJpegTranscode: false, originalAction: 'keep', protectedOriginalAction: 'keep' }))
+    .toMatchObject({ compareNearLossless: false, compareJpegTranscode: false, originalAction: 'keep', protectedOriginalAction: 'keep' });
   expect(settings.compareLosslessThresholdPercent).toBe(1);
   const { compareLosslessThresholdPercent: _, ...legacy } = settings;
   expect(settingsSchema.parse({ ...legacy, compareNearLossless: true }).compareNearLossless).toBe(false);
@@ -74,6 +78,8 @@ it('explains the comparison and the longer compression time', () => {
 it('allows comparison for lossy presets, provides a threshold, and disables it for lossless', () => {
   const restorePopover = installPopoverStub();
   const model = new AppController();
+  model.settings.compareNearLossless = false;
+  model.settings.compareJpegTranscode = false;
   const root = render(EncodingSettings, {
     get settings() {
       return model.settings;
@@ -120,6 +126,8 @@ it('allows comparison for lossy presets, provides a threshold, and disables it f
 
 it('allows JPEG transcode comparison independently using the shared threshold', () => {
   const model = new AppController();
+  model.settings.compareNearLossless = false;
+  model.settings.compareJpegTranscode = false;
   const root = render(EncodingSettings, {
     get settings() { return model.settings; }, disabled: false,
     onchange: (settings) => { model.settings = settings; }

@@ -27,13 +27,101 @@ it('shows a retry button on the matching log entry and retries without conversio
   failedMove(model, 'one');
   await model.refreshOriginalRetries();
   const root = render(ConversionLog, { model });
-  const log = [...root.querySelectorAll('.log-entry')].find((item) => item.textContent?.includes('Protected move requires review'))!;
-  const button = [...log.querySelectorAll('button')].find((item) => item.textContent?.includes('Retry move'))!;
+  const button = [...root.querySelectorAll('.log-entry button')].find((item) => item.textContent?.includes('Retry move'))! as HTMLButtonElement;
   expect(button).toBeDefined();
   flushSync(() => button.click());
   await vi.waitFor(() => expect(retryOriginal).toHaveBeenCalledWith('one'));
   expect(startBatch).not.toHaveBeenCalled();
 });
+it('removes a completed background move from retry controls without reviving stale inventory', async () => {
+  const model = new AppController();
+  const pending = { ...review('one'), id: 'publication', retryStorage: 'saved' as const };
+  let release!: (value: OriginalReview[]) => void;
+  const listRetryOriginals = vi.fn().mockResolvedValueOnce([pending])
+    .mockImplementationOnce(() => new Promise<OriginalReview[]>((resolve) => { release = resolve; }));
+  Object.defineProperty(window, 'desktop', { configurable: true, value: { listRetryOriginals } });
+  model.handleConversion({ type: 'started', total: 1 });
+  failedMove(model, 'one');
+  await model.refreshOriginalRetries();
+  expect(model.moveRetryReviews.map((entry) => entry.id)).toEqual(['publication']);
+  const stale = model.refreshOriginalRetries();
+  model.handleConversion({ type: 'original-action-result', fileId: 'one', sourcePath: pending.sourcePath,
+    status: 'moved', message: 'Original moved.', destinationPath: pending.destinationPath, canMove: false });
+  release([pending]);
+  await stale;
+  expect(model.moveRetryReviews).toEqual([]);
+  expect(model.checkingOriginalRetries).toBe(false);
+  expect(model.results.one.original?.status).toBe('moved');
+});
+it('refreshes unrelated retries after a background completion invalidates an inventory request', async () => {
+  const model = new AppController();
+  const a = { ...review('one'), id: 'a', publicationId: 'a', retryStorage: 'saved' as const };
+  const b = { ...review('two'), id: 'b', publicationId: 'b', retryStorage: 'saved' as const };
+  let release!: (value: OriginalReview[]) => void;
+  const listRetryOriginals = vi.fn()
+    .mockImplementationOnce(() => new Promise<OriginalReview[]>((resolve) => { release = resolve; }))
+    .mockResolvedValue([b]);
+  Object.defineProperty(window, 'desktop', { configurable: true, value: { listRetryOriginals } });
+  model.results = { one: { name: 'one.png', status: 'success', outputPath: a.outputPath, publicationId: 'a' } };
+  const stale = model.refreshOriginalRetries();
+  model.handleConversion({ type: 'original-action-result', fileId: 'one', sourcePath: a.sourcePath,
+    outputPath: a.outputPath, publicationId: 'a', status: 'moved', message: 'Moved.', canMove: false });
+  release([a, b]);
+  await stale;
+  await vi.waitFor(() => expect(model.moveRetryReviews.map((entry) => entry.id)).toEqual(['b']));
+  expect(listRetryOriginals).toHaveBeenCalledTimes(2);
+});
+it.each(['moved', 'uncertain'] as const)('binds a delayed %s result to its publication, not a later conversion', (status) => {
+  const model = new AppController();
+  const old = { ...review('one'), id: 'old', publicationId: 'old', retryStorage: 'saved' as const };
+  const next = { ...review('one'), id: 'new', publicationId: 'new', retryStorage: 'saved' as const };
+  model.results = { one: { name: 'one.png', status: 'success', outputPath: next.outputPath,
+    publicationId: 'new', original: next } };
+  model.sessionOriginalReviews = { old: { review: old, canMove: false }, new: { review: next, canMove: false } };
+  model.handleConversion({ type: 'original-action-result', fileId: 'one', sourcePath: old.sourcePath,
+    outputPath: old.outputPath, publicationId: 'old', status, message: 'Earlier action ended.', canMove: false });
+  expect(model.moveRetryReviews.map((entry) => entry.id)).toEqual(['new']);
+  expect(model.results.one.publicationId).toBe('new');
+  expect(model.results.one.original?.id).toBe('new');
+});
+it('logs a single move failure against the saved publication and keeps the retry available', async () => {
+  const model = new AppController();
+  const pending = { ...review('one'), id: 'publication', retryStorage: 'saved' as const };
+  const retryOriginal = vi.fn().mockRejectedValue('The destination is occupied.');
+  Object.defineProperty(window, 'desktop', { configurable: true, value: {
+    retryOriginal, listRetryOriginals: vi.fn().mockResolvedValue([pending])
+  } });
+  await model.refreshOriginalRetries();
+  await model.retryOriginal(pending.id);
+  expect(retryOriginal).toHaveBeenCalledWith('publication');
+  expect(model.logs.at(-1)).toMatchObject({
+    level: 'warning', moveRetryId: 'publication',
+    message: `${pending.sourcePath}: Move retry: The destination is occupied.`
+  });
+  expect(model.moveRetryReviews.map((item) => item.id)).toEqual(['publication']);
+});
+
+it.each(['before', 'after'])('keeps the moved file when its notification arrives %s the retry response', async (order) => {
+  const model = new AppController();
+  const pending = { ...review('one'), id: 'publication' };
+  model.files = [{ id: 'one', path: pending.sourcePath, directory: 'C:\\in', name: 'one.png',
+    extension: '.png', size: 1, relativeDirectory: 'in' }];
+  model.selectedId = 'one';
+  const notify = () => model.handleConversion({ type: 'original-moved', fileId: pending.fileId,
+    oldPath: pending.sourcePath, newPath: pending.destinationPath! });
+  Object.defineProperty(window, 'desktop', { configurable: true, value: {
+    retryOriginal: async () => {
+      if (order === 'before') notify();
+      return { ...pending, status: 'moved', retryAction: undefined, retryStorage: undefined };
+    }
+  } });
+  await model.retryOriginal(pending.id);
+  if (order === 'after') notify();
+  expect(model.files).toHaveLength(1);
+  expect(model.files[0]).toMatchObject({ path: pending.destinationPath, relativeDirectory: '' });
+  expect(model.selectedId).toBe('one');
+});
+
 it('retries all eligible saved moves once, excludes other actions, and reports individual failures', async () => {
   const model = new AppController();
   const a = review('one'), b = review('two'), deletion = review('three', 'delete');

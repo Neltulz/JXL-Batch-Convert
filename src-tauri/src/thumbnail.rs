@@ -125,13 +125,26 @@ fn render_with_runner(
     let mut input = OsString::from(format!("{}:", format.coder()));
     input.push(source.as_os_str());
     input.push("[0]");
+    // Large PNGs must be decoded at full size before ImageMagick can resize them.
+    // Keep RAM bounded and isolate its bounded disk cache so it is removed even
+    // when the decoder is cancelled or times out.
+    let cache_dir = if matches!(format, RasterFormat::Png) {
+        Some(tempfile::Builder::new().prefix("jxl-preview-").tempdir()?)
+    } else {
+        None
+    };
     let mut args: Vec<OsString> = [
         "-limit", "thread", "1", "-limit", "memory", "128MiB", "-limit", "map", "256MiB", "-limit",
-        "disk", "0", "-limit", "time", "30",
+        "disk", if cache_dir.is_some() { "2GiB" } else { "0" }, "-limit", "time", "30",
     ]
     .into_iter()
     .map(OsString::from)
     .collect();
+    if let Some(cache) = &cache_dir {
+        let mut setting = OsString::from("registry:temporary-path=");
+        setting.push(cache.path().as_os_str());
+        args.extend([OsString::from("-define"), setting]);
+    }
     // Decode JPEGs near preview size instead of allocating a full-resolution
     // pixel cache; large photos otherwise exceed the bounded preview budget.
     if matches!(format, RasterFormat::Jpeg) {
@@ -311,6 +324,28 @@ mod tests {
         assert!(validate_png(corrupted, 192).is_err());
         assert!(validate_png(result.png[..result.png.len() - 1].to_vec(), 192).is_err());
         assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn renders_large_png_with_bounded_cache() {
+        use std::io::Write;
+        if !magick().exists() { return; }
+        let dir = fixture_dir();
+        let source = dir.join("large.png");
+        {
+            let mut encoder = png::Encoder::new(fs::File::create(&source).unwrap(), 8192, 8192);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            let mut stream = writer.stream_writer().unwrap();
+            let row = vec![127u8; 8192 * 3];
+            for _ in 0..8192 { stream.write_all(&row).unwrap(); }
+            stream.finish().unwrap();
+        }
+        let result = render_raster(&magick(), &source, RasterFormat::Png, 192, 256 * 1024,
+            Duration::from_secs(30), &AtomicBool::new(false)).unwrap();
+        assert_eq!((result.width, result.height), (192, 192));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
     }

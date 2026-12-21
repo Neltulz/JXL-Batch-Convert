@@ -151,6 +151,8 @@ mod image_metadata;
 #[allow(dead_code)]
 mod input_validation;
 #[cfg(windows)]
+mod windows_cloud;
+#[cfg(windows)]
 #[allow(dead_code)]
 mod jfif_lossy;
 #[cfg(windows)]
@@ -291,6 +293,8 @@ mod recovery_archive_review;
 mod recovery_archive_selection;
 #[cfg(all(windows, feature = "experimental-batch"))]
 mod recovery_commands;
+#[cfg(all(windows, feature = "experimental-batch"))]
+mod recovery_cleanup;
 #[cfg(windows)]
 mod recovery_handoff;
 mod recovery_inspection;
@@ -316,6 +320,12 @@ mod results_export_commands;
 mod retry;
 #[allow(dead_code)]
 mod saved_queue_commands;
+#[cfg(all(windows, feature = "experimental-batch"))]
+mod saved_for_later;
+#[cfg(all(windows, feature = "experimental-batch"))]
+mod saved_for_later_commands;
+#[cfg(windows)]
+mod user_protection;
 #[allow(dead_code)]
 mod saved_queue_export;
 #[allow(dead_code)]
@@ -398,6 +408,8 @@ pub fn run() {
                 iff_preview_commands::PreviewState::default(),
             ));
             let data = app.path().app_data_dir()?;
+            #[cfg(all(windows, feature = "experimental-batch"))]
+            app.manage(std::sync::Arc::new(recovery_cleanup::Reviews::default()));
             #[cfg(all(windows, feature = "experimental-batch"))]
             {
                 // Only an atomically created new directory can be attested as
@@ -543,12 +555,27 @@ pub fn run() {
         settings_commands::dismiss_original_reviews,
         #[cfg(windows)]
         batch_adapter::output_publication_blocked,
+        #[cfg(windows)]
+        saved_for_later_commands::list_saved_for_later,
+        #[cfg(windows)]
+        saved_for_later_commands::save_for_later,
+        #[cfg(windows)]
+        saved_for_later_commands::save_queued_for_later,
+        #[cfg(windows)]
+        saved_for_later_commands::restore_saved_for_later,
+        #[cfg(windows)]
+        saved_for_later_commands::forget_saved_for_later,
         batch_adapter::restore_renderer_session,
         batch_adapter::start_batch,
         batch_adapter::cancel_batch,
+        batch_adapter::cancel_background_moves,
         batch_adapter::pause_batch,
         #[cfg(windows)]
         recovery_commands::recover_queue,
+        #[cfg(windows)]
+        recovery_cleanup::preview_recovery_cleanup,
+        #[cfg(windows)]
+        recovery_cleanup::commit_recovery_cleanup,
         recovery_commands::initialize_recovery_registry,
         #[cfg(windows)]
         recovery_commands::archive_queue,
@@ -643,11 +670,26 @@ pub fn run() {
         settings_commands::dismiss_original_reviews,
         #[cfg(windows)]
         batch_adapter::output_publication_blocked,
+        #[cfg(windows)]
+        saved_for_later_commands::list_saved_for_later,
+        #[cfg(windows)]
+        saved_for_later_commands::save_for_later,
+        #[cfg(windows)]
+        saved_for_later_commands::save_queued_for_later,
+        #[cfg(windows)]
+        saved_for_later_commands::restore_saved_for_later,
+        #[cfg(windows)]
+        saved_for_later_commands::forget_saved_for_later,
         batch_adapter::restore_renderer_session,
         batch_adapter::start_batch,
         batch_adapter::cancel_batch,
+        batch_adapter::cancel_background_moves,
         batch_adapter::pause_batch,
         recovery_commands::recover_queue,
+        #[cfg(windows)]
+        recovery_cleanup::preview_recovery_cleanup,
+        #[cfg(windows)]
+        recovery_cleanup::commit_recovery_cleanup,
         recovery_commands::initialize_recovery_registry,
         recovery_commands::archive_queue,
         #[cfg(windows)]

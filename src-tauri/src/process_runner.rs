@@ -366,10 +366,21 @@ pub(crate) fn run_png_verification_binary(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<Vec<u8>, ToolError> {
+    run_png_verification_binary_with_input(executable, args, cancel, timeout, max_bytes, None)
+}
+
+pub(crate) fn run_png_verification_binary_with_input(
+    executable: &Path,
+    args: &[OsString],
+    cancel: &AtomicBool,
+    timeout: Duration,
+    max_bytes: usize,
+    input: Option<std::fs::File>,
+) -> Result<Vec<u8>, ToolError> {
     if max_bytes == 0 || max_bytes > crate::still_format::MAX_SAMPLE_BYTES * 9 / 8 + 1024 * 1024 {
         return Err(ToolError::OutputTooLarge);
     }
-    let (bytes, exceeded, _) = run_inner(executable, args, cancel, timeout, max_bytes, None, None)?;
+    let (bytes, exceeded, _) = run_inner(executable, args, cancel, timeout, max_bytes, None, input)?;
     if exceeded {
         Err(ToolError::OutputTooLarge)
     } else {

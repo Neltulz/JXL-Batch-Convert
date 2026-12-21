@@ -103,6 +103,7 @@ it('shows the effective JPEG pixel comparison and restores the saved fallback wh
   const model = new AppController();
   model.settings = applyPreset(model.settings, 'near-lossless');
   model.settings.compareNearLossless = true;
+  model.settings.compareJpegTranscode = false;
   const root = render(EncodingSettings, {
     get settings() { return model.settings; }, disabled: false,
     onchange: (settings: Settings) => { model.settings = settings; }

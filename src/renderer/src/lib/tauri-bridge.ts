@@ -86,10 +86,16 @@ export function installTauriBridge(): void {
     revealSavedOutput: (request) => invoke("reveal_saved_output", { request }),
     saveQueue: (request) => invoke("save_queue", { request }),
     loadQueue: () => invoke("load_queue"),
+    listSavedForLater: () => invoke('list_saved_for_later'),
+    saveForLater: (ids) => invoke('save_for_later', { ids }),
+    saveQueuedForLater: (request) => invoke('save_queued_for_later', { request }),
+    restoreSavedForLater: (ids, activeIds) => invoke('restore_saved_for_later', { ids, activeIds }),
+    forgetSavedForLater: (ids) => invoke('forget_saved_for_later', { ids }),
     dismissOriginalReviews: (ids) =>
       invoke("dismiss_original_reviews", { ids }),
     retryOriginal: (id) => invoke('retry_original', { id }),
     retryOriginalMoves: (ids) => invoke('retry_original_moves', { ids }),
+    cancelBackgroundMoves: (fileIds) => invoke('cancel_background_moves', { fileIds }),
     listRetryOriginals: () => invoke('list_retry_originals'),
     reviewOriginal: (id, action) => invoke("review_original", { id, action }),
     recoverQueue: (includeInterrupted, excludeIds) =>
@@ -101,6 +107,8 @@ export function installTauriBridge(): void {
     archiveQueue: () => invoke("archive_queue"),
     clearPreviousResults: () => invoke("clear_previous_results"),
     clearArchivedQueues: () => invoke("clear_archived_queues"),
+    previewRecoveryCleanup: () => invoke("preview_recovery_cleanup"),
+    commitRecoveryCleanup: (token) => invoke("commit_recovery_cleanup", { token }),
     exportResults: (entries) => invoke("export_results", { entries }),
     minimize: () => appWindow.minimize(),
     toggleMaximize: async () => {

@@ -26,6 +26,13 @@ export async function cleanup(): Promise<void> {
   for (const instance of instances.splice(0)) await unmount(instance);
   document.body.replaceChildren();
 }
+export function clickDialogButton(root: HTMLElement, label: string): void {
+  const button = [...root.querySelectorAll<HTMLButtonElement>('dialog[open] button')].find(
+    (item) => item.textContent?.trim() === label
+  );
+  if (!button) throw new Error(`Missing dialog button: ${label}`);
+  flushSync(() => button.click());
+}
 export function keyboard(node: HTMLElement, key: string, extra: KeyboardEventInit = {}): void {
   flushSync(() => {
     node.dispatchEvent(

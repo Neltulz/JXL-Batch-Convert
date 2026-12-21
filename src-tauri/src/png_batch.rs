@@ -6,7 +6,7 @@ use crate::{
     checkpoint::QueueCheckpoint,
     checkpointed_batch::{self, BatchError, Completed, Outcome},
     output_commit::{commit_png_with_policy, CommitReceipt, RenameRetry},
-    pixel_conversion::{convert_png_with_limit, PngEncoding, Tools},
+    pixel_conversion::{convert_png_with_budget, PngEncoding, Tools},
     resource_monitor::{self, ResourceReserves},
     source_identity::SourceIdentity,
 };
@@ -467,6 +467,11 @@ pub(crate) async fn execute_job(
         } else {
             crate::pixel_conversion::png_properties(&job.source, &job.expected_identity, child_cancel, encoding.assumes_untagged_srgb())?
         };
+        let png_limits = if is_jxl {
+            crate::png_samples::STANDARD
+        } else {
+            crate::png_samples::Limits::for_batch(dimensions.width, dimensions.height)?
+        };
         let mut estimate = crate::resource_estimate::estimate(
             job.expected_identity.size,
             reserves.job_memory_mib(),
@@ -490,7 +495,7 @@ pub(crate) async fn execute_job(
             crate::pixel_conversion::convert_jxl_with_limit(&job.source, directory, &job.journal_dir,
                 Tools { encoder: tools.encoder, decoder: tools.decoder, inspector: tools.inspector },
                 child_cancel, timeout, &job.expected_identity, encoding, Some(per_output))
-        } else { convert_png_with_limit(
+        } else { convert_png_with_budget(
             &job.source,
             directory,
             &job.journal_dir,
@@ -504,6 +509,7 @@ pub(crate) async fn execute_job(
             Some(&job.expected_identity),
             encoding,
             Some(per_output),
+            png_limits,
         ) };
         let mut destination = job.destination.clone();
         let selected = crate::near_comparison::select(

@@ -3,7 +3,7 @@ import { flushSync } from 'svelte';
 import OriginalReview from '../../src/renderer/src/components/OriginalReview.svelte';
 import { AppController } from '../../src/renderer/src/lib/controller.svelte';
 import type { OriginalReview as Review } from '../../src/shared/types';
-import { cleanup, render } from './helpers';
+import { cleanup, keyboard, render } from './helpers';
 
 afterEach(async () => {
   await cleanup();
@@ -16,6 +16,17 @@ const review = (action: Review['retryAction'] = 'move'): Review => ({
 });
 const api = (value: Record<string, unknown>) => Object.defineProperty(window, 'desktop', { configurable: true, value });
 
+it('provides expandable, readable full paths and reasons outside the tooltip', () => {
+  const model = new AppController();
+  const longPath = 'C:\\' + 'long-folder-'.repeat(35) + '\\photo.png';
+  model.sessionOriginalReviews['source-id'] = { review: { ...review(), sourcePath: longPath, reasons: ['Detailed reason'] }, canMove: false };
+  const root = render(OriginalReview, { model });
+  const details = root.querySelector<HTMLDetailsElement>('details')!;
+  expect(details.querySelector('summary')?.textContent).toBe('Details');
+  expect(details.textContent).toContain(longPath);
+  expect(details.textContent).toContain('Detailed reason');
+});
+
 it.each(['move', 'delete', 'recycle'] as const)('shows the exact original %s retry, guards double clicks, and never starts conversion', async (action) => {
   const model = new AppController();
   let finish!: (value: Review) => void;
@@ -25,8 +36,7 @@ it.each(['move', 'delete', 'recycle'] as const)('shows the exact original %s ret
   model.sessionOriginalReviews['source-id'] = { review: review(action), canMove: false };
   model.results['source-id'] = { name: 'photo.png', status: 'success', outputPath: review().outputPath };
   const root = render(OriginalReview, { model });
-  const button = [...root.querySelectorAll('button')].find((entry) => entry.textContent?.includes(`Retry original ${action}`))!;
-  expect(root.textContent).toContain('without reconverting');
+  const button = [...root.querySelectorAll('button')].find((entry) => entry.textContent?.includes(`Retry ${action}`))!;
   flushSync(() => button.click());
   expect(model.originalReviewBusy).toBe(true);
   await model.retryOriginal('source-id');
@@ -36,7 +46,7 @@ it.each(['move', 'delete', 'recycle'] as const)('shows the exact original %s ret
     flushSync();
     expect(model.originalReviewBusy).toBe(false);
   });
-  expect(root.textContent).not.toContain(`Retry original ${action}`);
+  expect(root.textContent).not.toContain(`Retry ${action}`);
   expect(startBatch).not.toHaveBeenCalled();
   expect(model.results['source-id'].status).toBe('success');
   expect(model.results['source-id'].original?.retryAction).toBeUndefined();
@@ -62,8 +72,7 @@ it('loads retry capabilities from the backend while historical records stay revi
   await model.refreshOriginalRetries();
   const root = render(OriginalReview, { model });
   expect(model.sessionOriginalReviews['source-id'].review.retryAction).toBe('recycle');
-  expect([...root.querySelectorAll('button')].filter((button) => button.textContent?.includes('Retry original'))).toHaveLength(1);
-  expect(root.textContent).toContain('Saved actions remain in Recovery across batches and restarts');
+  expect([...root.querySelectorAll('button')].filter((button) => button.textContent?.includes('Retry recycle'))).toHaveLength(1);
 });
 
 it('ignores stale retry listings after a new session or during conversion', async () => {
@@ -130,6 +139,20 @@ it('loads saved retries on startup in Recovery without changing files or startin
   await vi.waitFor(() => expect(model.sessionOriginalReviews[saved.id]).toBeDefined());
   const { default: RecoveryPanel } = await import('../../src/renderer/src/components/files/RecoveryPanel.svelte');
   const root = render(RecoveryPanel, { model });
+  const toolbar = root.querySelector('.recovery-toolbar')!;
+  expect(toolbar.textContent).toContain('Refresh original actions');
+  expect(toolbar.textContent).toContain('Original file review');
+  expect(toolbar.textContent).toContain('Dismiss all');
+  expect(toolbar.querySelector('article')).toBeNull();
+  expect(toolbar.closest('.recovery-scroll')).toBeNull();
+  expect(root.querySelector('.recovery-scroll .original-review article')).not.toBeNull();
+  const history = root.querySelector<HTMLElement>('[aria-label="Recovery history"]')!;
+  const divider = root.querySelector<HTMLElement>('[aria-label="Resize recovery history"]')!;
+  expect(history.closest('.recovery-scroll')).toBeNull();
+  expect(divider.getAttribute('aria-orientation')).toBe('horizontal');
+  const initialHeight = parseInt(history.style.height, 10);
+  keyboard(divider, 'ArrowUp');
+  expect(parseInt(history.style.height, 10)).toBe(initialHeight + 8);
   expect(root.textContent).toContain('Saved from an earlier batch or session');
   expect(root.textContent).not.toContain('Keep the original unless the JXL is smaller');
   expect(root.textContent).toContain(saved.destinationPath);

@@ -9,11 +9,11 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EncodingOverride {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distance: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<u8>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_bit_depth: Option<Value>,
 }
 impl EncodingOverride {
@@ -171,7 +171,7 @@ impl Choices {
 }
 /// Versioned, optional checkpoint payload. Its identity is evidence to compare
 /// against a fresh trusted observation, never authorization to resume work.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StoredChoices {
     pub version: u8,

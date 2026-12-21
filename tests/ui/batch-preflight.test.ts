@@ -36,7 +36,7 @@ it('reviews a mixed queue before submission and cancels without changing prior r
   expect(root.textContent).toContain('D:/check.exr');
   expect(root.textContent).toContain('Review the EXR channels');
   expect(root.textContent).toContain('Cannot convert .apng');
-  expect(root.textContent).toContain('Keep all originals');
+  expect(root.textContent).toContain('Move eligible originals');
   expect(root.textContent).toContain('Unsupported files may fail if you continue.');
   expect(model.running).toBe(false);
   expect(startBatch).not.toHaveBeenCalled();
@@ -93,12 +93,66 @@ it('does not submit changed settings or a changed selection after confirmation',
   expect(startBatch).not.toHaveBeenCalled();
 });
 
-it('explains eligibility, where recycled files are restored, and when the original is kept', () => {
-  const { model } = batch(['a.jpg'], { originalAction: 'recycle', protectedOriginalAction: 'archive' });
+it('keeps recycling, protected archiving and the size condition visible', () => {
+  const { model } = batch(['a.jpg'], {
+    originalAction: 'recycle', protectedOriginalAction: 'archive', protectedOriginalDestination: 'input'
+  });
   model.start();
-  const message = model.preflight!.originals.join(' ');
-  for (const phrase of ['separate folder beside the source', 'qualify after verification', 'retain the originals', 'unless the output is smaller'])
-    expect(message).toContain(phrase);
+  expect(model.preflight?.originals).toEqual([
+    expect.stringContaining('Recycle Bin. Restore returns them to a separate folder beside the source'),
+    expect.stringContaining('as .7z in each input folder and retain the originals'),
+    'Only recycle or archive when the output is smaller.',
+    expect.stringContaining('stay protected')
+  ]);
+  expect(model.preflight?.originalDetails[0]).toContain('qualify after verification of image data and metadata');
+  expect(model.preflight?.originalAction).toBe('recycle');
+});
+
+it('shows both move destinations and the protected policy for EXR and IFF', () => {
+  const { model } = batch(['a.exr', 'b.iff'], {
+    originalAction: 'move', originalSubfolder: 'Moved', protectedOriginalAction: 'move',
+    protectedOriginalDestination: 'custom', protectedCustomSubfolder: 'Review', keepOriginalIfNotSmaller: true
+  });
+  model.start();
+  expect(model.preflight?.originals).toEqual([
+    'Move eligible originals to “Moved” under each input folder.',
+    'Move eligible protected originals to “Review” under each input folder.',
+    expect.stringContaining('stay protected')
+  ]);
+  expect(model.preflight?.originalDetails).toContain('EXR and IFF files use the protected-original policy.');
+});
+
+it('describes protected moves to the input folder as keeping originals in place', () => {
+  const { model } = batch(['a.png'], {
+    originalAction: 'keep', protectedOriginalAction: 'move', protectedOriginalDestination: 'input'
+  });
+  model.start();
+  expect(model.preflight).toMatchObject({ originals: ['Keep all originals in place.'], originalDetails: [] });
+});
+
+it('combines verified and protected moves to the same destination', () => {
+  const { model } = batch(['a.png'], {
+    originalAction: 'move', originalSubfolder: 'Moved',
+    protectedOriginalAction: 'move', protectedOriginalDestination: 'configured'
+  });
+  model.start();
+  expect(model.preflight?.originals).toEqual([
+    'Move eligible originals, including protected files, to “Moved” under each input folder.',
+    expect.stringContaining('stay protected')
+  ]);
+});
+
+it.each([
+  ['skip', 'Skip when an output exists.'],
+  ['overwrite', 'Overwrite existing outputs.'],
+  ['rename-old', 'Rename the existing output on conflict.'],
+  ['rename-new', 'Rename the new output on conflict.']
+] as const)('describes the destination and the %s output policy', (existingAction, description) => {
+  const { model } = batch(['a.png'], { outputMode: 'specific', outputDir: 'D:/out', existingAction });
+  model.files[0].relativeDirectory = 'incoming';
+  model.start();
+  expect(model.preflight?.output).toBe(`D:/out (preserves relative folders). ${description}`);
+  expect(model.preflight?.outputOverwrite).toBe(existingAction === 'overwrite');
 });
 
 it('allows deliberately retrying a recovered file with its selected policy', async () => {
@@ -157,9 +211,8 @@ it.each(['skip', 'overwrite', 'rename-old'] as const)('blocks duplicate planned 
     existingAction, stripFilenameBrackets: true, appendNames: false
   });
   await model.start();
-  expect(model.preflight?.issues.map(issue => issue.reason)).toEqual([
-    expect.stringContaining('Duplicate planned output'), expect.stringContaining('Duplicate planned output')
-  ]);
+  const conflict = expect.objectContaining({ blocking: true, reason: expect.stringContaining('Duplicate planned output') });
+  expect(model.preflight?.issues).toEqual([conflict, conflict]);
   await model.continueBatch();
   expect(startBatch).not.toHaveBeenCalled();
 });
@@ -296,7 +349,7 @@ it('compares PNG tags only when source properties cannot affect the filename', a
 it.each(['overwrite', 'rename-old'] as const)('reserves the fixed e7 JPEG fallback under %s', async existingAction => {
   const { model, startBatch } = batch(['photo.jpg', 'photo [JPEG transcode e7].png'], {
     existingAction, appendNames: false, stripFilenameBrackets: false, effort: 5,
-    forceVardct: true, jpegFallback: true, distance: 1, outputBitDepth: 'auto'
+    forceVardct: true, jpegFallback: true, compareNearLossless: false, compareJpegTranscode: false, distance: 1, outputBitDepth: 'auto'
   });
   await model.start();
   expect(model.preflight?.issues.filter(issue => issue.reason.includes('Duplicate planned output'))).toHaveLength(2);

@@ -32,7 +32,7 @@ it.each(['default', 'near-lossless'] as const)('mounts quality controls after lo
   expect(headings).toContain('Lossless comparison');
   const comparison = [...panel.querySelectorAll('h3')].find((heading) => heading.textContent === 'Lossless comparison')!.closest('section')!;
   expect(comparison.querySelector<HTMLInputElement>('input[type="checkbox"]')?.disabled).toBe(false);
-  expect(comparison.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(false);
+  expect(comparison.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(true);
   expect(panel.querySelector('[aria-label="Quality shortcuts"]')).not.toBeNull();
   expect(panel.querySelector('[aria-label="Effort slider"]')).not.toBeNull();
 });

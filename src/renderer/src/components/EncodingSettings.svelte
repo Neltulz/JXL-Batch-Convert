@@ -2,7 +2,7 @@
   import type { AppInfo, EncoderCapabilityInfo, InputFile, Settings } from '../../../shared/types';
   import { applyPreset, defaultSettings, matchingPreset } from '../../../shared/settings';
   import { readActiveTab, saveActiveTab } from '../lib/preferences/active-tabs';
-  import { resetEncodingPage, type EncodingPage } from '../../../shared/encoding-settings';
+  import { resetAllEncodingPages, resetEncodingPage, type EncodingPage } from '../../../shared/encoding-settings';
   const defaults = defaultSettings();
   import { Button, Checkbox, Select } from './ui/controls';
   import { ResponsiveField } from './ui/layout';
@@ -37,6 +37,8 @@
   } = $props();
   let activeSection = $state(readActiveTab('encoding'));
   let pendingReset = $state<EncodingPage | null>(null);
+  let confirmResetAll = $state(false);
+  let confirmUnsupportedReset = $state(false);
   const pageDefaults = $derived(
     resetEncodingPage(settings, activeSection as EncodingPage, cpu?.recommendedJobs)
   );
@@ -44,6 +46,10 @@
     (Object.keys(settings) as (keyof Settings)[]).every(
       (key) => settings[key] === pageDefaults[key]
     )
+  );
+  const allDefaults = $derived(resetAllEncodingPages(settings, cpu?.recommendedJobs));
+  const allPagesDefault = $derived(
+    (Object.keys(settings) as (keyof Settings)[]).every((key) => settings[key] === allDefaults[key])
   );
   const tabs = [
     { id: 'quality', label: 'Quality' },
@@ -152,12 +158,20 @@
         <div class="encoding-actions">
           <Button
             size="sm"
+            variant="danger"
+            disabled={disabled || allPagesDefault}
+            onclick={() => (confirmResetAll = true)}
+          >Reset all pages</Button>
+          <Button
+            size="sm"
+            variant="danger"
             disabled={disabled || pageIsDefault}
             onclick={() => (pendingReset = activeSection as EncodingPage)}
           >
             Reset this page's settings
           </Button>
         </div>
+        <div class="settings-page-scroll">
         <fieldset class="tab-content" {disabled}>
           {#if checkingCapabilities}<p class="hint" role="status">
               Checking selected encoder options…
@@ -169,7 +183,7 @@
             <p class="hint">
               The selected encoder does not support some configured options.
             </p>
-            <Button onclick={resetUnsupported}>Reset unsupported options</Button>
+            <Button variant="danger" onclick={() => (confirmUnsupportedReset = true)}>Reset unsupported options</Button>
           {/if}
           {#if unsupported('--keep_invisible') && !onlyJpegTranscode}
             <p class="hint">
@@ -366,6 +380,7 @@
             <ResourceLimits {settings} {update} />
           {/if}
         </fieldset>
+        </div>
       </div>
     </div>
   </div>
@@ -374,6 +389,7 @@
 {#if pendingReset}
   <ConfirmDialog
     open
+    destructive
     title="Reset page settings?"
     message={`Reset ${tabs.find((tab) => tab.id === pendingReset)?.label ?? 'this page'} settings to their defaults? Other pages will not change.`}
     confirmLabel="Reset settings"
@@ -385,15 +401,48 @@
     }}
   />
 {/if}
+{#if confirmResetAll}
+  <ConfirmDialog
+    open
+    destructive
+    title="Reset all encoding pages?"
+    message="Reset Quality, CPU & Jobs, Advanced Encoding, and Resource Limits to their defaults? Output, other application settings, and per-file choices will not change."
+    confirmLabel="Reset all pages"
+    oncancel={() => (confirmResetAll = false)}
+    onconfirm={() => {
+      confirmResetAll = false;
+      if (!disabled) onchange(resetAllEncodingPages(settings, cpu?.recommendedJobs));
+    }}
+  />
+{/if}
+{#if confirmUnsupportedReset}
+  <ConfirmDialog
+    open
+    destructive
+    title="Reset unsupported options?"
+    message="Reset the unsupported configured encoder options to their defaults? Your current values for those options will be lost."
+    confirmLabel="Reset options"
+    oncancel={() => (confirmUnsupportedReset = false)}
+    onconfirm={() => {
+      confirmUnsupportedReset = false;
+      if (!disabled) resetUnsupported();
+    }}
+  />
+{/if}
 
 <style>
   .encoding-settings {
     min-width: 0;
+    height: 100%;
+    min-height: 0;
   }
   .encoding-actions {
     display: flex;
+    flex: none;
     justify-content: flex-end;
-    margin-bottom: 16px;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: var(--section-space) var(--section-space) 16px 0;
   }
   fieldset {
     padding: 0;
@@ -401,20 +450,38 @@
   .encoding-layout-container {
     container-type: inline-size;
     min-width: 0;
+    height: 100%;
   }
   .encoding-layout {
     display: grid;
+    height: 100%;
+    min-height: 0;
     grid-template-columns: minmax(130px, 180px) minmax(0, 1fr);
-    align-items: start;
+    grid-template-rows: minmax(0, 1fr);
+    align-items: stretch;
     gap: var(--section-space);
+    padding: 0 0 0 var(--section-space);
   }
-  [role='tabpanel'] {
+  [role='tabpanel']:not([hidden]) {
+    display: flex;
+    flex-direction: column;
     min-width: 0;
+    min-height: 0;
+  }
+  .settings-page-scroll {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    overflow: auto;
+    scrollbar-gutter: stable both-edges;
+    padding-inline-end: var(--section-space);
+    padding-block-end: var(--section-space);
   }
   @container (max-width: 800px) {
     .encoding-layout {
       grid-template-columns: minmax(0, 1fr);
-      gap: var(--row-space);
+      grid-template-rows: auto minmax(0, 1fr);
+      row-gap: 0;
     }
   }
   .tab-content {

@@ -1836,7 +1836,7 @@ pub(crate) fn convert_png_with_limit(
         expected, encoding, output_limit, crate::png_samples::STANDARD)
 }
 
-fn convert_png_with_budget(
+pub(crate) fn convert_png_with_budget(
     source: &Path,
     destination_dir: &Path,
     journal_dir: &Path,
@@ -1864,6 +1864,7 @@ fn convert_png_with_budget(
         return Err(invalid("Source changed since it was added to the batch"));
     }
     let (info, assumed_srgb) = inspect_png_bounded(source, encoding.assumes_untagged_srgb(), limits.encoded as u64)?;
+    let png_limit = limits.decoder_limit(&info)?;
     let output_depth = encoding.encoder().output_bit_depth.resolve(info.depth);
     #[cfg(windows)]
     let _source_pin = snapshot.pin_read_only(cancelled)?;
@@ -1900,17 +1901,6 @@ fn convert_png_with_budget(
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::TimedOut, "PNG verification deadline expired")
             })?;
-        let sample_bytes = (info.width as usize)
-            .checked_mul(info.height as usize)
-            .and_then(|v| v.checked_mul(if info.has_alpha { 4 } else { 3 }))
-            .and_then(|v| v.checked_mul((info.depth / 8) as usize))
-            .filter(|v| *v <= limits.samples)
-            .ok_or_else(|| invalid("PNG samples exceed verification size limit"))?;
-        let png_limit = sample_bytes
-            .checked_add(sample_bytes / 8)
-            .and_then(|v| v.checked_add(1024 * 1024))
-            .map(|v| v.min(limits.encoded))
-            .ok_or_else(|| invalid("PNG verification limit overflow"))?;
         let decoded = crate::process_runner::run_png_verification_binary(
             tools.decoder,
             &[
@@ -1991,12 +1981,21 @@ mod tests {
         let paths = std::env::var_os("JXL_TEST_PNGS").expect("PNG sources");
         for source in std::env::split_paths(&paths) {
             let identity = SourceSnapshot::capture(&source, &cancel).unwrap().identity;
-            let result = convert_png_with_limit(&source, &root, &root.join("journal"), Tools {
-                encoder: &bin.join("cjxl.exe"), decoder: &bin.join("djxl.exe"), inspector: &bin.join("jxlinfo.exe"),
-            }, &cancel, Duration::from_secs(180), Some(&identity), &encoding, Some(128 * 1024 * 1024));
-            assert!(result.is_ok(), "{}: {:?}", source.display(), result.err());
+            let (dimensions, _) = png_properties(&source, &identity, &cancel, true).unwrap();
+            let limits = crate::png_samples::Limits::for_batch(dimensions.width, dimensions.height).unwrap();
+            let resources = crate::resource_estimate::estimate(identity.size, 512, Some(dimensions)).unwrap();
+            assert!(crate::resource_estimate::available_memory().unwrap() >= resources.memory_bytes + 1024 * 1024 * 1024);
+            for candidate in [&encoding, &crate::near_comparison::lossless(&encoding).unwrap()] {
+                let result = convert_png_with_budget(&source, &root, &root.join("journal"), Tools {
+                    encoder: &bin.join("cjxl.exe"), decoder: &bin.join("djxl.exe"), inspector: &bin.join("jxlinfo.exe"),
+                }, &cancel, Duration::from_secs(180), Some(&identity), candidate, Some(resources.output_bytes), limits)
+                    .unwrap_or_else(|error| panic!("{}: {error}", source.display()));
+                eprintln!("{} distance {} verified {} bytes", source.display(), candidate.encoder().distance, result.output_bytes());
+                result.discard().unwrap();
+            }
             assert_eq!(SourceSnapshot::capture(&source, &cancel).unwrap().identity, identity);
         }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

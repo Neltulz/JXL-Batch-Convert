@@ -290,9 +290,11 @@ fn verified_raster_binds_delete_and_recycle_to_unchanged_files() {
     let published = AutomaticReceipt::raster(published, &decoder, &inspector, false, &cancel)
         .err()
         .unwrap();
-    let verified = AutomaticReceipt::raster(published, &decoder, &inspector, true, &cancel)
-        .ok()
-        .unwrap();
+    let verified = super::tests::briefly_locked(&output, || {
+        AutomaticReceipt::raster(published, &decoder, &inspector, true, &cancel)
+    })
+    .ok()
+    .unwrap();
     let delete = || assess_automatic_verified_delete(&verified, &root, true, false, &cancel);
     assert_eq!(delete().unwrap().unwrap().action(), Action::Delete);
     assert_eq!(

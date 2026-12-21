@@ -23,7 +23,7 @@ pub(crate) fn recovery_policy_is_durable(root: &std::path::Path) -> bool {
     !crate::recovered_registry::requires_global_safe_policy(root)
 }
 
-fn trusted(window: &WebviewWindow) -> Result<(), String> {
+pub(crate) fn trusted(window: &WebviewWindow) -> Result<(), String> {
     let url = window.url().map_err(|_| "Untrusted window.")?;
     if !crate::batch_adapter::trusted_url(window.label(), &url) {
         return Err("Untrusted window.".into());
@@ -57,7 +57,7 @@ pub async fn initialize_recovery_registry(
         Ok("legacy-history-unresolved".into())
     }).await
 }
-async fn run<T: Send + 'static>(
+pub(crate) async fn run<T: Send + 'static>(
     timeout: Duration,
     operation: impl FnOnce(Arc<AtomicBool>) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {

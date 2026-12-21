@@ -56,7 +56,7 @@
 </section>
 
 <style>
-  .recovery { padding: 12px 18px; overflow: auto; flex: 0 1 auto; }
+  .recovery { padding: 12px 18px; overflow: auto; scrollbar-gutter: stable both-edges; flex: 0 1 auto; }
   h2 { font-size: 1rem; margin: 0 0 0.5rem; }
   p { color: var(--muted); }
   ul { padding-inline-start: 1.2rem; }

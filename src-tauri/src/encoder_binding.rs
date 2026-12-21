@@ -7,8 +7,7 @@ use std::{
 };
 pub const MISMATCH: &str = "The configured encoder is not the bundled encoder.";
 pub fn require_bundled(settings: &Settings, bundled: &Path) -> Result<(), &'static str> {
-    let value = serde_json::to_value(settings).map_err(|_| MISMATCH)?;
-    let configured = value["cjxlPath"].as_str().ok_or(MISMATCH)?;
+    let configured = settings.encoder_path();
     let bundled = bundled.to_str().ok_or(MISMATCH)?;
     if configured.is_empty()
         || !Path::new(configured).is_absolute()
@@ -41,10 +40,7 @@ pub fn resolve(
     if require_bundled(settings, bundled).is_ok() {
         return Ok((bundled.to_owned(), None));
     }
-    let value = serde_json::to_value(settings).map_err(|_| "Invalid encoder settings.")?;
-    let configured = value["cjxlPath"]
-        .as_str()
-        .ok_or("Invalid encoder settings.")?;
+    let configured = settings.encoder_path();
     let grant = grants.resolve(Path::new(configured)).map_err(|_| {
         "Select the custom encoder again to authorize it for this session.".to_owned()
     })?;

@@ -3,12 +3,14 @@
   import type { AppController } from '../../lib/controller.svelte';
   import { bytes } from '../../lib/format';
   import Button from '../ui/controls/Button.svelte';
+  import ConfirmDialog from '../ui/overlays/ConfirmDialog.svelte';
 
   let { model, results, archivePath }: {
     model: AppController;
     results: ConversionResult[];
     archivePath?: string;
   } = $props();
+  let confirmClear = $state(false);
 </script>
 
 <Button onclick={() => model.exportResults(results)}>
@@ -16,12 +18,19 @@
 </Button>
 {#if !archivePath}
   <Button
+    variant="danger"
     disabled={model.running}
     tooltip="Hide these results and keep the recovery records."
-    onclick={() => model.clearPreviousResults()}
+    onclick={() => (confirmClear = true)}
   >
     Clear previous results
   </Button>
+{/if}
+{#if confirmClear}
+  <ConfirmDialog open destructive title="Clear previous results?"
+    message="Hide the previous batch results? The recovery records and image files will be kept."
+    confirmLabel="Clear results" oncancel={() => (confirmClear = false)}
+    onconfirm={() => { confirmClear = false; if (!model.running) void model.clearPreviousResults(); }} />
 {/if}
 <ul>
   {#each results as result, resultIndex}<li>

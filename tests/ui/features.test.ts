@@ -7,7 +7,7 @@ import ConversionLog from '../../src/renderer/src/components/ConversionLog.svelt
 import AboutDialog from '../../src/renderer/src/components/AboutDialog.svelte';
 import { AppController } from '../../src/renderer/src/lib/controller.svelte';
 import { applyPreset, defaultSettings } from '../../src/shared/settings';
-import { cleanup, installPopoverStub, render } from './helpers';
+import { cleanup, clickDialogButton, installPopoverStub, render } from './helpers';
 
 afterEach(async () => {
   await cleanup();
@@ -326,10 +326,39 @@ it('removes individual queued files with the shared icon button and blocks remov
     model.running = false;
   });
   flushSync(() => remove.click());
+  expect(model.files).toHaveLength(1);
+  clickDialogButton(root, 'Cancel');
+  expect(model.selectedId).toBe('one');
+  expect(model.statuses).toEqual({ one: 'success' });
+  flushSync(() => remove.click());
+  clickDialogButton(root, 'Remove file');
   expect(model.files).toHaveLength(0);
   expect(model.statuses).toEqual({});
   expect(model.selectedId).toBe('');
-  expect(root.textContent).toContain('Drop your images here');
+  expect(root.textContent).toContain('Drop images here');
+});
+it.each([
+  ['Clear queue', 'Clear queue', 'clearFiles'],
+  ['Load queue…', 'Load queue…', 'loadQueue'],
+  ['Remove selected', 'Remove selected', 'removeSelected']
+] as const)('requires confirmation before %s changes an existing queue', (label, confirm, method) => {
+  const model = new AppController();
+  model.files = ['a', 'b'].map((id) => ({
+    id, name: id + '.png', path: 'E:\\' + id + '.png', directory: 'E:\\', extension: '.png', size: 1
+  }));
+  model.selectedId = 'a';
+  const action = vi.spyOn(model, method).mockResolvedValue(undefined);
+  const root = render(FileQueue, { model });
+  const button = root.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+  flushSync(() => button.click());
+  clickDialogButton(root, 'Cancel');
+  expect(action).not.toHaveBeenCalled();
+  expect(model.files.map((file) => file.id)).toEqual(['a', 'b']);
+  flushSync(() => button.click());
+  expect(action).not.toHaveBeenCalled();
+  clickDialogButton(root, confirm);
+  expect(action).toHaveBeenCalledOnce();
+  if (method === 'removeSelected') expect(action).toHaveBeenCalledWith();
 });
 it.each([false, true])(
   'clears log entries and the completed/stopped batch summary (cancelled=%s)',
@@ -348,6 +377,8 @@ it.each([false, true])(
     const root = render(ConversionLog, { model });
     expect(root.querySelector('.summary')).not.toBeNull();
     flushSync(() => root.querySelector('button')!.click());
+    expect(model.logs).toHaveLength(1);
+    clickDialogButton(root, 'Clear log');
     expect(model.logs).toEqual([]);
     expect(model.summary).toBeNull();
     expect(root.querySelector('.summary')).toBeNull();

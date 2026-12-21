@@ -3,7 +3,7 @@ import { AppController } from '../../src/renderer/src/lib/controller.svelte';
 import type { OriginalReview } from '../../src/shared/types';
 import { flushSync } from 'svelte';
 import RecoveryPanel from '../../src/renderer/src/components/files/RecoveryPanel.svelte';
-import { cleanup, render } from './helpers';
+import { cleanup, clickDialogButton, render } from './helpers';
 
 afterEach(async () => {
   await cleanup();
@@ -149,22 +149,19 @@ it('routes saved and archived Show output buttons through trusted record selecto
     }
   ];
   const root = render(RecoveryPanel, { model });
-  for (const label of ['Previous batch results', 'Archived batch records', 'trusted-archive.json'])
-    flushSync(() =>
-      [...root.querySelectorAll<HTMLElement>('[role="button"]')]
-        .find((item) => item.textContent?.includes(label))!
-        .click()
-    );
-  const buttons = [...root.querySelectorAll('button')].filter(
+  flushSync(() => root.querySelector<HTMLButtonElement>('#recovery-history-results-tab')!.click());
+  const showOutput = () => [...root.querySelectorAll('button')].find(
     (button) => button.textContent?.trim() === 'Show output'
-  );
-  expect(buttons).toHaveLength(2);
-  flushSync(() => buttons[0].click());
+  )!;
+  flushSync(() => showOutput().click());
   expect(revealSavedOutput).toHaveBeenLastCalledWith({
     resultIndex: 0,
     expectedOutputPath: 'C:\\out\\saved.jxl'
   });
-  flushSync(() => buttons[1].click());
+  flushSync(() => root.querySelector<HTMLButtonElement>('#recovery-history-archives-tab')!.click());
+  flushSync(() => [...root.querySelectorAll<HTMLElement>('[role="button"]')]
+    .find((item) => item.textContent?.includes('trusted-archive.json'))!.click());
+  flushSync(() => showOutput().click());
   expect(revealSavedOutput).toHaveBeenLastCalledWith({
     archivePath: 'trusted-archive.json',
     resultIndex: 0,
@@ -185,19 +182,19 @@ it('clears each recovery history section after the main process confirms it', as
   const root = render(RecoveryPanel, { model });
   const button = (text: string) =>
     [...root.querySelectorAll('button')].find((item) => item.textContent?.trim() === text)!;
-  flushSync(() =>
-    [...root.querySelectorAll<HTMLElement>('[role="button"]')]
-      .find((item) => item.textContent?.includes('Previous batch results'))!
-      .click()
-  );
+  flushSync(() => root.querySelector<HTMLButtonElement>('#recovery-history-results-tab')!.click());
   flushSync(() => button('Clear previous results').click());
+  clickDialogButton(root, 'Cancel');
+  expect(clearPreviousResults).not.toHaveBeenCalled();
+  flushSync(() => button('Clear previous results').click());
+  clickDialogButton(root, 'Clear results');
   await vi.waitFor(() => expect(model.previousResults).toEqual([]));
-  flushSync(() =>
-    [...root.querySelectorAll<HTMLElement>('[role="button"]')]
-      .find((item) => item.textContent?.includes('Archived batch records'))!
-      .click()
-  );
+  flushSync(() => root.querySelector<HTMLButtonElement>('#recovery-history-archives-tab')!.click());
   flushSync(() => button('Clear archived records').click());
+  clickDialogButton(root, 'Cancel');
+  expect(clearArchivedQueues).not.toHaveBeenCalled();
+  flushSync(() => button('Clear archived records').click());
+  clickDialogButton(root, 'Clear records');
   await vi.waitFor(() => expect(model.archivedQueues).toEqual([]));
   expect(clearPreviousResults).toHaveBeenCalledOnce();
   expect(clearArchivedQueues).toHaveBeenCalledOnce();

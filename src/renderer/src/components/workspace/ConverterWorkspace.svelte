@@ -7,7 +7,7 @@
   import ResizableLogPanel from '../ResizableLogPanel.svelte';
   import RecoveryPanel from '../files/RecoveryPanel.svelte';
   import FileQueue from '../FileQueue.svelte';
-  import ConversionLog from '../ConversionLog.svelte';
+  import LogSidebar from '../LogSidebar.svelte';
   import EncodingSettings from '../EncodingSettings.svelte';
   import OutputSettings from '../OutputSettings.svelte';
   import Button from '../ui/controls/Button.svelte';
@@ -43,7 +43,8 @@
 </script>
 
 {#snippet settings()}
-  <div class="settings-scroll">
+  <div class="settings-layout">
+    <div class="main-tabs">
     <SettingsTabs
       label="Settings"
       idPrefix="main-settings"
@@ -55,7 +56,9 @@
       bind:value={settingsTab}
       onvaluechange={(value) => saveActiveTab('main', value)}
     />
+    </div>
     <div
+      class="settings-panel encoding-panel"
       role="tabpanel"
       id="main-settings-encoding-panel"
       aria-labelledby="main-settings-encoding-tab"
@@ -75,6 +78,7 @@
       {:else}<p class="hint" role="status">Loading settings…</p>{/if}
     </div>
     <div
+      class="settings-panel output-panel"
       role="tabpanel"
       id="main-settings-output-panel"
       aria-labelledby="main-settings-output-tab"
@@ -85,6 +89,7 @@
         </p>{/if}
     </div>
     <div
+      class="settings-panel recovery-panel"
       role="tabpanel"
       id="main-settings-recovery-panel"
       aria-labelledby="main-settings-recovery-tab"
@@ -141,7 +146,7 @@
       <FileQueue {model} />
     </Drawer>
     <Drawer id="log-drawer" title="Conversion log" side="right" bind:open={logOpen}>
-      <ConversionLog {model} />
+      <LogSidebar {model} />
     </Drawer>
   {/if}
 </div>
@@ -171,6 +176,22 @@
     min-height: 0;
     min-width: 0;
     overflow: hidden;
+  }
+  .settings-layout {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+    min-height: 0;
+  }
+  .main-tabs {
+    flex: none;
+    padding: var(--section-space) var(--section-space) 0;
+  }
+  .settings-panel:not([hidden]) {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
   }
   .panel-toggles {
     display: flex;

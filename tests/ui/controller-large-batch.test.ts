@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { AppController } from '../../src/renderer/src/lib/controller.svelte';
 
 it('reports conversion and output publication as separate phases', () => {
@@ -74,7 +74,7 @@ it('retains large-batch outcomes while updating moved and archived originals', (
 });
 
 
-it('offers another conversion for retained files and removes only successes when requested', () => {
+it('saves successful conversions before removing them from the queue', async () => {
   const model = new AppController();
   model.files = [
     { id: 'a', path: 'C:\\in\\a.png', name: 'a.png', directory: 'C:\\in', extension: '.png', size: 1 },
@@ -85,8 +85,12 @@ it('offers another conversion for retained files and removes only successes when
   model.statuses = { a: 'success', b: 'error' };
   expect(model.startableFiles.map((file) => file.id)).toEqual(['b']);
   model.clearSuccessful = true;
-  Object.defineProperty(window, 'desktop', { configurable: true, value: { bootstrap: () => Promise.reject(new Error('offline')) } });
+  model.restoreSessionBatch(['a', 'b'], ['a'], true);
+  const saveForLater = vi.fn().mockResolvedValue({ entries: [{ id: 'saved-a', path: 'C:\\in\\a.png', name: 'a.png', size: 1 }], savedIds: ['a'], errors: [] });
+  Object.defineProperty(window, 'desktop', { configurable: true, value: { saveForLater, bootstrap: () => Promise.reject(new Error('offline')) } });
   model.handleConversion({ type: 'finished', summary: { succeeded: 1, failed: 1, skipped: 0, cancelled: false } });
-  expect(model.files.map((file) => file.id)).toEqual(['b']);
+  expect(model.files.map((file) => file.id)).toEqual(['a', 'b']);
+  await vi.waitFor(() => expect(model.files.map((file) => file.id)).toEqual(['b']));
+  expect(saveForLater).toHaveBeenCalledWith(['a']);
   Reflect.deleteProperty(window, 'desktop');
 });

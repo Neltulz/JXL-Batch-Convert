@@ -354,12 +354,20 @@ impl MixedReceipt {
     /// Correlate saved results with one publication, even if another batch uses
     /// the same catalog ID and destination. This identifier grants no authority.
     #[cfg(windows)]
-    fn publication_id(&self) -> Option<&str> {
+    pub(crate) fn publication_id(&self) -> Option<&str> {
         match self {
             Self::PixelLosslessComparison(inner) => inner.publication_id(),
             Self::Jpeg(value) => crate::original_retry_store::id(value.commit()).ok(),
             Self::Png(Some(v)) | Self::PngLosslessComparison(Some(v)) | Self::Raster(Some(v))
             | Self::Exr(Some(v)) | Self::Iff(Some(v)) => crate::original_retry_store::id(v).ok(),
+            Self::Still(Some(v)) => crate::original_retry_store::id(&v.commit).ok(),
+            Self::Heic(Some(v)) => crate::original_retry_store::id(&v.commit).ok(),
+            Self::JpegComparison(v) | Self::JpegFallback(Some(v)) => crate::original_retry_store::publication_id(&v.intent_path).ok(),
+            Self::Jxr(Some(v)) => crate::original_retry_store::publication_id(&v.intent_path).ok(),
+            Self::Avif(Some(v)) => crate::original_retry_store::publication_id(&v.intent_path).ok(),
+            Self::LossyJfif(Some(v)) => crate::original_retry_store::publication_id(&v.intent_path).ok(),
+            Self::LossyExr(Some(v)) => crate::original_retry_store::publication_id(&v.intent_path).ok(),
+            Self::IffRgba16(Some(v)) => crate::original_retry_store::publication_id(&v.intent_path).ok(),
             Self::Webp(Some(v)) => v.pending.as_ref()?.publication_id(),
             Self::Tga(Some(v)) => v.pending.as_ref()?.publication_id(),
             Self::BmpPixel(Some(v)) => v.pending.as_ref()?.publication_id(),

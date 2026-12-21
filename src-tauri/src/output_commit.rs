@@ -3,7 +3,7 @@
 //! A synced intent precedes no-clobber publication. A synced completion marker
 //! follows it. Recovery only returns untrusted records for review: it never
 //! publishes, removes, moves, or resumes any action. Neither outcome authorizes
-//! action on an original. Journal creation holds checked non-reparse directory
+//! action on an original. Journal creation holds checked directory
 //! handles against rename and syncs each record. Windows does not provide a
 //! portable, reliable parent directory fsync here, so metadata durability over
 //! power loss still requires further work before production use.
@@ -40,7 +40,7 @@ pub(crate) mod journal_io {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
         FILE_SHARE_WRITE,
     };
@@ -55,7 +55,7 @@ pub(crate) mod journal_io {
             .unwrap_or(&value)
             .to_ascii_lowercase())
     }
-    fn actual_path(file: &File) -> io::Result<PathBuf> {
+    pub(crate) fn actual_path(file: &File) -> io::Result<PathBuf> {
         let mut bytes = vec![0u16; 32768];
         let size = unsafe {
             GetFinalPathNameByHandleW(
@@ -103,13 +103,9 @@ pub(crate) mod journal_io {
     }
     fn checked_file(file: &File, expected: &Path) -> io::Result<()> {
         let metadata = file.metadata()?;
-        if !metadata.is_file()
-            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            || normal(&actual_path(file)?)? != normal(expected)?
-        {
-            return Err(invalid(
-                "Journal record path is ambiguous or a reparse point",
-            ));
+        crate::windows_cloud::validate(file, metadata.file_attributes())?;
+        if !metadata.is_file() || normal(&actual_path(file)?)? != normal(expected)? {
+            return Err(invalid("Journal record path is ambiguous"));
         }
         Ok(())
     }
@@ -135,11 +131,11 @@ pub(crate) mod journal_io {
                 {
                     return Err(io::Error::last_os_error());
                 }
+                crate::windows_cloud::validate(&file, info.dwFileAttributes)?;
                 if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
-                    || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
                     || normal(&actual_path(&file)?)? != normal(&component)?
                 {
-                    return Err(invalid("Journal directory is ambiguous or a reparse point"));
+                    return Err(invalid("Directory path is ambiguous"));
                 }
                 ancestors.push(file);
             }

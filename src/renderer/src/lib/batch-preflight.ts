@@ -2,7 +2,7 @@ import type { AppInfo, ConversionResult, EncoderCapabilityInfo, FileDetails, Inp
 import { duplicateOutputs } from './preflight-output';
 import { admissionIssue, formatIssue, sourceIssue } from './preflight-formats';
 
-type Issue = { path: string; reason: string; category: 'Needs review' | 'Unsupported' };
+type Issue = { path: string; reason: string; category: 'Needs review' | 'Unsupported'; blocking?: boolean };
 export interface BatchPreflight {
   checkingPublication?: boolean;
   ready: number;
@@ -12,45 +12,63 @@ export interface BatchPreflight {
   excluded: number;
   issues: Issue[];
   blockers: string[];
+  originalAction: Settings['originalAction'];
   originals: string[];
+  originalDetails: string[];
   output: string;
+  outputOverwrite: boolean;
   encoderWarning?: string;
 }
 
-function originals(s: Settings): string[] {
+function originalPolicy(s: Settings, candidates: InputFile[]): Pick<BatchPreflight, 'originals' | 'originalDetails'> {
+  const archiveProtected = s.protectOriginals && s.protectedOriginalAction === 'archive';
+  const moveProtected = s.protectOriginals && s.protectedOriginalAction === 'move' && s.protectedOriginalDestination !== 'input';
+  if (s.originalAction === 'keep' && !archiveProtected && !moveProtected)
+    return { originals: ['Keep all originals in place.'], originalDetails: [] };
+
   const folder = s.protectedOriginalDestination === 'custom' ? s.protectedCustomSubfolder : s.originalSubfolder;
-  const protectedAction = s.protectedOriginalAction;
-  if (s.originalAction === 'keep' && (!s.protectOriginals || protectedAction === 'keep'))
-    return ['Keep all originals in place.'];
-  const lines = [{
-    keep: 'Keep eligible originals in place.',
+  const sharedMove = s.originalAction === 'move' && moveProtected && folder === s.originalSubfolder;
+  const originals = [sharedMove ? `Move eligible originals, including protected files, to “${folder}” under each input folder.` : {
+    keep: 'Keep verified originals in place.',
     move: `Move eligible originals to “${s.originalSubfolder}” under each input folder.`,
-    recycle: 'Send eligible originals to the Recycle Bin. Restored files go to a separate folder beside the source.',
+    recycle: 'Send eligible originals to the Recycle Bin. Restore returns them to a separate folder beside the source.',
     delete: 'Permanently delete eligible originals.'
   }[s.originalAction]];
-  if (s.originalAction !== 'keep') {
-    lines.push('Exactly reconstructable JPEGs and supported static PNGs and TIFFs qualify after verification of image data and metadata.');
-    lines.push(s.assumeUntaggedSrgb && s.allowAssumedSrgbOriginalActions
-      ? 'Untagged PNG, BMP, GIF, WebP, TGA and TIFF can also qualify. Their original color space is assumed to be sRGB.'
-      : 'Untagged images that rely on an sRGB assumption stay protected.');
+  if (archiveProtected) {
+    const destination = s.protectedOriginalDestination === 'input' ? 'each input folder' : `“${folder}” under each input folder`;
+    originals.push(`Archive eligible protected files as .7z in ${destination} and retain the originals.`);
+  } else if (moveProtected && !sharedMove) {
+    originals.push(`Move eligible protected originals to “${folder}” under each input folder.`);
+  } else if (s.protectOriginals && !moveProtected) {
+    originals.push('Keep protected originals in place for review.');
   }
-  if (s.protectOriginals) {
-    if (protectedAction === 'archive')
-      lines.push(`Archive eligible protected files in ${s.protectedOriginalDestination === 'input' ? 'the input folder' : '“' + folder + '”'} and retain the originals.`);
-    else if (protectedAction === 'move' && s.protectedOriginalDestination !== 'input')
-      lines.push(`Move eligible protected originals to “${folder}”.`);
-    else lines.push('Keep protected originals in place for review.');
+
+  if (s.keepOriginalIfNotSmaller) {
+    const conditionalAction = (s.originalAction === 'delete' || s.originalAction === 'recycle') ? s.originalAction : undefined;
+    const actions = [conditionalAction, archiveProtected ? 'archive' : undefined].filter(Boolean).join(' or ');
+    if (actions) originals.push(`Only ${actions} when the output is smaller.`);
   }
-  if (s.keepOriginalIfNotSmaller) lines.push('Keep the original in place unless the output is smaller when deleting, recycling, or archiving. Moving originals is not affected.');
-  return lines;
+  originals.push(s.assumeUntaggedSrgb && s.allowAssumedSrgbOriginalActions
+    ? 'Untagged PNG, BMP, GIF, WebP, TGA and TIFF can qualify. Their original color space is assumed to be sRGB.'
+    : 'Images that rely on assumed sRGB stay protected.');
+
+  const originalDetails = ['Exactly reconstructable JPEGs and supported static PNGs and TIFFs qualify after verification of image data and metadata.'];
+  const usesProtectedPolicy = ['EXR', 'IFF'].filter(format =>
+    candidates.some(file => file.extension.toLowerCase() === '.' + format.toLowerCase()));
+  if (usesProtectedPolicy.length) originalDetails.push(`${usesProtectedPolicy.join(' and ')} files use the protected-original policy.`);
+  return { originals, originalDetails };
 }
 
-function output(s: Settings): string {
-  const folder = s.outputMode === 'original' ? 'Each input folder' :
-    s.outputMode === 'specific' ? s.outputDir || 'No folder selected' : `“${s.subfolder}” under each input folder`;
+function output(s: Settings, candidates: InputFile[]): string {
+  let folder = s.outputMode === 'original' ? 'Each input folder' : `“${s.subfolder}” under each input folder`;
+  if (s.outputMode === 'specific') {
+    folder = s.outputDir.trim() ? s.outputDir : 'No folder selected';
+    if (s.outputDir.trim() && candidates.some(file => file.relativeDirectory))
+      folder += ' (preserves relative folders)';
+  }
   const collision = {
-    skip: 'Skip existing outputs.', overwrite: 'Overwrite existing outputs.',
-    'rename-old': 'Rename the existing output.', 'rename-new': 'Give the new output a different name if needed.'
+    skip: 'Skip when an output exists.', overwrite: 'Overwrite existing outputs.',
+    'rename-old': 'Rename the existing output on conflict.', 'rename-new': 'Rename the new output on conflict.'
   }[s.existingAction];
   return `${folder}. ${collision ?? 'Choose how to handle existing outputs.'}`;
 }
@@ -99,7 +117,8 @@ export function summarizeBatch(candidates: InputFile[], s: Settings, context: Pr
       group.push({
         path: file.path,
         category: 'Unsupported',
-        reason: (blocked ? 'Batch conflict. ' : '') + conflict + (reason ? ' ' + reason : '')
+        ...(blocked ? { blocking: true } : {}),
+        reason: conflict + (reason ? ' ' + reason : '')
       });
     } else if (reason) {
       review++;
@@ -127,6 +146,7 @@ export function summarizeBatch(candidates: InputFile[], s: Settings, context: Pr
     : undefined;
   return {
     ready, uninspected, review, unsupported, excluded, issues: conflicts.concat(issues), encoderWarning,
-    blockers: [...blockers], originals: originals(s), output: output(s)
+    blockers: [...blockers], originalAction: s.originalAction, ...originalPolicy(s, candidates),
+    output: output(s, candidates), outputOverwrite: s.existingAction === 'overwrite'
   };
 }

@@ -45,7 +45,12 @@ impl AutomaticReceipt {
         let Some(pending) = slot.as_ref() else {
             return Err(receipt);
         };
-        if !pending.1 || verify(&pending.0, decoder, inspector, allow_assumed, cancel).is_err() {
+        if !pending.1
+            || crate::retry::retry_evidence(cancel, || {
+                verify(&pending.0, decoder, inspector, allow_assumed, cancel)
+            })
+            .is_err()
+        {
             return Err(receipt);
         }
         Ok(Self {

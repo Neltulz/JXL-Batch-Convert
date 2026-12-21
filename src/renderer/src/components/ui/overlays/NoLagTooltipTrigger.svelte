@@ -72,6 +72,7 @@
     max-width: min(360px, calc(100vw - 16px));
     max-height: calc(100vh - 16px);
     overflow: auto;
+    scrollbar-gutter: stable both-edges;
     padding: 9px 11px;
     border: 1px solid var(--border);
     border-radius: 6px;
@@ -152,6 +153,9 @@
     margin: 0;
     text-align: right;
     font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+  :global(.no-lag-tooltip-body) {
     overflow-wrap: anywhere;
   }
   :global(.no-lag-tooltip-surface:has(.no-lag-tooltip-rows) .no-lag-tooltip-body) {

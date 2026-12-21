@@ -1,8 +1,9 @@
 import { summarizeBatch, type BatchPreflight } from './batch-preflight';
 import { readClearSuccessful, saveClearSuccessful } from './preferences/clear-successful';
 import { defaultSettings } from '../../../shared/settings';
-import { cacheLogPanelWidth, readLogPanelWidth } from './preferences/log-panel';
+import { cachePanelSizes, readPanelSizes } from './preferences/panel-sizes';
 import type {
+  ActiveConversionJob,
   AppInfo,
   ArchivedQueue,
   ArchivedQueueReview,
@@ -20,6 +21,7 @@ import type {
   OriginalReview,
   RecoveryEntry,
   RecycleReview,
+  SavedLaterEntry,
   IntakeResult,
   Settings
 } from '../../../shared/types';
@@ -28,8 +30,11 @@ export interface LogEntry {
   id: number;
   level: string;
   message: string;
+  fileResultId?: string;
   moveRetryId?: string;
   moveCandidate?: { fileId: string; sourcePath: string; outputPath: string; batch: number };
+  batchId?: number;
+  batchTotal?: number;
 }
 function logPathKey(path: string): string {
   return path.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '').replace(/\//g, '\\').toLowerCase();
@@ -54,11 +59,67 @@ export class AppController {
   files = $state<InputFile[]>([]);
   statuses = $state<Record<string, string>>({});
   results = $state<Record<string, ConversionResult>>({});
+  clearedLogResults = $state.raw<Record<string, ConversionResult>>({});
   // Restored rows without an authoritative terminal outcome are never retried
   // until the user removes and explicitly selects the source again.
   restoredReviewIds = $state<string[]>([]);
   sessionPendingIds = $state<string[]>([]);
+  sessionBatchIds = $state<string[]>([]);
+  sessionBatchId = $state<number | null>(null);
+  private sessionSuccessfulIds = new Set<string>();
+  private batchTotals = new Map<number, number>();
+  sessionSaveSuccessful = false;
   selectedId = $state('');
+  selectedIds = $state<string[]>([]);
+  private selectionAnchor = '';
+  get selectedFileIds(): string[] {
+    const selected = new Set(this.selectedIds.length ? this.selectedIds : this.selectedId ? [this.selectedId] : []);
+    return this.files.filter((file) => selected.has(file.id)).map((file) => file.id);
+  }
+  selectFile(id: string, event?: Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'shiftKey'>): void {
+    if (!event?.shiftKey && !event?.ctrlKey && !event?.metaKey) {
+      this.selectedIds = [id];
+      this.selectedId = id;
+      this.selectionAnchor = id;
+      return;
+    }
+    const ids = this.files.map((file) => file.id);
+    const index = ids.indexOf(id);
+    if (index < 0) return;
+    if (event?.shiftKey && ids.includes(this.selectionAnchor)) {
+      const anchor = ids.indexOf(this.selectionAnchor);
+      const range = ids.slice(Math.min(anchor, index), Math.max(anchor, index) + 1);
+      this.selectedIds = event.ctrlKey || event.metaKey ? [...new Set([...this.selectedFileIds, ...range])] : range;
+    } else if (event?.ctrlKey || event?.metaKey) {
+      const selected = new Set(this.selectedFileIds);
+      if (selected.has(id)) selected.delete(id); else selected.add(id);
+      this.selectedIds = ids.filter((entry) => selected.has(entry));
+      this.selectionAnchor = id;
+    } else {
+      this.selectedIds = [id];
+      this.selectionAnchor = id;
+    }
+    this.selectedId = this.selectedIds.includes(id) ? id : this.selectedIds.at(-1) ?? '';
+  }
+  selectAllFiles(): void {
+    this.selectedIds = this.files.map((file) => file.id);
+    this.selectedId = this.selectedIds[0] ?? '';
+    this.selectionAnchor = this.selectedId;
+  }
+  invertFileSelection(): void {
+    const selected = new Set(this.selectedFileIds);
+    this.selectedIds = this.files.filter((file) => !selected.has(file.id)).map((file) => file.id);
+    this.selectedId = this.selectedIds[0] ?? '';
+    this.selectionAnchor = this.selectedId;
+  }
+  deselectFiles(): void { this.selectedIds = []; this.selectedId = ''; this.selectionAnchor = ''; }
+  private pruneFileSelection(): void {
+    if (!this.selectedIds.length && !this.selectedId) return;
+    const selected = new Set(this.selectedIds.length ? this.selectedIds : [this.selectedId]);
+    this.selectedIds = this.files.filter((file) => selected.has(file.id)).map((file) => file.id);
+    if (!this.selectedIds.includes(this.selectedId)) this.selectedId = this.selectedIds.at(-1) ?? '';
+    if (!this.selectedIds.includes(this.selectionAnchor)) this.selectionAnchor = this.selectedId;
+  }
   sourceReviewId = $state('');
   logs = $state<LogEntry[]>([]);
   ready = $state(false);
@@ -66,6 +127,10 @@ export class AppController {
   checkingEncoderCapabilities = $state(false);
   encoderCapabilityError = $state('');
   running = $state(false);
+  private liveJobs = $state.raw<readonly ActiveConversionJob[]>([]);
+  get activeJobs(): readonly ActiveConversionJob[] {
+    return this.liveJobs;
+  }
   cancelling = $state(false);
   paused = $state(false);
   completed = $state(0);
@@ -83,9 +148,27 @@ export class AppController {
   previousResults = $state<ConversionResult[]>([]);
   recoveryEntries = $state<RecoveryEntry[]>([]);
   recycleReviews = $state<RecycleReview[]>([]);
-  error = $state('');
+  private errorValue = $state('');
+  errorRevision = $state(0);
+  get error(): string { return this.errorValue; }
+  set error(value: string) {
+    this.errorValue = value;
+    if (value) this.errorRevision++;
+  }
   scanning = $state(false);
   sessionRestoring = $state(false);
+  savedForLater = $state<SavedLaterEntry[]>([]);
+  savedForLaterErrors = $state<IntakeResult['errors']>([]);
+  pendingSavedForLaterIds = $state<string[]>([]);
+  savedForLaterBusy = $state(false);
+  private savedForLaterRevision = 0;
+  restoreSessionBatch(ids: string[], successful: string[], saveSuccessful: boolean, batchId?: number | null): void {
+    this.sessionBatchId = batchId ?? null;
+    if (batchId != null && ids.length) (this.batchTotals ??= new Map()).set(batchId, ids.length);
+    this.sessionBatchIds = ids;
+    this.sessionSuccessfulIds = new Set(successful);
+    this.sessionSaveSuccessful = saveSuccessful;
+  }
   clearSuccessful = $state(readClearSuccessful());
   setClearSuccessful(value: boolean): void {
     this.clearSuccessful = value;
@@ -107,9 +190,9 @@ export class AppController {
   private capabilityRequest = 0;
   private originalRetryRevision = 0;
   constructor() {
-    this.settings.logPanelWidth = readLogPanelWidth(this.settings.logPanelWidth);
+    this.settings = readPanelSizes(this.settings);
   }
-  private addLog(level: string, message: string, extra: Partial<Pick<LogEntry, 'moveRetryId' | 'moveCandidate'>> = {}): void {
+  private addLog(level: string, message: string, extra: Partial<Pick<LogEntry, 'fileResultId' | 'moveRetryId' | 'moveCandidate' | 'batchId' | 'batchTotal'>> = {}): void {
     this.logs.push({ id: this.nextLog++, level, message, ...extra });
     // Trim in blocks: shifting a reactive array on every message is costly.
     if (this.logs.length > 1200) this.logs = this.logs.slice(-1000);
@@ -127,10 +210,7 @@ export class AppController {
     console.info('[JXL] Loading application state');
     await this.perform(async () => {
       const initial = await window.desktop.bootstrap();
-      this.settings = {
-        ...initial.settings,
-        logPanelWidth: readLogPanelWidth(initial.settings.logPanelWidth)
-      };
+      this.settings = readPanelSizes(initial.settings);
       this.info = initial.info;
       this.originalReviews = initial.originalReviews ?? [];
       this.archivedQueues = initial.archivedQueues ?? [];
@@ -141,6 +221,7 @@ export class AppController {
       this.recoverableQueue = initial.recoverableQueue ?? null;
       this.error = initial.info.warning ?? '';
       this.ready = true;
+      void this.refreshSavedForLater();
       console.info('[JXL] Application ready');
       void this.refreshOriginalRetries();
       void this.refreshEncoderCapabilities();
@@ -152,7 +233,7 @@ export class AppController {
       const initial = await window.desktop.bootstrap();
       if (!initial.info || !initial.settings || !initial.window) throw new Error('Invalid recovery information.');
       this.info = initial.info;
-      this.settings = initial.settings;
+      this.settings = readPanelSizes(initial.settings);
       this.recoveryEntries = initial.recoveryEntries ?? [];
       this.recycleReviews = initial.recycleReviews ?? [];
       this.recoverableQueue = initial.recoverableQueue ?? null;
@@ -168,7 +249,7 @@ export class AppController {
   }
   updateSettings(settings: Settings): void {
     const previousEncoder = this.settings.cjxlPath;
-    cacheLogPanelWidth(settings.logPanelWidth);
+    cachePanelSizes(settings);
     this.settings = settings;
     this.saveQueue = this.saveQueue.then(async () => {
       await this.perform(() => window.desktop.saveSettings(settings));
@@ -213,7 +294,7 @@ export class AppController {
     if (next !== undefined) this.setZoom(next);
   }
   private async intake(action: () => Promise<IntakeResult>): Promise<void> {
-    if (this.sessionRestoring || this.scanning || this.running || this.preflight) return;
+    if (this.sessionRestoring || this.scanning || this.running || this.preflight || this.savedForLaterBusy) return;
     this.scanning = true;
     try {
       await this.perform(async () => {
@@ -249,10 +330,12 @@ export class AppController {
     );
   }
   async loadQueue(): Promise<void> {
+    if (this.savedForLaterBusy) return;
     await this.perform(async () => {
       const saved = await window.desktop.loadQueue();
       if (!saved) return;
       this.files = saved.intake.files;
+      this.deselectFiles();
       this.statuses = {};
       this.results = {};
       this.updateSettings(saved.settings);
@@ -263,7 +346,119 @@ export class AppController {
       }
     });
   }
+  async refreshSavedForLater(): Promise<void> {
+    if (!window.desktop?.listSavedForLater) return;
+    const revision = ++this.savedForLaterRevision;
+    try {
+      const entries = await window.desktop.listSavedForLater();
+      if (revision === this.savedForLaterRevision) this.savedForLater = entries;
+    } catch (error) {
+      if (revision === this.savedForLaterRevision) {
+        this.savedForLaterErrors = [{ path: '', message: error instanceof Error ? error.message : String(error) }];
+      }
+    }
+  }
+  private async saveSucceededForLater(ids: string[]): Promise<void> {
+    if (this.savedForLaterBusy) return;
+    this.savedForLaterBusy = true;
+    this.savedForLaterRevision++;
+    this.pendingSavedForLaterIds = [...ids];
+    this.savedForLaterErrors = [];
+    try {
+      if (!window.desktop?.saveForLater) throw new Error('Saved for later is unavailable.');
+      const saved = await window.desktop.saveForLater(ids);
+      this.savedForLater = saved.entries;
+      this.savedForLaterErrors = saved.errors;
+      const accepted = new Set(saved.savedIds);
+      this.pendingSavedForLaterIds = ids.filter((id) => !accepted.has(id));
+      this.files = this.files.filter((file) => !accepted.has(file.id) || this.statuses[file.id] !== 'success');
+      this.pruneFileSelection();
+      if (saved.errors.length) this.error = `${saved.errors.length} converted file(s) could not be saved for later. Review the saved list for details.`;
+      else if (this.error.startsWith('Could not save converted files for later:') || this.error.includes('could not be saved for later. Review the saved list')) this.error = '';
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.savedForLaterErrors = [{ path: '', message }];
+      this.error = `Could not save converted files for later: ${message}`;
+      this.addLog('warning', this.error);
+    } finally {
+      this.savedForLaterBusy = false;
+    }
+  }
+  async retrySaveSucceededForLater(): Promise<void> {
+    if (this.running || this.savedForLaterBusy || !this.pendingSavedForLaterIds.length) return;
+    await this.saveSucceededForLater([...this.pendingSavedForLaterIds]);
+  }
+  async saveSelectedForLater(): Promise<void> {
+    const ids = this.selectedFileIds;
+    if (!ids.length || this.running || this.scanning || this.sessionRestoring || this.originalReviewBusy || this.savedForLaterBusy || this.preflight) return;
+    if (window.desktop?.cancelBackgroundMoves && !await this.stopBackgroundMoves(ids)) return;
+    const selected = new Set(ids);
+    const files = this.files.filter((file) => selected.has(file.id));
+    this.savedForLaterBusy = true;
+    this.savedForLaterRevision++;
+    this.savedForLaterErrors = [];
+    try {
+      const saved = await window.desktop.saveQueuedForLater({ fileIds: ids, ...this.reviewOptions(files) });
+      this.savedForLater = saved.entries;
+      this.savedForLaterErrors = saved.errors;
+      const accepted = new Set(saved.savedIds);
+      this.files = this.files.filter((file) => !accepted.has(file.id));
+      this.selectedIds = this.selectedFileIds.filter((id) => !accepted.has(id));
+      this.selectedId = this.selectedIds[0] ?? '';
+      if (accepted.has(this.sourceReviewId)) this.sourceReviewId = '';
+      this.statuses = Object.fromEntries(Object.entries(this.statuses).filter(([id]) => !accepted.has(id)));
+      if (saved.errors.length) this.error = `${saved.errors.length} file(s) could not be saved for later. Open Saved for later for details.`;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.savedForLaterErrors = [{ path: '', message }];
+      this.error = `Could not save files for later: ${message}`;
+    } finally {
+      this.savedForLaterBusy = false;
+    }
+  }
+  dismissPendingSavedForLater(): void {
+    if (this.running || this.savedForLaterBusy) return;
+    this.pendingSavedForLaterIds = [];
+    this.savedForLaterErrors = [];
+    if (this.error.toLowerCase().includes('saved for later') || this.error.toLowerCase().includes('save converted files for later')) this.error = '';
+  }
+  async restoreSavedForLater(ids: string[]): Promise<void> {
+    if (!ids.length || this.running || this.scanning || this.sessionRestoring || this.originalReviewBusy || this.savedForLaterBusy || this.preflight) return;
+    this.savedForLaterBusy = true;
+    this.savedForLaterRevision++;
+    this.savedForLaterErrors = [];
+    try {
+      const result = await window.desktop.restoreSavedForLater(ids, this.files.map((file) => file.id));
+      this.savedForLater = result.entries;
+      this.savedForLaterErrors = result.intake.errors;
+      if (result.intake.files.length) {
+        const restored = new Set(result.intake.files.map((file) => file.id));
+        const statuses = { ...this.statuses };
+        const results = { ...this.results };
+        for (const id of restored) { delete statuses[id]; delete results[id]; }
+        this.statuses = statuses;
+        this.results = results;
+        this.restoredReviewIds = this.restoredReviewIds.filter((id) => !restored.has(id));
+        this.mergeFiles(result.intake.files, true);
+      }
+      if (result.intake.errors.length) this.error = `${result.intake.errors.length} saved file(s) could not be restored. See Saved for later for details.`;
+    } catch (error) {
+      this.savedForLaterErrors = [{ path: '', message: error instanceof Error ? error.message : String(error) }];
+    } finally {
+      this.savedForLaterBusy = false;
+    }
+  }
+  async forgetSavedForLater(ids: string[]): Promise<void> {
+    if (!ids.length || this.running || this.scanning || this.sessionRestoring || this.originalReviewBusy || this.savedForLaterBusy || this.preflight) return;
+    this.savedForLaterBusy = true;
+    this.savedForLaterRevision++;
+    this.savedForLaterErrors = [];
+    try { this.savedForLater = await window.desktop.forgetSavedForLater(ids); }
+    catch (error) { this.savedForLaterErrors = [{ path: '', message: error instanceof Error ? error.message : String(error) }]; }
+    finally { this.savedForLaterBusy = false; }
+  }
   async recoverQueue(includeInterrupted = false): Promise<void> {
+    if (this.savedForLaterBusy) return;
     this.recoveryLastIncludeInterrupted = includeInterrupted;
     await this.perform(async () => {
       const excluded = [...new Set([...this.recoverySkippedIds, ...this.files.map((file) => file.id)])].slice(0, 10_000);
@@ -313,6 +508,7 @@ export class AppController {
     });
   }
   async recoverArchivedQueue(includeInterrupted = false): Promise<void> {
+    if (this.savedForLaterBusy) return;
     const selected = this.archivedReview;
     if (!selected || !this.info.recoveryAvailable) return;
     this.archivedReview = null;
@@ -359,6 +555,38 @@ export class AppController {
       this.archivedQueues = [];
     });
   }
+  /** Rebuild the displayed inventory after permanent cleanup, including partial outcomes. */
+  async refreshAfterRecoveryCleanup(complete: boolean, canClearSession: () => boolean = () => true): Promise<boolean> {
+    this.originalRetryRevision++;
+    this.checkingOriginalRetries = false;
+    this.originalReviewBusy = true;
+    let clearedSession = false;
+    try {
+      const initial = await window.desktop.bootstrap();
+      this.originalRetryRevision++;
+      clearedSession = complete && canClearSession();
+      if (clearedSession) {
+        this.sessionOriginalReviews = {};
+        for (const entry of this.logs) {
+          delete entry.moveRetryId;
+          delete entry.moveCandidate;
+        }
+      }
+      this.originalReviews = initial.originalReviews ?? [];
+      this.archivedQueues = initial.archivedQueues ?? [];
+      this.previousResults = initial.previousResults ?? [];
+      this.recoveryEntries = initial.recoveryEntries ?? [];
+      this.recycleReviews = initial.recycleReviews ?? [];
+      this.recoverableQueue = initial.recoverableQueue ?? null;
+      this.archivedReview = null;
+      this.recoverySkippedIds = [];
+      this.info = initial.info;
+    } finally {
+      this.originalReviewBusy = false;
+    }
+    await this.refreshOriginalRetries();
+    return clearedSession;
+  }
   async dropPaths(paths: string[]): Promise<void> {
     await this.intake(() => window.desktop.addDroppedPaths(paths));
   }
@@ -369,13 +597,40 @@ export class AppController {
     this.files = [...new Map([...this.files, ...files].map((file) => [file.id, file])).values()];
     if (!files.length && !cancelled) this.error = 'No supported images were added.';
   }
-  removeSelected(): void {
-    this.removeFile(this.selectedId);
+  async removeSelected(): Promise<void> {
+    const ids = this.selectedFileIds;
+    if (this.running || this.savedForLaterBusy || !ids.length) return;
+    if (window.desktop?.cancelBackgroundMoves && !await this.stopBackgroundMoves(ids)) return;
+    const selected = new Set(ids);
+    this.files = this.files.filter((file) => !selected.has(file.id));
+    this.deselectFiles();
+    if (selected.has(this.sourceReviewId)) this.sourceReviewId = '';
+    this.statuses = Object.fromEntries(Object.entries(this.statuses).filter(([id]) => !selected.has(id)));
+    const removedReviews = new Set(this.restoredReviewIds.filter((id) => selected.has(id)));
+    this.restoredReviewIds = this.restoredReviewIds.filter((id) => !selected.has(id));
+    this.results = Object.fromEntries(Object.entries(this.results).filter(([id]) => !removedReviews.has(id)));
   }
-  removeFile(id: string): void {
-    if (this.running) return;
+  private async stopBackgroundMoves(fileIds: string[] | null): Promise<boolean> {
+    const cancel = window.desktop?.cancelBackgroundMoves;
+    if (!cancel) return true;
+    if (this.originalReviewBusy) return false;
+    this.originalReviewBusy = true;
+    try {
+      await cancel(fileIds);
+      return true;
+    } catch (error) {
+      this.error = `Could not stop pending original moves: ${error instanceof Error ? error.message : String(error)}`;
+      return false;
+    } finally {
+      this.originalReviewBusy = false;
+    }
+  }
+  async removeFile(id: string): Promise<void> {
+    if (this.running || this.savedForLaterBusy || !id) return;
+    if (window.desktop?.cancelBackgroundMoves && !await this.stopBackgroundMoves([id])) return;
     this.files = this.files.filter((file) => file.id !== id);
-    if (this.selectedId === id) this.selectedId = '';
+    this.selectedIds = this.selectedIds.filter((entry) => entry !== id);
+    if (this.selectedId === id) this.selectedId = this.selectedIds.at(-1) ?? '';
     if (this.sourceReviewId === id) this.sourceReviewId = '';
     const statuses = { ...this.statuses };
     delete statuses[id];
@@ -387,9 +642,11 @@ export class AppController {
       this.results = results;
     }
   }
-  clearFiles(): void {
+  async clearFiles(): Promise<void> {
+    if (this.running || this.savedForLaterBusy) return;
+    if (window.desktop?.cancelBackgroundMoves && !await this.stopBackgroundMoves(null)) return;
     this.files = [];
-    this.selectedId = '';
+    this.deselectFiles();
     this.sourceReviewId = '';
     this.statuses = {};
     this.restoredReviewIds = [];
@@ -398,8 +655,24 @@ export class AppController {
     await this.perform(async () => {
       const file = await window.desktop.selectEncoder();
       if (file) {
+        const unchanged = this.settings.cjxlPath === file;
         this.updateSettings({ ...this.settings, cjxlPath: file });
         this.info = { ...this.info, encoderExists: true };
+        if (unchanged) void this.refreshEncoderCapabilities();
+      }
+    });
+  }
+  async useBundledEncoder(): Promise<void> {
+    const path = this.info.bundledEncoderPath;
+    if (!path) return;
+    const unchanged = this.settings.cjxlPath === path;
+    this.updateSettings({ ...this.settings, cjxlPath: path });
+    await this.waitForSettingsSave();
+    await this.perform(async () => {
+      const { info } = await window.desktop.bootstrap();
+      if (this.settings.cjxlPath === path) {
+        this.info = info;
+        if (unchanged) void this.refreshEncoderCapabilities();
       }
     });
   }
@@ -426,11 +699,10 @@ export class AppController {
     });
   }
   async resetSettings(): Promise<void> {
-    if (!window.confirm('Reset all settings to their defaults?')) return;
     await this.saveQueue;
     await this.perform(async () => {
       this.settings = await window.desktop.resetSettings();
-      cacheLogPanelWidth(this.settings.logPanelWidth);
+      cachePanelSizes(this.settings);
       this.info = (await window.desktop.bootstrap()).info;
       void this.refreshEncoderCapabilities();
     });
@@ -441,7 +713,7 @@ export class AppController {
       const imported = await window.desktop.importSettings();
       if (imported) {
         this.settings = imported;
-        cacheLogPanelWidth(imported.logPanelWidth);
+        cachePanelSizes(imported);
         this.info = (await window.desktop.bootstrap()).info;
         void this.refreshEncoderCapabilities();
       }
@@ -471,7 +743,11 @@ export class AppController {
     return { files, settings, preview: { ...summary, failedOnly, signature } };
   }
   async start(failedOnly = false): Promise<void> {
-    if (this.sessionRestoring || this.scanning || this.running || this.originalReviewBusy || this.preflight) return;
+    if (this.sessionRestoring || this.scanning || this.running || this.originalReviewBusy || this.savedForLaterBusy || this.preflight) return;
+    if (this.pendingSavedForLaterIds.length) {
+      this.error = 'Open Saved for later to retry or dismiss the unsaved entries before starting another batch.';
+      return;
+    }
     const preview = this.planBatch(failedOnly)?.preview;
     if (!preview) return;
     this.preflight = preview;
@@ -481,14 +757,14 @@ export class AppController {
   }
   async continueBatch(): Promise<void> {
     const previous = this.preflight;
-    if (!previous || previous.checkingPublication || previous.blockers.length || this.confirming) return;
+    if (!previous || previous.checkingPublication || previous.blockers.length || this.confirming || this.pendingSavedForLaterIds.length) return;
     this.confirming = true;
     try {
       await this.saveQueue;
     } finally {
       this.confirming = false;
     }
-    if (this.preflight !== previous || this.scanning || this.running || this.originalReviewBusy) return;
+    if (this.preflight !== previous || this.scanning || this.running || this.originalReviewBusy || this.savedForLaterBusy) return;
     const plan = this.planBatch(previous.failedOnly);
     if (!plan || plan.preview.signature !== previous.signature) {
       this.preflight = null;
@@ -501,12 +777,17 @@ export class AppController {
     this.sessionOriginalReviews = {};
     this.checkingOriginalRetries = false;
     this.summary = null;
+    this.liveJobs = [];
     this.completed = 0;
     this.staged = 0;
     this.staging = true;
     this.total = files.length;
     this.running = true;
     this.sessionPendingIds = files.map((file) => file.id);
+    this.sessionBatchIds = files.map((file) => file.id);
+    this.sessionBatchId = null;
+    this.sessionSuccessfulIds.clear();
+    this.sessionSaveSuccessful = this.clearSuccessful;
     this.cancelling = false;
     this.addLog('info', `Preparing batch: checking ${files.length} files.`);
     if ((s.compareNearLossless || s.compareJpegTranscode) && files.some(file => (file.encodingOverrides?.distance ?? s.distance) > 0))
@@ -517,12 +798,18 @@ export class AppController {
     try {
       await window.desktop.startBatch({
         fileIds: files.map((file) => file.id),
+        reviewedSourcePaths: Object.fromEntries(files.map((file) => [file.id, file.path])),
+        ...(this.sessionSaveSuccessful ? { saveSuccessfulForLater: true } : {}),
         settings: s,
         ...this.reviewOptions(files)
       });
     } catch (error) {
       this.running = false;
+      this.liveJobs = [];
+      this.staging = false;
       this.sessionPendingIds = [];
+      this.sessionBatchIds = [];
+      this.sessionSuccessfulIds.clear();
       this.error = error instanceof Error ? error.message : typeof error === 'string' && error.trim() ? error : 'Could not start conversion.';
       this.addLog('error', `Batch could not start: ${this.error}`);
       void this.refreshOriginalRetries();
@@ -680,19 +967,22 @@ export class AppController {
     this.originalRetryRevision++;
     this.originalReviewBusy = true;
     this.checkingOriginalRetries = false;
-    const saved = this.sessionOriginalReviews[id]?.review.retryStorage;
+    const pending = this.sessionOriginalReviews[id]?.review;
     try {
-      await this.perform(async () => {
-        const updated = await window.desktop.retryOriginal(id);
-        this.originalReviews = this.originalReviews.map((entry) => entry.id === id ? updated : entry);
-        if (this.sessionOriginalReviews[id]) this.sessionOriginalReviews[id] = { review: updated, canMove: false };
-        this.applyOriginalLocation(updated, 'retry');
-        if (updated.status === 'moved') this.addLog('info', `${updated.sourcePath}: Original moved to ${updated.destinationPath}.`);
-      });
+      const updated = await this.perform(() => window.desktop.retryOriginal(id));
+      if (!updated) {
+        if (pending?.retryAction === 'move')
+          this.addLog('warning', `${pending.sourcePath}: Move retry: ${this.error}`, { moveRetryId: id });
+        return;
+      }
+      this.originalReviews = this.originalReviews.map((entry) => entry.id === id ? updated : entry);
+      if (this.sessionOriginalReviews[id]) this.sessionOriginalReviews[id] = { review: updated, canMove: false };
+      this.applyOriginalLocation(updated, 'retry');
+      if (updated.status === 'moved') this.addLog('info', `${updated.sourcePath}: Original moved to ${updated.destinationPath}.`);
     } finally {
       this.originalRetryRevision++;
       this.originalReviewBusy = false;
-      if (saved) await this.refreshOriginalRetries();
+      if (pending?.retryStorage) await this.refreshOriginalRetries();
     }
   }
   get moveRetryReviews(): OriginalReview[] {
@@ -830,6 +1120,7 @@ export class AppController {
       if (this.files.some((file) => file.id === this.selectedId && matches(file)))
         this.selectedId = '';
       this.files = this.files.filter((file) => !matches(file));
+      this.pruneFileSelection();
     }
   }
   /** Apply recovered journal entries in one pass instead of rescanning the queue per entry. */
@@ -898,6 +1189,7 @@ export class AppController {
       } else files.push(file);
     }
     this.files = files;
+    this.pruneFileSelection();
   }
   /** Live events already contain their own result; update only their queue entry. */
   private applyLiveOriginalLocation(review: OriginalReview): void {
@@ -923,6 +1215,7 @@ export class AppController {
       if (this.selectedId === file.id) this.selectedId = '';
       const index = this.files.findIndex((entry) => entry.id === file.id);
       if (index >= 0) this.files.splice(index, 1);
+      this.pruneFileSelection();
       this.liveFiles.delete(file.id);
     }
   }
@@ -931,12 +1224,32 @@ export class AppController {
     await this.perform(() => window.desktop.exportResults(entries));
   }
   handleConversion(event: ConversionEvent): void {
+    const batchId = 'batchId' in event && typeof event.batchId === 'number' && Number.isSafeInteger(event.batchId) ? event.batchId : undefined;
+    const totals = (this.batchTotals ??= new Map<number, number>());
+    if (batchId !== undefined && 'total' in event && Number.isSafeInteger(event.total) && event.total > 0) totals.set(batchId, event.total);
+    const batchTotal = batchId !== undefined ? totals.get(batchId) : undefined;
+    const batchContext = { ...(batchId !== undefined ? { batchId } : {}), ...(batchTotal !== undefined ? { batchTotal } : {}) };
+    if (event.type === 'job-started') {
+      if (this.running) {
+        const { fileId, name, sourcePath, phase, startedAtMs } = event;
+        this.liveJobs = [...this.liveJobs.filter((job) => job.fileId !== fileId), { fileId, name, sourcePath, phase, startedAtMs }];
+      }
+      return;
+    }
+    if (event.type === 'job-ended') {
+      this.removeActiveJob(event.fileId);
+      return;
+    }
     if (event.type === 'original-moved' || event.type === 'original-invalidated') {
+      if (event.type === 'original-moved') void this.refreshSavedForLater();
       const file = this.files.find((entry) => entry.id === event.fileId);
       if (!file) return;
       const normal = (path: string): string => path.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '').replace(/\//g, '\\').toLowerCase();
-      if (event.type === 'original-invalidated' || normal(file.path) !== normal(event.oldPath)) {
+      // A retry response may have applied the destination before its move event arrives.
+      if (event.type === 'original-invalidated' ||
+          (normal(file.path) !== normal(event.oldPath) && normal(file.path) !== normal(event.newPath))) {
         this.files = this.files.filter((entry) => entry.id !== event.fileId);
+        this.pruneFileSelection();
         if (this.selectedId === event.fileId) this.selectedId = '';
         if (this.sourceReviewId === event.fileId) this.sourceReviewId = '';
         const statuses = { ...this.statuses };
@@ -958,18 +1271,27 @@ export class AppController {
       return;
     }
     if (event.type === 'preparing') {
+      if (batchId !== undefined) this.sessionBatchId = batchId;
       this.addLog('info', event.completed === 0
         ? `Checking source files and planning output paths (${event.total} files).`
-        : `Checked ${event.completed} of ${event.total} source files.`);
+        : `Checked ${event.completed} of ${event.total} source files.`, batchContext);
     }
     if (event.type === 'started') {
+      if (batchId !== undefined) this.sessionBatchId = batchId;
+      this.liveJobs = [];
+      this.staging = true;
+      this.staged = 0;
+      this.completed = 0;
       this.originalLogBatch++;
       this.total = event.total;
-      this.addLog('info', `Started batch: ${event.total} files.`);
+      this.addLog('info', `Started batch: ${event.total} files.`, batchContext);
     }
-    if (event.type === 'warning') this.addLog('warning', `${event.name}: ${event.message}`);
+    if (event.type === 'warning') this.addLog('warning', `${event.name}: ${event.message}`, batchContext);
     if (event.type === 'file') {
+      if (event.status === 'success') this.sessionSuccessfulIds.add(event.fileId);
+      else if (event.status !== 'running') this.sessionSuccessfulIds.delete(event.fileId);
       if (event.status !== 'running') {
+        this.removeActiveJob(event.fileId);
         this.restoredReviewIds = this.restoredReviewIds.filter((id) => id !== event.fileId);
         this.sessionPendingIds = this.sessionPendingIds.filter((id) => id !== event.fileId);
       }
@@ -980,6 +1302,7 @@ export class AppController {
           status: event.status,
           message: event.message,
           outputPath: event.outputPath,
+          publicationId: event.publicationId,
           inputBytes: event.inputBytes,
           outputBytes: event.outputBytes,
           original: event.original,
@@ -987,14 +1310,15 @@ export class AppController {
         };
       this.addLog(
         event.status,
-        `${event.name}: ${event.message}${event.sourcePath ? `\nSource: ${event.sourcePath}` : ''}${event.outputPath ? `\nOutput: ${event.outputPath}` : ''}`
+        `${event.name}: ${event.message}${event.sourcePath ? `\nSource: ${event.sourcePath}` : ''}${event.outputPath ? `\nOutput: ${event.outputPath}` : ''}`,
+        { ...batchContext, ...(event.fileId && event.status !== 'running' ? { fileResultId: event.fileId } : {}) }
       );
       if (event.original) {
         this.addLog(
-          event.original.status === 'blocked' || event.original.status === 'failed'
+          ['blocked', 'failed', 'uncertain'].includes(event.original.status)
             ? 'error'
             : 'info',
-          `${event.name}: ${event.original.message}`
+          `${event.name}: ${event.original.message}`, batchContext
         );
         this.applyLiveOriginalLocation(event.original);
       }
@@ -1009,11 +1333,33 @@ export class AppController {
     }
     if (event.type === 'original-action-result') {
       const result = this.results[event.fileId];
-      this.addLog(event.status === 'blocked' ? 'warning' : 'info', `${result?.name ?? event.sourcePath}: ${event.message}`,
-        event.status === 'blocked' && result?.outputPath ? { moveCandidate: { fileId: event.fileId, sourcePath: event.sourcePath, outputPath: result.outputPath, batch: this.originalLogBatch } } : {});
-      if (result?.status !== 'success' || !result.outputPath) return;
+      const output = event.outputPath ?? result?.outputPath;
+      const sameResult = result?.status === 'success' && !!result.outputPath &&
+        (!event.outputPath || logPathKey(event.outputPath) === logPathKey(result.outputPath)) &&
+        (!event.publicationId || event.publicationId === (result.publicationId ?? result.original?.publicationId));
+      this.addLog(['blocked', 'failed', 'uncertain'].includes(event.status) ? 'warning' : 'info', `${sameResult ? result!.name : event.sourcePath}: ${event.message}`,
+        { ...batchContext, ...(event.status === 'blocked' && sameResult && output ? { moveCandidate: { fileId: event.fileId, sourcePath: event.sourcePath, outputPath: output, batch: this.originalLogBatch } } : {}) });
+      if (event.status === 'moved' || event.status === 'uncertain') {
+        // A background retry may finish after the retry inventory was shown.
+        // Remove only records for this exact conversion, and invalidate any
+        // inventory request that began before the move completed.
+        const refreshWasPending = this.checkingOriginalRetries;
+        const completed = new Set(Object.entries(this.sessionOriginalReviews)
+          .filter(([, { review }]) => review.fileId === event.fileId &&
+            (event.publicationId ? (review.publicationId ?? review.id) === event.publicationId :
+              !!sameResult && logPathKey(review.sourcePath) === logPathKey(event.sourcePath) &&
+              !!output && logPathKey(review.outputPath) === logPathKey(output)))
+          .map(([id]) => id));
+        for (const id of completed) delete this.sessionOriginalReviews[id];
+        this.originalReviews = this.originalReviews.filter((review) => !completed.has(review.id));
+        this.originalRetryRevision++;
+        this.checkingOriginalRetries = false;
+        if (refreshWasPending) queueMicrotask(() => { void this.refreshOriginalRetries(); });
+      }
+      if (!sameResult || !result?.outputPath) return;
       const review: OriginalReview = {
         id: event.fileId,
+        publicationId: event.publicationId ?? result.publicationId,
         fileId: event.fileId,
         sourcePath: event.sourcePath,
         outputPath: result.outputPath,
@@ -1039,6 +1385,7 @@ export class AppController {
     if (event.type === 'pause-state') this.paused = event.paused;
     if (event.type === 'session-interrupted') {
       this.running = false;
+      this.liveJobs = [];
       this.staging = false;
       this.cancelling = false;
       this.paused = false;
@@ -1049,14 +1396,31 @@ export class AppController {
     if (event.type === 'finished') {
       this.holdUnverifiedSessionFiles();
       this.running = false;
+      this.liveJobs = [];
       this.staging = false;
       this.cancelling = false;
       this.paused = false;
       this.summary = event.summary;
       void this.refreshOriginalRetries();
-      if (this.clearSuccessful) {
-        this.files = this.files.filter((file) => this.statuses[file.id] !== 'success');
-        if (!this.files.some((file) => file.id === this.selectedId)) this.selectedId = '';
+      if (this.sessionSaveSuccessful) {
+        const successful = this.sessionBatchIds.filter((id) => this.sessionSuccessfulIds.has(id));
+        if (event.savedForLaterIds !== undefined) {
+          const saved = new Set(event.savedForLaterIds);
+          this.files = this.files.filter((file) => !saved.has(file.id) || this.statuses[file.id] !== 'success');
+          this.pruneFileSelection();
+          this.pendingSavedForLaterIds = successful.filter((id) => !saved.has(id));
+          if (this.pendingSavedForLaterIds.length) {
+            this.error = 'Some converted files were not saved for later. Open Saved for later to retry.';
+          }
+          void this.refreshSavedForLater();
+        } else if (event.savedForLaterError) {
+          this.pendingSavedForLaterIds = successful;
+          this.savedForLaterErrors = [{ path: '', message: event.savedForLaterError }];
+          this.error = `Could not save converted files for later: ${event.savedForLaterError}`;
+        } else if (successful.length) {
+          // Older restored sessions may lack the native save result.
+          void this.saveSucceededForLater(successful);
+        }
       }
       void window.desktop
         .bootstrap()
@@ -1070,9 +1434,15 @@ export class AppController {
         })
         .catch(() => {});
       this.addLog(
-        'info',
-        `${event.summary.cancelled ? 'Stopped' : 'Finished'}: ${event.summary.succeeded} converted, ${event.summary.failed} failed, ${event.summary.skipped} skipped${event.summary.needsReview ? `, ${event.summary.needsReview} need review` : ''}.`
+        event.summary.workerFailed ? 'error' : 'info',
+        `${event.summary.workerFailed ? 'Batch failed' : event.summary.cancelled ? 'Stopped' : 'Finished'}: ${event.summary.succeeded} converted, ${event.summary.failed} failed, ${event.summary.skipped} skipped${event.summary.needsReview ? `, ${event.summary.needsReview} need review` : ''}.`,
+        batchContext
       );
+    }
+  }
+  private removeActiveJob(fileId: string): void {
+    if (this.liveJobs.some((job) => job.fileId === fileId)) {
+      this.liveJobs = this.liveJobs.filter((job) => job.fileId !== fileId);
     }
   }
   private holdUnverifiedSessionFiles(): void {

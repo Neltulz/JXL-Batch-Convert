@@ -3,6 +3,14 @@ import type { Settings } from './types';
 
 export type EncodingPage = 'quality' | 'cpu' | 'advanced' | 'resources';
 
+/** Reset all Encoding pages, leaving output, application, and per-file choices alone. */
+export function resetAllEncodingPages(settings: Settings, recommendedJobs?: number): Settings {
+  return (['advanced', 'quality', 'cpu', 'resources'] as const).reduce(
+    (current, page) => resetEncodingPage(current, page, recommendedJobs),
+    settings
+  );
+}
+
 /** Reset one visible Encoding page, preserving choices on the other pages. */
 export function resetEncodingPage(
   settings: Settings,

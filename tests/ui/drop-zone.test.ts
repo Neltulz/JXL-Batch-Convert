@@ -17,7 +17,7 @@ function queueFor(model: AppController) {
 it('highlights the queue only while a native drag is within its bounds and clears on leave', () => {
   const model = new AppController(); model.ready = true;
   const { queue } = queueFor(model);
-  expect(queue.querySelector('.drop-zone')?.textContent).toContain('Drop your images here');
+  expect(queue.querySelector('.drop-zone')?.textContent).toContain('Drop images here');
   flushSync(() => emit({ type: 'enter', position: { x: 30, y: 30 } }));
   expect(queue.classList.contains('dragging')).toBe(true);
   flushSync(() => emit({ type: 'over', position: { x: 300, y: 30 } }));

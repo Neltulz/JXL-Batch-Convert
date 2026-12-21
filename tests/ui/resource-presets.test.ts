@@ -64,7 +64,7 @@ it('offers reset arrows only for values that differ from their defaults', () => 
     ['Free disk reserve (MiB)', { minFreeDiskMiB: 256 }],
     ['Free memory reserve (MiB)', { minFreeMemoryMiB: 512 }],
     ['Estimated memory per job (MiB)', { estimatedJobMemoryMiB: 512 }],
-    ['Encoder timeout (minutes)', { encoderTimeoutMinutes: 120 }]
+    ['Encoder and cloud download timeout (minutes)', { encoderTimeoutMinutes: 120 }]
   ] as const) {
     const button = root.querySelector<HTMLButtonElement>(
       `[aria-label="Reset ${label} to default"]`

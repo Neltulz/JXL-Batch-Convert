@@ -2,6 +2,8 @@
 
 Convert batches of images to **JPEG XL (.jxl)** on Windows. Choose your quality settings, pick where the converted files go, and see the results as the app works.
 
+![JXL Batch Convert application](docs/images/jxl-batch-convert.webp)
+
 The current version is a **prototype**. Some image formats, unusual files, and settings are not supported yet. If a file can't be converted, the app reports the problem and keeps the original.
 
 ## What it can do
@@ -18,7 +20,7 @@ The current version is a **prototype**. Some image formats, unusual files, and s
 2. Choose your quality and output settings.
 3. Click **Start conversion** and check the results in the conversion log.
 
-**Originals are kept by default.** Moving, recycling, and deleting originals are available only when the app can verify that it is safe to do so. Files with unsupported or uncertain content are kept or handled according to your protected-original settings. Recycled files are first placed in a staging folder; restoring one from the Recycle Bin returns it there.
+By default, eligible originals and protected originals are moved to an `_JXLBC_Originals` subfolder after conversion. Original-file actions remain subject to verification and the configured size and protection rules; files that cannot be handled safely are retained for review. You can choose to keep originals instead. Recycled files are first placed in a staging folder; restoring one from the Recycle Bin returns it there.
 
 ### Retry an original file action
 
@@ -28,10 +30,10 @@ If a file is missing or changed, check its location and choose **Refresh origina
 
 ## Installation
 
-The Windows prototype installer is created in the `installers` folder when you build the app. A public download will appear on the project's GitHub releases page when one is published.
+The Windows installer is created in the `installers` folder when you build the app. A public download will appear on the project's GitHub releases page when one is published.
 
 ## Building from source
 
 On Windows, install Node.js, Rust, the Windows C++ build tools, and the Tauri prerequisites. Run `npm ci`, then `npm run tools:install` to set up the image tools. Use `Run-JXL-Dev.cmd` to start the development version.
 
-To build the prototype installer, run `npm run build:prototype`. The installer and its checksum are placed in `installers`. See the [build notes](docs/tauri-migration.md) for the one-time installer setup and other prerequisites.
+To build the production installer, run `node scripts/tauri.mjs build --config src-tauri/tauri.production.conf.json --bundles nsis --ci`. The installer and its checksum are placed in `installers`. See the [build notes](docs/tauri-migration.md) for installer setup and other prerequisites.

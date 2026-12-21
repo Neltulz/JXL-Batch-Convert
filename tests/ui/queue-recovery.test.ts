@@ -11,6 +11,25 @@ afterEach(async () => {
   Reflect.deleteProperty(window, 'desktop');
 });
 
+it('leaves preparation when batch admission fails', async () => {
+  Object.defineProperty(window, 'desktop', {
+    configurable: true,
+    value: {
+      saveQueue: vi.fn(async () => {}),
+      outputPublicationBlocked: async () => false,
+      startBatch: vi.fn(async () => { throw new Error('Batch admission unavailable'); }),
+      listOriginalRetries: vi.fn(async () => [])
+    }
+  });
+  const model = new AppController();
+  model.files = [{ id: 'file', path: 'C:\\in\\file.png', name: 'file.png', directory: 'C:\\in', extension: '.png', size: 1 }];
+  await model.start();
+  await model.continueBatch();
+  expect(model.running).toBe(false);
+  expect(model.staging).toBe(false);
+  expect(model.error).toContain('Batch admission unavailable');
+});
+
 it('restores unresolved review files and their log actions without starting conversion', async () => {
   const recovered: InputFile = {
     id: 'review',
@@ -94,6 +113,8 @@ it('merges recovered files without losing current files or completed results', a
   await model.continueBatch();
   expect(window.desktop.startBatch).toHaveBeenCalledWith({
     fileIds: ['recovered'],
+    reviewedSourcePaths: { recovered: 'C:\\recovered.png' },
+    saveSuccessfulForLater: true,
     settings: defaultSettings()
   });
   expect(model.statuses.current).toBe('success');
@@ -136,7 +157,7 @@ it('keeps failed-only retries independent from pending, cancelled, and completed
   };
   await model.start(true);
   await model.continueBatch();
-  expect(startBatch).toHaveBeenLastCalledWith({ fileIds: ['error'], settings: defaultSettings() });
+  expect(startBatch).toHaveBeenLastCalledWith({ fileIds: ['error'], reviewedSourcePaths: { error: 'C:\\error.png' }, saveSuccessfulForLater: true, settings: defaultSettings() });
   expect(model.results.success.original?.status).toBe('moved');
   expect(model.statuses.success).toBe('success');
   model.running = false;
@@ -144,6 +165,8 @@ it('keeps failed-only retries independent from pending, cancelled, and completed
   await model.continueBatch();
   expect(startBatch).toHaveBeenLastCalledWith({
     fileIds: ['error', 'cancelled', 'pending'],
+    reviewedSourcePaths: { error: 'C:\\error.png', cancelled: 'C:\\cancelled.png', pending: 'C:\\pending.png' },
+    saveSuccessfulForLater: true,
     settings: defaultSettings()
   });
   expect(model.results.success.original?.id).toBe('completed-action');
@@ -166,7 +189,7 @@ it('allows an explicit new conversion when every queued file is already complete
   model.statuses = { done: 'success' };
   await model.start();
   await model.continueBatch();
-  expect(startBatch).toHaveBeenCalledWith({ fileIds: ['done'], settings: defaultSettings() });
+  expect(startBatch).toHaveBeenCalledWith({ fileIds: ['done'], reviewedSourcePaths: { done: 'C:\\done.png' }, saveSuccessfulForLater: true, settings: defaultSettings() });
   expect(model.running).toBe(true);
 });
 
@@ -225,7 +248,7 @@ it('shows archived interrupted and pending file paths for review', () => {
   ];
   const root = render(RecoveryPanel, { model });
   expect(root.textContent).toContain('Archived batch records (1)');
-  flushSync(() => root.querySelector<HTMLElement>('[role="button"]')!.click());
+  flushSync(() => root.querySelector<HTMLButtonElement>('#recovery-history-archives-tab')!.click());
   flushSync(() =>
     [...root.querySelectorAll<HTMLElement>('[role="button"]')]
       .find((entry) => entry.textContent?.includes('archive.json'))!

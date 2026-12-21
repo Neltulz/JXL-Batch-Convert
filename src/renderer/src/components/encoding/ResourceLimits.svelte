@@ -86,7 +86,7 @@
   >
     <SettingsRow>
       <PresetNumberField
-        label="Encoder timeout (minutes)"
+        label="Encoder and cloud download timeout (minutes)"
         value={settings.encoderTimeoutMinutes}
         presets={timeouts}
         min={1}
@@ -94,8 +94,8 @@
         defaultValue={120}
         onchange={(encoderTimeoutMinutes) => update({ encoderTimeoutMinutes })}
         help={{
-          heading: 'Encoder timeout',
-          text: 'Maximum time allowed for each encoder process before it is stopped.'
+          heading: 'Encoder and cloud download timeout',
+          text: 'Maximum time allowed for each encoder process or cloud file download before it is stopped.'
         }}
       />
     </SettingsRow>

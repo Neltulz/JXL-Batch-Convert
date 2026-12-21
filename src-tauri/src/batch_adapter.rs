@@ -5,7 +5,7 @@
 //! Tauri's ordinary command arguments do not expose a reliable main-frame flag.
 use crate::{
     batch_coordinator::{self, BatchCoordinator, FileStatus, ProgressKind},
-    batch_scheduler::BatchEvent,
+    batch_scheduler::{BatchEvent, JobPhase},
     drop_intake::{DropState, InputFile},
     settings::Settings,
 };
@@ -24,7 +24,10 @@ const MAX_BATCH_EVENTS: usize = 64;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApiBatchRequest {
+    #[serde(default)]
+    save_successful_for_later: bool,
     file_ids: Vec<String>,
+    reviewed_source_paths: HashMap<String, String>,
     settings: Value,
     #[serde(default)]
     color_interpretations: Option<Value>,
@@ -40,6 +43,7 @@ pub struct ApiBatchRequest {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ApiSummary {
+    worker_failed: bool,
     succeeded: usize,
     failed: usize,
     needs_review: usize,
@@ -53,6 +57,7 @@ struct ApiSummary {
 #[serde(rename_all = "kebab-case")]
 enum OriginalActionStatus {
     Blocked,
+    Uncertain,
     Kept,
     Moved,
     Archived,
@@ -69,6 +74,17 @@ enum ConversionEvent {
     Preparing { completed: usize, total: usize },
     Started {
         total: usize,
+    },
+    JobStarted {
+        file_id: String,
+        name: String,
+        source_path: PathBuf,
+        phase: JobPhase,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        started_at_ms: Option<u64>,
+    },
+    JobEnded {
+        file_id: String,
     },
     Staging {
         completed: usize,
@@ -92,6 +108,8 @@ enum ConversionEvent {
         output_bytes: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         review_issue: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        publication_id: Option<String>,
     },
     Warning {
         name: String,
@@ -100,6 +118,10 @@ enum ConversionEvent {
     OriginalActionResult {
         file_id: String,
         source_path: PathBuf,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        publication_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output_path: Option<PathBuf>,
         status: OriginalActionStatus,
         message: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -121,6 +143,10 @@ enum ConversionEvent {
     },
     Finished {
         summary: ApiSummary,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        saved_for_later_ids: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        saved_for_later_error: Option<String>,
     },
     SessionInterrupted,
 }
@@ -138,6 +164,7 @@ struct SequencedEvent {
 
 #[derive(Default)]
 struct RendererSession {
+    save_successful_for_later: bool,
     batch_id: Option<u64>,
     sequence: u64,
     running: bool,
@@ -146,7 +173,11 @@ struct RendererSession {
     interrupted: bool,
     files: Vec<InputFile>,
     latest: HashMap<String, SequencedEvent>,
+    job_activity: HashMap<String, SequencedEvent>,
     warnings: VecDeque<SequencedEvent>,
+    // At most one notice and one final result per queued background move.
+    // Keep these across begin(), independently of the current batch's keys.
+    background: VecDeque<SequencedEvent>,
 }
 
 impl RendererSession {
@@ -156,8 +187,18 @@ impl RendererSession {
         self.paused = false;
         self.cancelling = false;
         self.interrupted = false;
+        // Admission has drained these IDs and captured their current paths.
+        // Replaying an older path notice could revoke a newly accepted row.
+        // Publication-specific results still reconcile historical retry entries.
+        let admitted: std::collections::HashSet<_> = files.iter().map(InputFile::id).collect();
+        self.background.retain(|saved| match &saved.event {
+            ConversionEvent::OriginalMoved { file_id, .. }
+            | ConversionEvent::OriginalInvalidated { file_id } => !admitted.contains(file_id.as_str()),
+            _ => true,
+        });
         self.files = files;
         self.latest.clear();
+        self.job_activity.clear();
         self.warnings.clear();
     }
 
@@ -175,13 +216,22 @@ impl RendererSession {
             ConversionEvent::Started { .. } => Some("started".to_owned()),
             ConversionEvent::Staging { .. } => Some("staging".to_owned()),
             ConversionEvent::Progress { .. } => Some("progress".to_owned()),
-            ConversionEvent::File { file_id, .. } => Some(format!("file:{file_id}")),
+            ConversionEvent::JobStarted { file_id, .. } | ConversionEvent::JobEnded { file_id } => {
+                // Keep the last transition until a terminal file event supersedes it.
+                // A subscriber that reconnects during staging may have missed an end.
+                self.job_activity.insert(file_id.clone(), saved);
+                return Some(live);
+            }
+            ConversionEvent::File { file_id, .. } => {
+                self.job_activity.remove(file_id);
+                Some(format!("file:{file_id}"))
+            }
             ConversionEvent::OriginalActionResult { file_id, .. } => Some(format!("action:{file_id}")),
             ConversionEvent::OriginalMoved { file_id, .. } => Some(format!("moved:{file_id}")),
             ConversionEvent::OriginalInvalidated { file_id } => Some(format!("invalidated:{file_id}")),
             ConversionEvent::PauseState { paused } => { self.paused = *paused; Some("pause".to_owned()) },
-            ConversionEvent::Finished { .. } => { self.running = false; self.paused = false; self.cancelling = false; Some("finished".to_owned()) },
-            ConversionEvent::SessionInterrupted => { self.running = false; self.interrupted = true; self.paused = false; self.cancelling = false; Some("interrupted".to_owned()) },
+            ConversionEvent::Finished { .. } => { self.job_activity.clear(); self.running = false; self.paused = false; self.cancelling = false; Some("finished".to_owned()) },
+            ConversionEvent::SessionInterrupted => { self.job_activity.clear(); self.running = false; self.interrupted = true; self.paused = false; self.cancelling = false; Some("interrupted".to_owned()) },
             ConversionEvent::Warning { .. } => None,
         };
         if let Some(key) = key { self.latest.insert(key, saved); }
@@ -189,8 +239,29 @@ impl RendererSession {
         Some(live)
     }
 
+    #[cfg(windows)]
+    fn record_background(&mut self, batch_id: u64, event: ConversionEvent) -> Option<SequencedEvent> {
+        let live = if self.batch_id == Some(batch_id) {
+            self.record(batch_id, event)?
+        } else {
+            self.sequence = self.sequence.checked_add(1)?;
+            SequencedEvent { batch_id, session_sequence: self.sequence, event }
+        };
+        let mut saved = live.clone();
+        if let ConversionEvent::OriginalActionResult { can_move, .. } = &mut saved.event {
+            *can_move = false;
+        }
+        self.background.push_back(saved);
+        if self.background.len() > 20_000 {
+            self.background.pop_front();
+        }
+        Some(live)
+    }
+
     fn events(&self) -> Vec<SequencedEvent> {
-        let mut events: Vec<_> = self.latest.values().chain(self.warnings.iter()).cloned().collect();
+        // Current background updates are already coalesced in latest.
+        let previous = self.background.iter().filter(|event| Some(event.batch_id) != self.batch_id);
+        let mut events: Vec<_> = self.latest.values().chain(self.job_activity.values()).chain(self.warnings.iter()).chain(previous).cloned().collect();
         events.sort_unstable_by_key(|event| event.session_sequence);
         events
     }
@@ -203,6 +274,7 @@ pub struct RendererSessionRequest { file_ids: Vec<String> }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RendererSessionSnapshot {
+    save_successful_for_later: bool,
     batch_id: Option<u64>,
     batch_file_ids: Vec<String>,
     sequence: u64,
@@ -272,6 +344,20 @@ pub struct BatchAdapter {
     session: Arc<Mutex<RendererSession>>,
 }
 impl BatchAdapter {
+    #[cfg(all(windows, feature = "experimental-batch"))]
+    pub(crate) fn converted_sources(&self, ids: &[String]) -> Result<HashMap<String, PathBuf>, String> {
+        let session = self.session.lock().map_err(|_| "Batch session unavailable.")?;
+        if session.running || !session.latest.contains_key("finished") {
+            return Err("Wait for the batch to finish before saving files.".into());
+        }
+        ids.iter().map(|id| {
+            match session.latest.get(&format!("file:{id}")).map(|saved| &saved.event) {
+                Some(ConversionEvent::File { source_path, status: "success", .. }) =>
+                    Ok((id.clone(), source_path.clone())),
+                _ => Err("Only successful files from the last batch can be saved.".into()),
+            }
+        }).collect()
+    }
     pub fn new(catalog: Arc<DropState>, paths: TrustedBatchPaths) -> Self {
         Self {
             catalog,
@@ -388,6 +474,9 @@ fn validate_request(
     }
     let settings = Settings::parse(request.settings).map_err(|_| "Invalid batch settings.")?;
     validate_batch_settings(&settings)?;
+    if request.reviewed_source_paths.len() != request.file_ids.len() {
+        return Err("Invalid file selection.".into());
+    }
     let mut unique = std::collections::HashSet::new();
     let mut entries = Vec::new();
     for id in &request.file_ids {
@@ -397,6 +486,11 @@ fn validate_request(
         let path = catalog
             .resolve_id(id)
             .map_err(|_| "File selection is no longer authorized.")?;
+        // The renderer supplies an expectation only. Never open a client path.
+        let expected = request.reviewed_source_paths.get(id).ok_or("Invalid file selection.")?;
+        if *expected != crate::drop_intake::display_path(&path) && expected.as_str() != path.to_string_lossy() {
+            return Err("A selected original moved. Review the queue and start again.".into());
+        }
         let ext = path
             .extension()
             .and_then(|v| v.to_str())
@@ -461,7 +555,7 @@ pub(crate) fn trusted_url(label: &str, url: &tauri::Url) -> bool {
         _ => false,
     }
 }
-fn validate_window(window: &WebviewWindow) -> Result<(), String> {
+pub(crate) fn validate_window(window: &WebviewWindow) -> Result<(), String> {
     let url = window.url().map_err(|_| "Untrusted window.")?;
     if !trusted_url(window.label(), &url) {
         return Err("Untrusted window.".into());
@@ -484,9 +578,9 @@ pub async fn restore_renderer_session(
     ) {
         return Err("Invalid file selection.".into());
     }
-    let (batch_id, sequence, running, paused, cancelling, interrupted, current_files, events) = {
+    let (save_successful_for_later, batch_id, sequence, running, paused, cancelling, interrupted, current_files, events) = {
         let session = state.session.lock().map_err(|_| "Batch session unavailable.")?;
-        (session.batch_id, session.sequence, session.running, session.paused,
+        (session.save_successful_for_later, session.batch_id, session.sequence, session.running, session.paused,
          session.cancelling, session.interrupted, session.files.clone(), session.events())
     };
     // Do not let browser-provided IDs recreate, replace, or change catalog grants.
@@ -498,7 +592,7 @@ pub async fn restore_renderer_session(
         crate::drop_intake::snapshot_catalog_files(&catalog, &ids)
     ).await.map_err(|_| "File catalog unavailable.")??;
     let files = merge_session_files(&request.file_ids, catalog_files, current_files, running, InputFile::id);
-    Ok(RendererSessionSnapshot { batch_id, batch_file_ids, sequence, running, paused, cancelling,
+    Ok(RendererSessionSnapshot { save_successful_for_later, batch_id, batch_file_ids, sequence, running, paused, cancelling,
         interrupted, files, events })
 }
 
@@ -621,11 +715,29 @@ fn map_progress(
 ) -> Result<Vec<ConversionEvent>, ()> {
     Ok(match progress.kind {
         ProgressKind::Accepted => vec![],
+        ProgressKind::Warning { name, message } => vec![ConversionEvent::Warning { name, message }],
         ProgressKind::Scheduler(BatchEvent::Preparing { completed, total }) => {
             vec![ConversionEvent::Preparing { completed, total }]
         }
         ProgressKind::Scheduler(BatchEvent::Started { total }) => {
             vec![ConversionEvent::Started { total }]
+        }
+        ProgressKind::Scheduler(BatchEvent::JobPhaseStarted { index, phase }) => {
+            let file = entries.get(index).ok_or(())?;
+            vec![ConversionEvent::JobStarted {
+                file_id: file.id.clone(),
+                name: file.name.clone(),
+                source_path: file.path.clone(),
+                phase,
+                started_at_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|duration| u64::try_from(duration.as_millis()).ok()),
+            }]
+        }
+        ProgressKind::Scheduler(BatchEvent::JobPhaseEnded { index }) => {
+            let file = entries.get(index).ok_or(())?;
+            vec![ConversionEvent::JobEnded { file_id: file.id.clone() }]
         }
         ProgressKind::Scheduler(BatchEvent::Staging { completed, total }) => {
             vec![ConversionEvent::Staging { completed, total }]
@@ -642,6 +754,7 @@ fn map_progress(
             output_bytes,
             error,
             review_issue,
+            publication_id,
         } => {
             let file = entries.get(index).ok_or(())?;
             let (status, message) = match status {
@@ -693,6 +806,7 @@ fn map_progress(
                 input_bytes,
                 output_bytes,
                 review_issue,
+                publication_id,
             }]
         }
         ProgressKind::OriginalAction {
@@ -745,6 +859,8 @@ fn map_progress(
                 events.push(ConversionEvent::OriginalActionResult {
                     file_id: entry.id.clone(),
                     source_path: entry.path.clone(),
+                    publication_id: None,
+                    output_path: None,
                     status: review_status,
                     message,
                     destination_path,
@@ -772,7 +888,10 @@ fn map_progress(
                 });
             }
             events.push(ConversionEvent::Finished {
+                saved_for_later_ids: None,
+                saved_for_later_error: None,
                 summary: ApiSummary {
+                    worker_failed: summary.error.is_some(),
                     succeeded: summary.succeeded,
                     failed: summary.failed,
                     needs_review: summary.needs_review,
@@ -875,6 +994,35 @@ pub async fn start_batch(
     #[cfg(not(all(windows, feature = "experimental-original-actions")))]
     let _ = &thumbnails;
     validate_window(&window)?;
+    #[cfg(windows)]
+    let admission_lease = {
+        let root = state
+            .paths
+            .checkpoint
+            .parent()
+            .ok_or("Recovery history directory is unavailable.")?
+            .to_owned();
+        tauri::async_runtime::spawn_blocking(move || crate::admission_lease::acquire_for_batch(&root))
+            .await
+            .map_err(|_| "Batch admission service unavailable.")?
+            .map_err(|_| {
+                "Another batch, recovery, or original action is active; try again after it finishes."
+            })?
+    };
+    // Admission excludes new renames. Drain any worker before resolving the
+    // reviewed paths, without holding a lock needed by its final notification.
+    #[cfg(windows)]
+    {
+        let ids = &request.file_ids;
+        if ids.is_empty() || ids.len() > 10_000 || ids.iter().any(|id| uuid::Uuid::parse_str(id).is_err()) {
+            return Err("Invalid file selection.".into());
+        }
+        let ids = ids.clone();
+        let coordinator = state.coordinator.clone();
+        tauri::async_runtime::spawn_blocking(move || coordinator.background.cancel(Some(&ids)))
+            .await.map_err(|_| "Could not stop pending original moves.")??;
+    }
+    let save_successful_for_later = request.save_successful_for_later;
     let (ids, settings, entries, choices) = validate_request(request, &state.catalog)?;
     let snapshot_catalog = state.catalog.clone();
     let snapshot_ids = ids.clone();
@@ -884,17 +1032,6 @@ pub async fn start_batch(
     if session_files.len() != ids.len() {
         return Err("File selection is no longer authorized.".into());
     }
-    #[cfg(windows)]
-    let admission_lease = crate::admission_lease::acquire(
-        state
-            .paths
-            .checkpoint
-            .parent()
-            .ok_or("Recovery history directory is unavailable.")?,
-    )
-    .map_err(|_| {
-        "Another batch, recovery, or original action is active; try again after it finishes."
-    })?;
     #[cfg(windows)]
     if let Err(error) = crate::output_transaction::cleanup_abandoned(&state.paths.journal, &admission_lease) {
         eprintln!("[JXL] Abandoned temporary cleanup deferred: {error}");
@@ -947,6 +1084,7 @@ pub async fn start_batch(
     let (id, progress) =
         started.map_err(|_| "Batch could not start safely; review diagnostics.")?;
     session.begin(id, session_files);
+    session.save_successful_for_later = save_successful_for_later;
     drop(session);
     let pause = Arc::new(Mutex::new(None));
     *active = Some(Active {
@@ -961,11 +1099,20 @@ pub async fn start_batch(
     let coordinator = state.coordinator.clone();
     let active_state = state.active.clone();
     let session_state = state.session.clone();
+    #[cfg(all(windows, feature = "experimental-batch"))]
+    let saved_queue = (state.catalog.clone(), state.paths.checkpoint.clone());
+    #[cfg(windows)]
+    let background = (
+        crate::original_move_coordinator::MoveRuntime::from_batch_adapter(&state, thumbnails.inner().clone()),
+        state.paths.journal.clone(), state.retry_decoder(),
+    );
     let spawn = thread::Builder::new()
         .name("jxl-batch-events".into())
         .spawn(move || {
             let mut expected = 0u64;
             let mut done = false;
+            #[cfg(windows)]
+            let mut completed = false;
             while !done {
                 let mut batch = Vec::with_capacity(MAX_BATCH_EVENTS);
                 if let Ok(mut pending) = pause.lock() {
@@ -1005,20 +1152,30 @@ pub async fn start_batch(
                     break;
                 }
                 for event in batch {
+                    // The active batch still owns its admission lease. Commit
+                    // before Finished can be observed, even across a UI reload.
+                    #[cfg(all(windows, feature = "experimental-batch"))]
+                    let event = if save_successful_for_later {
+                        save_at_completion(event, &session_state, &saved_queue.0, &saved_queue.1)
+                    } else { event };
                     let event = match session_state.lock().ok().and_then(|mut session| session.record(id, event)) {
                         Some(event) => event,
                         None => { let _ = coordinator.cancel(id); done = true; break; }
                     };
+                    #[cfg(windows)]
+                    let finished = matches!(&event.event, ConversionEvent::Finished { summary, .. } if !summary.cancelled && !summary.worker_failed);
                     if window.emit("conversion-event", event).is_err() {
                         let _ = coordinator.cancel(id);
                         done = true;
                         break;
                     }
+                    #[cfg(windows)]
+                    if finished { completed = true; }
                 }
             }
             // Drain off the UI thread. This also prevents overlap while a closed or
             // navigated window is being disconnected.
-            let _ = coordinator.drain(id);
+            let _drained = coordinator.drain(id).is_ok();
             let interrupted = session_state.lock().ok().and_then(|mut session| {
                 if session.batch_id == Some(id) && session.running {
                     session.record(id, ConversionEvent::SessionInterrupted)
@@ -1029,6 +1186,16 @@ pub async fn start_batch(
                 if current.as_ref().is_some_and(|a| a.id == id) {
                     *current = None;
                 }
+            }
+            #[cfg(windows)]
+            if coordinator.background.finish_batch(id, completed && _drained) {
+                use crate::original_auto_move::background::Worker;
+                let (runtime, journal, decoder) = background;
+                coordinator.background.run(
+                    Worker { coordinator: &coordinator, runtime: &runtime, journal: &journal, decoder: &decoder },
+                    || validate_window(&window).is_ok(),
+                    |batch, update| emit_background(&window, &session_state, batch, update),
+                );
             }
         });
     if spawn.is_err() {
@@ -1043,23 +1210,113 @@ pub async fn start_batch(
     Ok(())
 }
 
-#[tauri::command]
-pub fn cancel_batch(window: WebviewWindow, state: State<'_, BatchAdapter>) -> Result<(), String> {
-    validate_window(&window)?;
-    let active = state
-        .active
-        .lock()
-        .map_err(|_| "Batch service unavailable.")?;
-    if let Some(job) = active.as_ref() {
-        state
-            .coordinator
-            .cancel(job.id)
-            .map_err(|_| "Batch could not be stopped.")?;
-        if let Ok(mut session) = state.session.lock() {
-            if session.batch_id == Some(job.id) { session.cancelling = true; }
+#[cfg(all(windows, feature = "experimental-batch"))]
+fn save_at_completion(
+    mut event: ConversionEvent,
+    session: &Mutex<RendererSession>,
+    catalog: &DropState,
+    checkpoint: &std::path::Path,
+) -> ConversionEvent {
+    if let ConversionEvent::Finished { saved_for_later_ids, saved_for_later_error, .. } = &mut event {
+        match persist_successes(session, catalog, checkpoint) {
+            Ok(ids) => *saved_for_later_ids = Some(ids),
+            Err(error) => *saved_for_later_error = Some(error),
         }
     }
+    event
+}
+
+#[cfg(all(windows, feature = "experimental-batch"))]
+fn persist_successes(
+    session: &Mutex<RendererSession>,
+    catalog: &DropState,
+    checkpoint: &std::path::Path,
+) -> Result<Vec<String>, String> {
+    let sources: HashMap<_, _> = session.lock().map_err(|_| "Batch session unavailable.")?
+        .latest.values().filter_map(|saved| match &saved.event {
+            ConversionEvent::File { file_id, source_path, status: "success", .. } =>
+                Some((file_id.clone(), source_path.clone())),
+            _ => None,
+        }).collect();
+    let mut ids: Vec<_> = sources.keys().cloned().collect();
+    ids.sort_unstable();
+    if !ids.is_empty() {
+        let root = checkpoint.parent().ok_or("Saved queue directory unavailable.")?;
+        crate::saved_for_later::save(root, catalog, ids.clone(), sources)?;
+    }
+    Ok(ids)
+}
+
+#[cfg(windows)]
+fn emit_background(window: &WebviewWindow, session: &Mutex<RendererSession>, batch: u64,
+    update: crate::original_auto_move::background::Update) {
+    let event = background_event(update);
+    let sequenced = session.lock().ok().and_then(|mut state| state.record_background(batch, event));
+    if let Some(live) = sequenced { let _ = window.emit("conversion-event", live); }
+}
+
+#[cfg(windows)]
+fn background_event(update: crate::original_auto_move::background::Update) -> ConversionEvent {
+    use crate::original_auto_move::background::Update;
+    use crate::original_move_coordinator::MoveNotice;
+    match update {
+        Update::Notice(MoveNotice::Warning {name, message}) => ConversionEvent::Warning {name, message},
+        Update::Notice(MoveNotice::Moved {file_id, old_path, new_path}) =>
+            ConversionEvent::OriginalMoved {file_id, old_path, new_path},
+        Update::Notice(MoveNotice::Invalidated {file_id}) =>
+            ConversionEvent::OriginalInvalidated {file_id},
+        Update::Result(review) => ConversionEvent::OriginalActionResult {
+            file_id: review.file_id, source_path: review.source_path,
+            publication_id: review.publication_id, output_path: Some(review.output_path),
+            status: match review.status {
+                "moved" => OriginalActionStatus::Moved,
+                "uncertain" => OriginalActionStatus::Uncertain,
+                _ => OriginalActionStatus::Blocked,
+            },
+            message: review.message, destination_path: review.destination_path, staging_path: None, can_move: false,
+        },
+    }
+}
+
+#[tauri::command]
+pub async fn cancel_background_moves(
+    window: WebviewWindow, state: State<'_, BatchAdapter>, file_ids: Option<Vec<String>>,
+) -> Result<(), String> {
+    validate_window(&window)?;
+    if file_ids.as_ref().is_some_and(|ids| ids.is_empty() || ids.len() > 10000 ||
+        ids.iter().any(|id| !uuid::Uuid::parse_str(id).is_ok_and(|v| v.to_string() == *id))) {
+        return Err("Invalid move cancellation selection.".into());
+    }
+    #[cfg(windows)]
+    {
+        let coordinator = state.coordinator.clone();
+        tauri::async_runtime::spawn_blocking(move || coordinator.background.cancel(file_ids.as_deref()))
+            .await.map_err(|_| "Could not stop pending moves.")??;
+    }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn cancel_batch(window: WebviewWindow, state: State<'_, BatchAdapter>) -> Result<(), String> {
+    validate_window(&window)?;
+    let active = state.active.clone();
+    let coordinator = state.coordinator.clone();
+    let session = state.session.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let current = active.lock().map_err(|_| "Batch service unavailable.".to_owned())?.as_ref().map(|job| job.id);
+        let batch_result = if let Some(id) = current {
+            let result = coordinator.cancel(id).map_err(|_| "Batch could not be stopped.".to_owned());
+            if result.is_ok() {
+                if let Ok(mut session) = session.lock() {
+                    if session.batch_id == Some(id) { session.cancelling = true; }
+                }
+            }
+            result
+        } else { Ok(()) };
+        #[cfg(windows)]
+        coordinator.background.cancel(None)?;
+        batch_result
+    }).await.map_err(|_| "Batch cancellation failed.")?
 }
 #[tauri::command]
 pub fn pause_batch(
@@ -1112,6 +1369,82 @@ mod tests {
         ]);
     }
     #[test]
+    #[cfg(windows)]
+    fn earlier_background_move_advances_watermark_without_overwriting_new_batch() {
+        let mut session = RendererSession::default();
+        session.begin(9, vec![]);
+        let event = session.record_background(7, ConversionEvent::OriginalInvalidated {file_id: "old".into()}).unwrap();
+        assert_eq!(event.batch_id, 7);
+        assert_eq!(event.session_sequence, 1);
+        assert_eq!(session.events()[0].batch_id, 7);
+        let next = session.record(9, ConversionEvent::Started {total: 1}).unwrap();
+        assert_eq!(next.session_sequence, 2);
+        assert_eq!(session.events().len(), 2);
+        assert_eq!(session.events()[1].batch_id, 9);
+        assert!(session.running);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn readmission_supersedes_only_the_selected_files_old_path_notices() {
+        let catalog = DropState::default();
+        let root = std::env::temp_dir().join(format!("session-path-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("current.png");
+        std::fs::write(&path, b"fixture").unwrap();
+        let intake = crate::drop_intake::build_result(crate::catalog::discover(&[path], &[]), &catalog).unwrap();
+        let id = serde_json::to_value(intake).unwrap()["files"][0]["id"].as_str().unwrap().to_owned();
+        let files = crate::drop_intake::snapshot_catalog_files(&catalog, &[id.clone()]).unwrap();
+        let mut session = RendererSession::default();
+        session.begin(1, vec![]);
+        for file_id in [id, "other".into()] {
+            session.record_background(1, ConversionEvent::OriginalMoved {
+                file_id, old_path: "old.png".into(), new_path: "previous.png".into(),
+            }).unwrap();
+        }
+        session.begin(2, files);
+        let events = session.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(serde_json::to_value(&events[0]).unwrap()["fileId"], "other");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn background_results_survive_rollover_without_replacing_new_publication() {
+        use crate::original_action_retry::RetryReview;
+        use crate::original_auto_move::background::Update;
+        let mut session = RendererSession::default();
+        session.begin(7, vec![]);
+        let mut review = RetryReview::unavailable("old");
+        review.file_id = "same".into();
+        review.publication_id = Some("old".into());
+        review.output_path = "same.jxl".into();
+        review.status = "uncertain";
+        session.record_background(7, background_event(Update::Result(review))).unwrap();
+        assert_eq!(session.events().len(), 1);
+        session.begin(9, vec![]);
+        let progress = batch_coordinator::Progress {
+            batch_id: 9, sequence: 0,
+            kind: ProgressKind::FileResult {
+                index: 0, status: FileStatus::Succeeded, error: None,
+                output_path: Some("same.jxl".into()), input_bytes: Some(10),
+                output_bytes: Some(5), publication_id: Some("new".into()), review_issue: None,
+            },
+        };
+        let entry = FileEntry { id: "same".into(), name: "same.png".into(), path: "same.png".into() };
+        session.record(9, map_progress(progress, &[entry]).unwrap().remove(0)).unwrap();
+        let events = serde_json::to_value(session.events()).unwrap();
+        assert_eq!(events[0]["publicationId"], "old");
+        assert_eq!(events[0]["outputPath"], "same.jxl");
+        assert_eq!(events[0]["status"], "uncertain");
+        assert_eq!(events[0]["canMove"], false);
+        assert_eq!(events[1]["publicationId"], "new");
+        assert_eq!(events[1]["status"], "success");
+        assert_eq!(events[1]["sessionSequence"], session.sequence);
+    }
+
+    #[test]
     fn renderer_session_sequences_and_coalesces_without_recreating_move_authority() {
         use super::*;
         let mut session = RendererSession::default();
@@ -1122,6 +1455,7 @@ mod tests {
         let progress = session.record(7, ConversionEvent::Progress { completed: 1, total: 1 }).unwrap();
         let live = session.record(7, ConversionEvent::OriginalActionResult {
             file_id: "file".into(), source_path: PathBuf::from("source"),
+            publication_id: None, output_path: None,
             status: OriginalActionStatus::Blocked, message: "Review".into(),
             destination_path: None, staging_path: None, can_move: true,
         }).unwrap();
@@ -1144,6 +1478,62 @@ mod tests {
     }
 
     #[test]
+    fn renderer_session_replays_latest_activity_for_parallel_jobs() {
+        use super::*;
+        let entries: Vec<_> = ["a", "b"].into_iter().map(|id| FileEntry {
+            id: id.into(),
+            name: format!("{id}.png"),
+            path: PathBuf::from(format!("{id}.png")),
+        }).collect();
+        let mut session = RendererSession::default();
+        session.begin(7, vec![]);
+        let record = |session: &mut RendererSession, event| {
+            let sequence = session.sequence;
+            let events = map_progress(batch_coordinator::Progress {
+                batch_id: 7,
+                sequence,
+                kind: ProgressKind::Scheduler(event),
+            }, &entries).unwrap();
+            assert_eq!(events.len(), 1);
+            for event in events {
+                session.record(7, event).unwrap();
+            }
+        };
+        for index in 0..2 {
+            record(&mut session, BatchEvent::JobPhaseStarted { index, phase: JobPhase::Staging });
+        }
+        let events = serde_json::to_value(session.events()).unwrap();
+        assert_eq!(events[0]["type"], "job-started");
+        assert_eq!(events[0]["fileId"], "a");
+        assert_eq!(events[0]["name"], "a.png");
+        assert!(events[0]["startedAtMs"].as_u64().is_some());
+        assert_eq!(events[1]["sourcePath"], "b.png");
+        assert_eq!(events[1]["phase"], "staging");
+
+        record(&mut session, BatchEvent::JobPhaseEnded { index: 1 });
+        let events = serde_json::to_value(session.events()).unwrap();
+        assert_eq!(events[0]["fileId"], "a");
+        assert_eq!(events[1]["type"], "job-ended");
+        assert_eq!(events[1]["fileId"], "b");
+
+        record(&mut session, BatchEvent::JobPhaseStarted { index: 1, phase: JobPhase::Publishing });
+        let events = serde_json::to_value(session.events()).unwrap();
+        assert_eq!(events[1]["phase"], "publishing");
+        session.record(7, ConversionEvent::SessionInterrupted).unwrap();
+        assert_eq!(session.events().len(), 1);
+        assert!(session.job_activity.is_empty());
+    }
+
+    #[test]
+    fn batch_failure_is_included_in_the_serialized_summary() {
+        let summary = super::ApiSummary {
+            worker_failed: true, succeeded: 0, failed: 0, needs_review: 0, skipped: 0,
+            cancelled: false, input_bytes: 0, output_bytes: 0, elapsed_ms: 0,
+        };
+        assert_eq!(serde_json::to_value(summary).unwrap()["workerFailed"], true);
+    }
+
+    #[test]
     fn renderer_session_bounds_warnings_and_keeps_terminal_state() {
         use super::*;
         let mut session = RendererSession::default();
@@ -1151,7 +1541,8 @@ mod tests {
         for i in 0..105 {
             session.record(1, ConversionEvent::Warning { name: i.to_string(), message: "warning".into() }).unwrap();
         }
-        session.record(1, ConversionEvent::Finished { summary: ApiSummary {
+        session.record(1, ConversionEvent::Finished { saved_for_later_ids: None, saved_for_later_error: None, summary: ApiSummary {
+            worker_failed: false,
             succeeded: 0, failed: 0, needs_review: 0, skipped: 0, cancelled: false,
             input_bytes: 0, output_bytes: 0, elapsed_ms: 0,
         }}).unwrap();
@@ -1357,6 +1748,8 @@ mod tests {
         assert_eq!(ids.len(), 3);
         let defaults = Settings::defaults(bin.join("cjxl.exe").to_str().unwrap(), 16);
         let request = ApiBatchRequest {
+            save_successful_for_later: false,
+            reviewed_source_paths: ids.iter().map(|id| (id.clone(), crate::drop_intake::display_path(&catalog.resolve_id(id).unwrap()))).collect(),
             file_ids: ids,
             settings: serde_json::to_value(defaults).unwrap(),
             color_interpretations: None,
@@ -1370,11 +1763,11 @@ mod tests {
         let (batch, receiver) = start_experimental(
             &coordinator,
             batch_coordinator::BatchRequest {
-                catalog,
+                catalog: catalog.clone(),
                 ids,
                 settings,
                 choices,
-                checkpoint: root.join("queue.json"),
+                checkpoint: root.join("batch-queue.json"),
                 journal: root.join("journal"),
                 scratch_root: root.clone(),
                 reference_decoder: magick,
@@ -1400,6 +1793,10 @@ mod tests {
                 }
             })
             .collect();
+        assert_eq!(events.iter().filter(|event| matches!(event,
+            ConversionEvent::File { status: "success", publication_id: Some(id), .. }
+                if uuid::Uuid::parse_str(id).is_ok()
+        )).count(), 2);
         assert_eq!(statuses.get("photo.jpg"), Some(&"success"));
         assert_eq!(statuses.get("image.png"), Some(&"success"));
         assert_eq!(statuses.get("unsupported.pfm"), Some(&"error"));
@@ -1409,6 +1806,26 @@ mod tests {
             Some(ConversionEvent::Finished { .. })
         ));
         assert!(unsupported.exists());
+        let mut session = RendererSession::default();
+        session.begin(batch, vec![]);
+        let terminal = events.last().unwrap().clone();
+        for event in events.into_iter().take_while(|event| !matches!(event, ConversionEvent::Finished { .. })) {
+            session.record(batch, event).unwrap();
+        }
+        // A renderer confirmation may never arrive. Only successful entries
+        // must already be durable at the terminal event boundary.
+        let session = Mutex::new(session);
+        let checkpoint = root.join("batch-queue.json");
+        let saved = save_at_completion(terminal.clone(), &session, &catalog, &checkpoint);
+        let saved = serde_json::to_value(saved).unwrap();
+        assert_eq!(saved["savedForLaterIds"].as_array().unwrap().len(), 2);
+        assert!(saved.get("savedForLaterError").is_none());
+        assert_eq!(crate::saved_for_later::list(&root).unwrap().len(), 2);
+        fs::remove_file(&checkpoint).unwrap();
+        let failed = save_at_completion(terminal, &session, &catalog, &checkpoint);
+        let failed = serde_json::to_value(failed).unwrap();
+        assert!(failed["savedForLaterError"].is_string());
+        assert!(failed.get("savedForLaterIds").is_none());
         fs::remove_dir_all(root).unwrap();
     }
     #[cfg(all(windows, feature = "experimental-original-actions"))]
@@ -1507,6 +1924,7 @@ mod tests {
         assert!(validate_batch_settings(&Settings::parse(v).unwrap()).is_err());
         let coordinator = Arc::new(BatchCoordinator::default());
         let catalog_after = catalog.clone();
+        let authorized_path = catalog.resolve_id(&id).unwrap();
         let (batch, receiver) = start_experimental(
             &coordinator,
             batch_coordinator::BatchRequest {
@@ -1514,7 +1932,7 @@ mod tests {
                 ids: vec![id.clone()],
                 settings,
                 choices: Default::default(),
-                checkpoint: root.join("queue.json"),
+                checkpoint: root.join("batch-queue.json"),
                 journal: root.join("journal"),
                 scratch_root: root.clone(),
                 reference_decoder: magick,
@@ -1540,6 +1958,20 @@ mod tests {
             Some(ConversionEvent::Finished { .. })
         ));
         assert!(!source.exists());
+        // The source no longer lives at its admitted path when Finished arrives.
+        // A verified move is restorable, while a deletion remains a reference.
+        let saved = crate::saved_for_later::save(
+            &root, &catalog_after, vec![entry.id.clone()],
+            HashMap::from([(entry.id.clone(), authorized_path)]),
+        ).unwrap();
+        let saved = serde_json::to_value(saved).unwrap();
+        let saved_id = saved["entries"][0]["id"].as_str().unwrap().to_owned();
+        let restored = crate::saved_for_later::restore(
+            &root, &DropState::default(), vec![saved_id], vec![],
+        ).unwrap();
+        let restored = serde_json::to_value(restored).unwrap();
+        assert_eq!(restored["intake"]["files"].as_array().unwrap().len(), usize::from(!delete));
+        assert_eq!(restored["entries"].as_array().unwrap().len(), usize::from(delete));
         if delete {
             assert!(catalog_after.resolve_id(&entry.id).is_err());
             assert!(events.iter().any(|e| matches!(e, ConversionEvent::OriginalInvalidated { file_id } if file_id == &entry.id)));
@@ -1615,7 +2047,7 @@ mod tests {
         let retained = map_progress(action("kept", None, true), std::slice::from_ref(&entry)).unwrap();
         assert!(matches!(retained[0], ConversionEvent::OriginalActionResult { status: OriginalActionStatus::Kept, can_move: true, .. }));
         for (status, expected) in [(FileStatus::SucceededFallback, "Converted using lossless JPEG transcode fallback."), (FileStatus::SucceededFallbackRetained, "Converted using lossless JPEG transcode fallback; temporary retained for recovery.")] {
-            let result = batch_coordinator::Progress { batch_id: 1, sequence: 0, kind: ProgressKind::FileResult { index: 0, status, error: None, output_path: None, input_bytes: None, output_bytes: None, review_issue: None } };
+            let result = batch_coordinator::Progress { batch_id: 1, sequence: 0, kind: ProgressKind::FileResult { index: 0, status, error: None, output_path: None, input_bytes: None, output_bytes: None, publication_id: None, review_issue: None } };
             let events = map_progress(result, std::slice::from_ref(&entry)).unwrap();
             let json = serde_json::to_value(&events[0]).unwrap();
             assert_eq!(json["status"], "success");
@@ -1658,6 +2090,14 @@ mod tests {
             "output_publication_blocked",
             "start_batch",
             "cancel_batch",
+            "list_saved_for_later",
+            "save_for_later",
+            "save_queued_for_later",
+            "restore_saved_for_later",
+            "forget_saved_for_later",
+            "cancel_background_moves",
+            "preview_recovery_cleanup",
+            "commit_recovery_cleanup",
             "pause_batch",
             "bootstrap",
             "file_details",
@@ -1747,7 +2187,7 @@ mod tests {
                 output_path: None,
                 input_bytes: None,
                 output_bytes: None,
-                review_issue: None,
+                publication_id: None, review_issue: None,
             },
         };
         let events = map_progress(progress, &[entry]).unwrap();
@@ -1774,7 +2214,7 @@ mod tests {
                 output_path: None,
                 input_bytes: None,
                 output_bytes: None,
-                review_issue: Some("iff-unknown-color".into()),
+                publication_id: None, review_issue: Some("iff-unknown-color".into()),
             },
         };
         let event = map_progress(progress, &[entry]).unwrap();
@@ -1866,7 +2306,8 @@ mod tests {
         ] {
             settings[key] = value;
         }
-        let value = serde_json::json!({"fileIds":[png,exr,iff],"settings":settings,"colorInterpretations":{exr.clone():"linear-srgb",iff.clone():"srgb"},"encodingOverrides":{exr.clone():{"distance":0,"effort":4,"outputBitDepth":"auto"},iff.clone():{"effort":4}},"reviewedSourceIdentities":{exr.clone():exr_identity,iff.clone():iff_identity},"iffAlphaAssociations":{iff.clone():"straight"}});
+        let paths: HashMap<_, _> = [&png, &exr, &iff].into_iter().map(|id| (id, crate::drop_intake::display_path(&catalog.resolve_id(id).unwrap()))).collect();
+        let value = serde_json::json!({"reviewedSourcePaths":paths,"fileIds":[png,exr,iff],"settings":settings,"colorInterpretations":{exr.clone():"linear-srgb",iff.clone():"srgb"},"encodingOverrides":{exr.clone():{"distance":0,"effort":4,"outputBitDepth":"auto"},iff.clone():{"effort":4}},"reviewedSourceIdentities":{exr.clone():exr_identity,iff.clone():iff_identity},"iffAlphaAssociations":{iff.clone():"straight"}});
         let request: ApiBatchRequest = serde_json::from_value(value.clone()).unwrap();
         let (ids, _, entries, choices) = validate_request(request, &catalog).unwrap();
         assert_eq!(ids.len(), 3);
@@ -1875,6 +2316,10 @@ mod tests {
             choices.iff_alpha[&iff],
             Some(crate::per_file_settings::IffAlpha::Straight)
         );
+        let mut moved = value.clone();
+        moved["reviewedSourcePaths"][&png] = serde_json::json!("before-move.png");
+        assert!(validate_request(serde_json::from_value(moved).unwrap(), &catalog)
+            .unwrap_err().contains("selected original moved"));
         let mut bad = value.clone();
         bad["iffAlphaAssociations"] = serde_json::json!({exr.clone():"straight"});
         assert!(validate_request(serde_json::from_value(bad).unwrap(), &catalog).is_err());
@@ -1899,7 +2344,7 @@ mod tests {
                         output_path: None,
                         input_bytes: None,
                         output_bytes: None,
-                        review_issue: Some(issue.into()),
+                        publication_id: None, review_issue: Some(issue.into()),
                     },
                 },
                 &entries,
@@ -1922,7 +2367,7 @@ mod tests {
                     output_path: None,
                     input_bytes: None,
                     output_bytes: None,
-                    review_issue: None,
+                    publication_id: None, review_issue: None,
                 },
             },
             &entries,
@@ -1940,7 +2385,7 @@ mod tests {
                     output_path: None,
                     input_bytes: None,
                     output_bytes: None,
-                    review_issue: None,
+                    publication_id: None, review_issue: None,
                 },
             },
             &entries,
@@ -1954,7 +2399,7 @@ mod tests {
         let events = map_progress(batch_coordinator::Progress {
             batch_id: 1, sequence: 5, kind: ProgressKind::FileResult {
                 index: 2, status: FileStatus::Skipped, error: Some(skip_reason.into()),
-                output_path: None, input_bytes: None, output_bytes: None, review_issue: None,
+                output_path: None, input_bytes: None, output_bytes: None, publication_id: None, review_issue: None,
             },
         }, &entries).unwrap();
         assert_eq!(serde_json::to_value(&events[0]).unwrap()["message"], skip_reason);
@@ -1963,7 +2408,9 @@ mod tests {
     #[test]
     fn override_payloads_are_rejected_before_catalog_access() {
         let request = ApiBatchRequest {
+            save_successful_for_later: false,
             file_ids: vec![uuid::Uuid::new_v4().to_string()],
+            reviewed_source_paths: HashMap::new(),
             settings: serde_json::to_value(Settings::defaults("", 4)).unwrap(),
             color_interpretations: Some(serde_json::json!({"x":"srgb"})),
             encoding_overrides: None,

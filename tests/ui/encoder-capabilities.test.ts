@@ -61,6 +61,12 @@ it('disables only unsupported advanced options and permits resetting incompatibl
     (button) => button.textContent?.trim() === 'Reset unsupported options'
   )!;
   flushSync(() => reset.click());
+  expect(onchange).not.toHaveBeenCalled();
+  const confirm = [...root.querySelectorAll<HTMLButtonElement>('dialog button')].find(
+    (button) => button.textContent?.trim() === 'Reset options'
+  )!;
+  expect(confirm.classList.contains('variant-danger')).toBe(true);
+  flushSync(() => confirm.click());
   expect(onchange).toHaveBeenCalledWith(
     expect.objectContaining({
       fasterDecoding: 0,
@@ -190,4 +196,34 @@ it('shows the native reauthorization request for a custom encoder', async () => 
   await model.refreshEncoderCapabilities();
   expect(model.encoderCapabilities).toBeNull();
   expect(model.encoderCapabilityError).toContain('authorize it for this session');
+});
+
+it('restores only the bundled encoder and verifies the saved choice', async () => {
+  const model = new AppController();
+  model.settings = { ...defaultSettings('old.exe'), effort: 9, outputDir: 'photos' };
+  model.info = { title: 'JXL', version: '1', settingsPath: '', encoderExists: false, bundledEncoderPath: 'bundled.exe' };
+  const saveSettings = vi.fn().mockResolvedValue(undefined);
+  const getEncoderCapabilities = vi.fn().mockResolvedValue({ encoderPath: 'bundled.exe', supportedOptions: [] });
+  Object.defineProperty(window, 'desktop', { configurable: true, value: {
+    saveSettings, getEncoderCapabilities,
+    bootstrap: vi.fn().mockResolvedValue({ info: { ...model.info, encoderExists: true } })
+  }});
+  await model.useBundledEncoder();
+  expect(saveSettings).toHaveBeenCalledWith(expect.objectContaining({ cjxlPath: 'bundled.exe', effort: 9, outputDir: 'photos' }));
+  expect(model.info.encoderExists).toBe(true);
+  expect(getEncoderCapabilities).toHaveBeenCalled();
+});
+
+it('keeps the warning when saving the bundled choice fails', async () => {
+  const model = new AppController();
+  model.settings = defaultSettings('old.exe');
+  model.info = { title: 'JXL', version: '1', settingsPath: '', encoderExists: false, bundledEncoderPath: 'bundled.exe' };
+  Object.defineProperty(window, 'desktop', { configurable: true, value: {
+    saveSettings: vi.fn().mockRejectedValue(new Error('Save failed')),
+    getEncoderCapabilities: vi.fn().mockRejectedValue('Not authorized'),
+    bootstrap: vi.fn().mockResolvedValue({ info: model.info })
+  }});
+  await model.useBundledEncoder();
+  expect(model.info.encoderExists).toBe(false);
+  expect(model.error).toBe('Save failed');
 });

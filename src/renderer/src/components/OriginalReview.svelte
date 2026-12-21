@@ -1,28 +1,43 @@
 <script lang="ts">
   import type { AppController } from '../lib/controller.svelte';
+  import type { Snippet } from 'svelte';
   import { Button } from './ui/controls';
   import ConfirmDialog from './ui/overlays/ConfirmDialog.svelte';
-  let { model, recovery = false }: { model: AppController; recovery?: boolean } = $props();
+  import OriginalReviewEntry from './OriginalReviewEntry.svelte';
+  import ResizableDivider from './ResizableDivider.svelte';
+  import { clampSize } from '../lib/resize/size';
+  import { originalReviewList } from '../lib/original-review-list';
+
+  let { model, recovery = false, children }: { model: AppController; recovery?: boolean; children?: Snippet } = $props();
   let selected = $state<{ id: string; path: string }>();
-  const active = $derived(Object.values(model.sessionOriginalReviews ?? {}));
-  const activeIds = $derived(new Set(active.map(({ review }) => review.id)));
-  const savedPairs = $derived(new Set(active.filter(({ review }) => review.retryStorage)
-    .map(({ review }) => JSON.stringify([review.fileId, review.sourcePath, review.outputPath]))));
-  const storageLabels = {
-    interrupted: 'Interrupted · Review only',
-    restored: 'Saved from an earlier batch or session',
-    saved: 'Current batch · Saved for later',
-    session: 'Current batch only · Could not save for later'
-  };
-  const reviews = $derived([
-    ...active.filter(({ review }) => recovery || (review.retryStorage !== 'restored' && review.retryStorage !== 'interrupted'))
-      .map((entry) => ({ ...entry, session: true })),
-    ...(model.originalReviews ?? []).filter((review) => !activeIds.has(review.id) &&
-      !savedPairs.has(JSON.stringify([review.fileId, review.sourcePath, review.outputPath])))
-      .map((review) => ({ review, canMove: false, session: false }))
-  ]);
+  let dismiss = $state<{ kind: 'all' } | { kind: 'one'; id: string; session: boolean; interrupted: boolean; path: string }>();
+  let recoveryBody = $state<HTMLDivElement>();
+  let recoveryHeight = $state(400);
+  let draftHeight = $state<number | null>(null);
+  const historyBounds = $derived.by(() => {
+    const max = Math.max(0, recoveryHeight - 101);
+    return { min: Math.min(96, max), max };
+  });
+  const displayedHistoryHeight = $derived(clampSize(draftHeight ?? model.settings.recoveryHistoryHeight, historyBounds));
+  $effect(() => {
+    const body = recoveryBody;
+    if (!recovery || !body) return;
+    const measure = () => { if (body.clientHeight > 0) recoveryHeight = body.clientHeight; };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(body);
+    return () => observer.disconnect();
+  });
+  const actionsDisabled = $derived(model.running || model.originalReviewBusy);
+  const visible = $derived(!recovery || !model.running);
+  const reviews = $derived(originalReviewList(model.sessionOriginalReviews ?? {}, model.originalReviews ?? [], recovery));
+
+  $effect(() => {
+    if (actionsDisabled) selected = undefined;
+  });
 </script>
 
+<div class="review-toolbar" class:recovery-toolbar={recovery}>
 {#if recovery && !model.running}
   <Button disabled={model.checkingOriginalRetries || model.originalReviewBusy}
     tooltip="Recheck saved actions and show temporarily hidden retries. This does not change any files."
@@ -30,68 +45,100 @@
     {model.checkingOriginalRetries ? 'Checking original files…' : 'Refresh original actions'}
   </Button>
 {/if}
-{#if !model.running && reviews.length && !model.originalReviewOpen}
-  <Button onclick={() => (model.originalReviewOpen = true)}>
+{#if visible && reviews.length && !model.originalReviewOpen}
+  <Button size="sm" onclick={() => (model.originalReviewOpen = true)}>
     Open original file review ({reviews.length})
   </Button>
-{/if}
-{#if !model.running && reviews.length && model.originalReviewOpen}
-  <section class="original-review" aria-label="Original file review">
+{:else if visible && reviews.length}
     <div class="review-heading">
-      <h3>Original file review</h3>
+      <h3>Original file review <span class="review-count">({reviews.length})</span></h3>
       <div class="review-actions">
         <Button
-          disabled={model.originalReviewBusy}
+          size="sm"
+          variant="danger"
+          disabled={actionsDisabled}
           tooltip="Hide these review entries and keep all files and recovery records."
-          onclick={() => model.dismissAllOriginalReviews(recovery)}
+          onclick={() => (dismiss = { kind: 'all' })}
         >Dismiss all</Button>
-        <Button onclick={() => (model.originalReviewOpen = false)}>Close review</Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          tooltip="Collapse this review. You can open it again at any time."
+          onclick={() => (model.originalReviewOpen = false)}
+        >Close review</Button>
       </div>
     </div>
-    <p class="hint">
-      Retry failed actions without reconverting. You’ll confirm the original action and destination before both files are checked again. Saved actions remain in Recovery across batches and restarts. Uncertain actions require review.
-    </p>
-    {#each reviews as { review: entry, canMove, session } (`${session}:${entry.id}`)}
-      <article>
-        <div class="review-entry-heading">
-          <strong>{entry.status}: {entry.sourcePath || 'Saved action unavailable'}</strong>
-          <Button
-            disabled={model.originalReviewBusy}
-            tooltip="Hide this review entry and keep its files and recovery record."
-            onclick={() => session && entry.retryStorage !== 'interrupted' ? model.dismissSessionOriginalReview(entry.id) : model.dismissOriginalReviews([entry.id])}
-          >{entry.retryStorage && entry.retryStorage !== 'interrupted' ? 'Hide until refresh' : 'Dismiss'}</Button>
-        </div>
-        {#if entry.retryStorage}
-          <p class="hint">{storageLabels[entry.retryStorage]}</p>
-          {#if entry.keepIfNotSmaller && entry.retryAction !== 'move'}<p>Keep the original unless the JXL is smaller.</p>{/if}
-        {/if}
-        <p>{entry.message}</p>
-        {#if entry.destinationPath}<p>{entry.status === 'archived' ? 'Archive' : entry.retryStorage ? 'Move destination' : 'Preserved location'}: {entry.destinationPath}</p>{/if}
-        {#if entry.stagingPath}<p>Recycle staging: {entry.stagingPath}</p>{/if}
-        {#if entry.outputPath}<p>Output: {entry.outputPath}</p>{/if}
-        {#if session && entry.retryAction}
-          <Button
-            disabled={model.originalReviewBusy}
-            tooltip="Retry this original action after checking both files again. No conversion runs. You will confirm the same action and destination."
-            onclick={() => model.retryOriginal(entry.id)}
-          >Retry original {entry.retryAction}…</Button>
-        {/if}
-        {#if canMove}
-          <Button
-            disabled={model.originalReviewBusy}
-            onclick={() => (selected = { id: entry.id, path: entry.sourcePath })}
-          >
-            Choose folder to move original…
-          </Button>
-        {/if}
-        {#if entry.reasons.length}<ul>
-            {#each entry.reasons as reason}<li>{reason}</li>{/each}
-          </ul>{/if}
-      </article>
-    {/each}
+{/if}
+</div>
+{#snippet reviewContent()}
+{#if visible && reviews.length && model.originalReviewOpen}
+  <section class="original-review" aria-label="Original file review">
+    {#if recovery}
+      <p class="hint">
+        Retry failed actions without reconverting. Saved actions remain in Recovery across batches and restarts.
+      </p>
+    {:else if model.running}
+      <p class="hint">Actions are available after the batch ends.</p>
+    {/if}
+    <div class="review-entries">
+      {#each reviews as { review: entry, canMove, session } (`${session}:${entry.id}`)}
+        <OriginalReviewEntry
+          {entry}
+          {recovery}
+          disabled={actionsDisabled}
+          onretry={session && entry.retryAction ? () => model.retryOriginal(entry.id) : undefined}
+          onmove={canMove ? () => (selected = { id: entry.id, path: entry.sourcePath }) : undefined}
+          ondismiss={() => (dismiss = { kind: 'one', id: entry.id, session, interrupted: entry.retryStorage === 'interrupted', path: entry.sourcePath })}
+        />
+      {/each}
+    </div>
+  </section>
+{:else if !recovery}
+  <section class="original-review" aria-label="Original file review">
+    <h3>Original file review</h3>
+    <p class="hint">No original files to review. Retained originals that need review and failed original actions appear here.</p>
   </section>
 {/if}
-{#if selected}
+{/snippet}
+{#if recovery}
+  <div class="recovery-body" bind:this={recoveryBody}>
+    <div class="recovery-scroll">{@render reviewContent()}</div>
+    <ResizableDivider axis="y" direction={-1} label="Resize recovery history"
+      value={displayedHistoryHeight} bounds={historyBounds}
+      onresize={(size) => { draftHeight = size; }}
+      oncommit={(size) => {
+        draftHeight = null;
+        if (size >= 96) model.updateSettings({ ...model.settings, recoveryHistoryHeight: size });
+      }}
+      oncancel={() => { draftHeight = null; }} />
+    <div class="recovery-history" role="region" aria-label="Recovery history" style:height={`${displayedHistoryHeight}px`}>
+      {@render children?.()}
+    </div>
+  </div>
+{:else}
+  {@render reviewContent()}
+{/if}
+{#if dismiss}
+  <ConfirmDialog open destructive
+    title={dismiss.kind === 'all' ? 'Dismiss all review entries?' : 'Dismiss review entry?'}
+    message={dismiss.kind === 'all'
+      ? 'Hide these review entries? Files and recovery records are kept. Session-only entries cannot be restored after dismissal; saved retry actions can be shown again using Refresh original actions.'
+      : `Hide the review entry for ${dismiss.path}? Files and recovery records are kept. A saved retry action can be shown again using Refresh original actions; session-only entries cannot be restored after dismissal.`}
+    confirmLabel={dismiss.kind === 'all' ? 'Dismiss all' : 'Dismiss entry'}
+    oncancel={() => (dismiss = undefined)}
+    onconfirm={() => {
+      const action = dismiss;
+      dismiss = undefined;
+      if (!action || actionsDisabled) return;
+      if (action.kind === 'all') {
+        if (reviews.length) void model.dismissAllOriginalReviews(recovery);
+      } else if (reviews.some(({ review, session }) => review.id === action.id && session === action.session && (review.retryStorage === 'interrupted') === action.interrupted)) {
+        if (action.session && !action.interrupted) model.dismissSessionOriginalReview(action.id);
+        else void model.dismissOriginalReviews([action.id]);
+      }
+    }} />
+{/if}
+{#if selected && !actionsDisabled}
   <ConfirmDialog
     open
     title="Choose a folder for the original"
@@ -101,41 +148,74 @@
     onconfirm={() => {
       const action = selected;
       selected = undefined;
-      if (action) void model.reviewOriginal(action.id, 'move');
+      if (action && !actionsDisabled) void model.reviewOriginal(action.id, 'move');
     }}
   />
 {/if}
 
 <style>
+  .review-toolbar {
+    display: grid;
+    gap: 8px;
+    min-width: 0;
+  }
+  .recovery-toolbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    flex: none;
+    padding: var(--section-space) var(--section-space) 8px;
+  }
+  .recovery-toolbar .review-heading {
+    flex: 1;
+    min-width: 0;
+  }
+  .recovery-scroll {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    overflow: auto;
+    scrollbar-gutter: stable both-edges;
+    padding: 0 var(--section-space) var(--section-space);
+  }
+  .recovery-body { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; }
+  .recovery-history {
+    flex: none;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    padding: var(--section-space);
+  }
   .original-review {
-    margin-top: 18px;
-    border-top: 1px solid var(--border, #555);
-    padding-top: 12px;
+    display: grid;
+    min-width: 0;
+    gap: 8px;
   }
   .review-heading {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    flex-wrap: wrap;
+    gap: 4px 8px;
   }
-  .review-actions,
-  .review-entry-heading {
+  .review-actions {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .review-entries {
+    display: grid;
+    min-width: 0;
+    gap: 6px;
+  }
+  .review-count {
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    font-weight: 400;
   }
   h3 {
     margin: 0;
     font-size: calc(12px * var(--text-scale, 1));
   }
-  article {
-    margin-top: 12px;
-    overflow-wrap: anywhere;
-  }
-  article p,
-  article ul {
-    margin: 6px 0;
-    font-size: calc(12px * var(--text-scale, 1));
-  }
+  .hint { margin: 0; }
 </style>

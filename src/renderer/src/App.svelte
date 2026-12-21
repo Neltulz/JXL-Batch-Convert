@@ -6,17 +6,24 @@
   import ApplicationMenu from './components/ApplicationMenu.svelte';
   import ConverterWorkspace from './components/workspace/ConverterWorkspace.svelte';
   import { Button } from './components/ui/controls';
-  import { Alert, ProgressBar } from './components/ui/feedback';
+  import ApplicationNotifications from './components/ApplicationNotifications.svelte';
   import { bindZoomShortcuts } from './lib/zoom-shortcuts';
   import { restoreRendererSession } from './lib/restore-renderer-session';
   import { saveSessionQueue } from './lib/preferences/session-queue';
   import { noLagTooltip } from './components/ui/overlays/no-lag-tooltip';
   import BatchPreflightDialog from './components/BatchPreflightDialog.svelte';
+  import ConfirmDialog from './components/ui/overlays/ConfirmDialog.svelte';
   import SourceReviewHost from './components/files/SourceReviewHost.svelte';
   import ReadOnlyRecovery from './components/files/ReadOnlyRecovery.svelte';
   import ElectronHistoryPreview from './components/files/ElectronHistoryPreview.svelte';
   import { backendMigrationComplete } from './lib/migration-status';
   let sessionReady = $state(false);
+  let confirmStop = $state(false);
+  let confirmClose = $state(false);
+  function requestClose(): void {
+    if (model.running) confirmClose = true;
+    else void model.perform(() => window.desktop.close());
+  }
   let sessionFailed = $state(false);
   let retrySession = $state.raw<() => void>(() => {});
   onMount(() => {
@@ -65,40 +72,23 @@
 
 <div class="application">
   <TitleBar
+    onclose={requestClose}
     info={model.info}
     onerror={(message) => {
       model.error = message;
     }}
   >
-    {#if backendMigrationComplete && model.ready && sessionReady}<ApplicationMenu {model} />{/if}
+    {#if backendMigrationComplete && model.ready && sessionReady}<ApplicationMenu {model} onclose={requestClose} />{/if}
   </TitleBar>
-  {#if !backendMigrationComplete}
-    <Alert tone="warning">Tauri migration in progress. Conversion and file operations are unavailable; use the Electron version for work.</Alert>
-  {/if}
-  {#if model.error}<Alert
-      tone="danger"
-      ondismiss={() => {
-        model.error = '';
-      }}
-    >
-      {model.error}
-    </Alert>{/if}
-  {#if sessionFailed}<Button onclick={retrySession}>Retry session restoration</Button>{/if}
-  {#if !backendMigrationComplete && model.info.warning}<Alert tone="warning">{model.info.warning}</Alert>{/if}
+  <ApplicationNotifications {model} {sessionFailed} onRetrySession={() => retrySession()} />
   {#if !backendMigrationComplete}<ElectronHistoryPreview onimport={(settings) => { model.settings = settings; }} />{/if}
   {#if !backendMigrationComplete && model.ready}<ReadOnlyRecovery entries={model.recoveryEntries} originals={model.originalReviews} results={model.previousResults} archives={model.archivedQueues} recycle={model.recycleReviews} />{/if}
-  {#if backendMigrationComplete && model.ready && !model.info.encoderExists}<Alert tone="warning">
-      <div class="encoder-warning">
-        <span>The encoder is unavailable or needs authorization. Select it again, or use File → Advanced → Reset settings to restore the bundled encoder.</span><Button onclick={() => model.selectEncoder()}>Select encoder…</Button>
-      </div>
-    </Alert>{/if}
   <main inert={!backendMigrationComplete || !model.ready || !sessionReady}>
     <ConverterWorkspace {model} />
   </main>
   {#if backendMigrationComplete && model.ready && sessionReady}<SourceReviewHost {model} /><BatchPreflightDialog {model} />{/if}
   <footer class="conversion-footer" inert={!backendMigrationComplete || !model.ready || !sessionReady}>
     <div class="status">
-      <span use:noLagTooltip={'Application zoom'}>{model.settings.zoomPercent}%</span>
       <span>
         {!backendMigrationComplete ? 'Migration in progress' : !model.ready
           ? 'Loading…'
@@ -129,9 +119,7 @@
         </small>
       {/if}
     </div>
-    {#if model.running}<div class="conversion-progress">
-        <ProgressBar value={model.staging ? model.staged : model.completed} max={model.total} label={model.staging ? 'Conversion progress' : 'Output publication progress'} />
-      </div>
+    {#if model.running}
       <Button disabled={model.cancelling} onclick={() => model.togglePause()}>
         {model.paused ? 'Resume' : 'Pause after active jobs'}
       </Button>
@@ -139,7 +127,7 @@
         variant="danger"
         class="stop-conversion"
         disabled={model.cancelling}
-        onclick={() => model.cancel()}
+        onclick={() => { confirmStop = true; }}
       >
         {model.cancelling ? 'Stopping…' : 'Stop conversion'}
       </Button>
@@ -154,16 +142,16 @@
   </footer>
 </div>
 
+{#if confirmStop}<ConfirmDialog open destructive title="Stop conversion?"
+  message="Stop the current batch? Completed conversions remain available; unfinished files may need to be retried."
+  confirmLabel="Stop conversion" oncancel={() => { confirmStop = false; }}
+  onconfirm={() => { confirmStop = false; if (model.running && !model.cancelling) void model.cancel(); }} />{/if}
+{#if confirmClose}<ConfirmDialog open destructive title="Close during conversion?"
+  message="Closing the app may interrupt the active batch. Unfinished files may need to be recovered or retried."
+  confirmLabel="Close app" oncancel={() => { confirmClose = false; }}
+  onconfirm={() => { confirmClose = false; void model.perform(() => window.desktop.close()); }} />{/if}
+
 <style>
-  .encoder-warning {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 16px;
-  }
-  .conversion-progress {
-    width: 180px;
-  }
   .conversion-footer :global(.start-conversion) {
     min-width: 180px;
     padding: 7px 16px;
@@ -188,9 +176,6 @@
     .conversion-footer :global(.start-conversion),
     .conversion-footer :global(.stop-conversion) {
       min-width: 0;
-      flex: 1;
-    }
-    .conversion-progress {
       flex: 1;
     }
   }

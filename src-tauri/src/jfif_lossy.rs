@@ -549,10 +549,6 @@ fn convert_inner(
     {
         return Err(bad("Unsupported lossy JFIF request"));
     }
-    let name = source
-        .to_str()
-        .filter(|s| !s.contains(['[', ']', '%', '\r', '\n']))
-        .ok_or_else(|| bad("Ambiguous JPEG path"))?;
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| bad("Invalid deadline"))?;
@@ -570,7 +566,8 @@ fn convert_inner(
         ));
     }
     let estimate = JobResources {
-        memory_bytes: (768u64.max(reserves.job_memory_mib()) * 1024 * 1024).max(pixels * 64),
+        memory_bytes: (768u64.max(reserves.job_memory_mib()) * 1024 * 1024)
+            .max(pixels * 64 + 384 * 1024 * 1024),
         temporary_bytes: 0,
         output_bytes: crate::near_comparison::output_budget(LIMIT as u64, comparing),
     };
@@ -587,7 +584,7 @@ fn convert_inner(
         }
         io::Error::new(
             io::ErrorKind::Unsupported,
-            "JFIF layout or metadata needs review",
+            format!("JFIF layout or metadata needs review: {error}"),
         )
     })?;
     let info = &photo.frame;
@@ -613,7 +610,9 @@ fn convert_inner(
             "-limit".into(),
             "disk".into(),
             "0".into(),
-            format!("JPEG:{name}").into(),
+            // A filename supplied to ImageMagick can be interpreted as a
+            // format or frame expression. Read the pinned source via stdin.
+            "JPEG:-".into(),
             "-auto-orient".into(),
     ];
     if photo.normalize_profile {
@@ -628,7 +627,7 @@ fn convert_inner(
     ]);
     let mut rgb_args = reference_args.clone();
     rgb_args.push("RGB:-".into());
-    crate::stage_process::run_to_sink_limited(
+    crate::stage_process::run_to_sink_limited_with_input(
         reference_decoder,
         &rgb_args,
         &mut rgb,
@@ -636,6 +635,7 @@ fn convert_inner(
         cancel,
         remaining(deadline)?,
         estimate.memory_bytes as usize,
+        std::process::Stdio::from(std::fs::File::open(source)?),
     )
     .map_err(io::Error::other)?;
     let reference_digest = rgb.finish(samples)?;
@@ -645,8 +645,8 @@ fn convert_inner(
     if photo.normalize_profile {
         let mut png_args = reference_args;
         png_args.push("PNG:-".into());
-        let png = crate::process_runner::run_png_verification_binary(
-            reference_decoder, &png_args, cancel, remaining(deadline)?, LIMIT,
+        let png = crate::process_runner::run_png_verification_binary_with_input(
+            reference_decoder, &png_args, cancel, remaining(deadline)?, LIMIT, Some(std::fs::File::open(source)?),
         ).map_err(io::Error::other)?;
         let args = encoder_arguments(Path::new("-"), Path::new("-"), encoding, 1, false)
             .into_iter().map(Into::into).collect::<Vec<_>>();
@@ -698,6 +698,7 @@ fn convert_inner(
             stage.path(),
             reference_decoder,
             icc,
+            pixels,
             cancel,
             remaining(deadline)?,
         );
@@ -998,6 +999,9 @@ mod tests {
             timeout,
         )
         .unwrap();
+        let special_source = root.join("2016-10-10_17-06-31_%pn [test].jpg");
+        fs::rename(&source, &special_source).unwrap();
+        let source = special_source;
         let original = fs::read(&source).unwrap();
         let id = SourceSnapshot::capture(&source, &cancel).unwrap().identity;
         let run = |allow: bool, distance: f64, expected: &SourceIdentity| {

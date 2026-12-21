@@ -611,6 +611,8 @@ fn run_resolved_observed_with_layout<
                 "Custom output naming is not supported for this format",
             ));
         }
+        #[cfg(windows)]
+        crate::source_identity::prepare_authorized_input(source, cancel, reserves.disk_mib(), timeout)?;
         // When naming reads the source, lock the entire path before the
         // first hash. Check the same handle again after reading the header
         // because writable mappings can outlive their original handle.

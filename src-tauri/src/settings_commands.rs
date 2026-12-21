@@ -18,6 +18,9 @@ use std::{
 use tauri::{AppHandle, State, WebviewWindow};
 
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+// Disk only. A bundled selection follows the current installation. A custom
+// path always stays literal and still requires a live native-picker grant.
+const BUNDLED_ENCODER: &str = "bundled://cjxl";
 
 pub struct SettingsService {
     store: SettingsStore,
@@ -56,7 +59,7 @@ impl SettingsService {
         match self.store.load().map_err(|_| "Unable to read settings.")? {
             Some(_) => {}
             None => {
-                if self.store.save_new(&self.defaults()).is_err() {
+                if self.store.save_new(&self.for_storage(&self.defaults())).is_err() {
                     // Another writer may have created it while we were preparing it.
                     self.store
                         .load()
@@ -72,6 +75,18 @@ impl SettingsService {
         Settings::defaults(&self.default_encoder, self.logical_threads)
     }
 
+    fn is_bundled(&self, settings: &Settings) -> bool {
+        crate::encoder_binding::require_bundled(settings, Path::new(&self.default_encoder)).is_ok()
+    }
+
+    fn for_storage(&self, settings: &Settings) -> Settings {
+        if self.is_bundled(settings) {
+            settings.clone().with_encoder_path(BUNDLED_ENCODER)
+        } else {
+            settings.clone()
+        }
+    }
+
     /// This preliminary check is not a defense against an attacker swapping a
     /// path after inspection. Do not expose commands until handle-based checks
     /// and cross-process coordination are added to the underlying store.
@@ -81,14 +96,22 @@ impl SettingsService {
 
     pub fn load(&self) -> io::Result<Settings> {
         self.check_existing()?;
-        Ok(self.store.load()?.unwrap_or_else(|| self.defaults()))
+        let settings = self.store.load()?.unwrap_or_else(|| self.defaults());
+        // Normalize legacy spellings too, so the path matches capability reports.
+        if settings.encoder_path() == BUNDLED_ENCODER || self.is_bundled(&settings) {
+            return Ok(settings.with_encoder_path(&self.default_encoder));
+        }
+        Ok(settings)
     }
 
     pub fn save(&self, value: Value) -> Result<Settings, String> {
         let settings = Settings::parse(value).map_err(|_| "Invalid settings.")?;
+        if settings.encoder_path() == BUNDLED_ENCODER {
+            return Err("Invalid encoder path.".into());
+        }
         self.check_existing()
             .map_err(|_| "Unable to safely inspect saved settings.")?;
-        self.store.save(&settings).map_err(|_| {
+        self.store.save(&self.for_storage(&settings)).map_err(|_| {
             "Unable to finish saving settings safely; review any retained transaction files."
         })?;
         Ok(settings)
@@ -98,7 +121,7 @@ impl SettingsService {
         let settings = self.defaults();
         self.check_existing()
             .map_err(|_| "Unable to safely inspect saved settings.")?;
-        self.store.save(&settings).map_err(|_| {
+        self.store.save(&self.for_storage(&settings)).map_err(|_| {
             "Unable to finish resetting settings safely; review any retained transaction files."
         })?;
         Ok(settings)
@@ -113,7 +136,7 @@ impl SettingsService {
         value["protectOriginals"] = true.into();
         value["existingAction"] = "rename-new".into();
         let safe = Settings::parse(value).map_err(|_| "Invalid settings.")?;
-        self.store.save_new(&safe).map_err(|_| "Tauri settings already exist or could not be created; existing settings were not replaced.".to_owned())?;
+        self.store.save_new(&self.for_storage(&safe)).map_err(|_| "Tauri settings already exist or could not be created; existing settings were not replaced.".to_owned())?;
         Ok(safe)
     }
 }
@@ -492,6 +515,8 @@ fn inventory_recovery(directory: &Path) -> io::Result<RecoveryInventory> {
         } else if matches!(name, "recovered-provenance" | "recovered-provenance-v1" | "recovered-provenance-fresh-v1" | "recovered-provenance-legacy-v1") {
             // Registry state is assessed separately by recovered_registry. These
             // app-owned entries are not conversion or recovery journal records.
+        } else if name == "saved-for-later-v1" {
+            // Independent queue storage, outside recovery and history cleanup.
         } else if name == "batch-admission-v1.lock" {
             // The admission lease may currently hold this lock exclusively.
         } else if crate::history_visibility::is_marker_name(name) {
@@ -564,7 +589,9 @@ mod provenance_inventory_test {
         for name in ["recovered-provenance-v1", "recovered-provenance-fresh-v1", "recovered-provenance-legacy-v1"] {
             std::fs::write(root.join(name), b"retained").unwrap();
         }
+        std::fs::create_dir(root.join("saved-for-later-v1")).unwrap();
         assert!(super::inventory_recovery(&root).is_ok());
+        std::fs::remove_dir(root.join("saved-for-later-v1")).unwrap();
         for name in ["recovered-provenance-v1", "recovered-provenance-fresh-v1", "recovered-provenance-legacy-v1"] {
             std::fs::remove_file(root.join(name)).unwrap();
         }
@@ -587,10 +614,8 @@ pub(crate) fn build_bootstrap(
         eprintln!("[JXL] Startup settings load failed: {error}");
         "Unable to read Tauri settings; existing settings were preserved.".to_owned()
     })?;
-    let encoder_exists =
-        crate::encoder_binding::require_bundled(&settings, Path::new(&service.default_encoder))
-            .is_ok()
-            && Path::new(&service.default_encoder).is_file();
+    let bundled_available = Path::new(&service.default_encoder).is_file();
+    let encoder_exists = bundled_available && service.is_bundled(&settings);
     let mut info = json!({
         "title": "JXL Batch Convert", "version": version,
         "settingsPath": service.directory.join("tauri-settings-v1.json"),
@@ -598,6 +623,9 @@ pub(crate) fn build_bootstrap(
         "recoveryAvailable": false,
         "encoderExists": encoder_exists, "cpu": crate::cpu_info::detect_cpu()
     });
+    if bundled_available {
+        info["bundledEncoderPath"] = service.default_encoder.clone().into();
+    }
     #[cfg(all(windows, feature = "experimental-batch"))]
     {
         info["recoveryAvailable"] =
@@ -792,6 +820,57 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn bundled_choice_follows_installation_without_replacing_custom_paths() {
+        let dir = directory();
+        let old = dir.join("old").join("bin").join("cjxl.exe");
+        let new = dir.join("new").join("bin").join("cjxl.exe");
+        let before = SettingsService::new(dir.clone(), old.to_str().unwrap().into(), 4).unwrap();
+        let after = SettingsService::new(dir.clone(), new.to_str().unwrap().into(), 4).unwrap();
+        // Legacy absolute paths are ambiguous after a move, even with a bin/cjxl.exe suffix.
+        before.store.save_new(&before.defaults()).unwrap();
+        assert_eq!(after.load().unwrap().encoder_path(), old.to_str().unwrap());
+        let mut legacy = serde_json::to_value(before.load().unwrap()).unwrap();
+        legacy["effort"] = 5.into();
+        let saved = before.save(legacy).unwrap();
+        assert_eq!(saved.encoder_path(), old.to_str().unwrap());
+        assert_eq!(before.store.load().unwrap().unwrap().encoder_path(), BUNDLED_ENCODER);
+        let moved = after.load().unwrap();
+        assert_eq!(moved.encoder_path(), new.to_str().unwrap());
+        assert_eq!(serde_json::to_value(&moved).unwrap()["effort"], 5);
+        let mut custom = serde_json::to_value(moved).unwrap();
+        custom["cjxlPath"] = json!(old);
+        after.save(custom.clone()).unwrap();
+        custom["cjxlPath"] = BUNDLED_ENCODER.into();
+        assert!(after.save(custom).is_err());
+        assert_eq!(after.load().unwrap().encoder_path(), old.to_str().unwrap());
+        assert_eq!(after.reset().unwrap().encoder_path(), new.to_str().unwrap());
+        assert_eq!(before.load().unwrap().encoder_path(), old.to_str().unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_and_imported_settings_store_portable_bundled_choice() {
+        for import in [false, true] {
+            let dir = directory();
+            let bundled = dir.join("cjxl.exe");
+            let service = SettingsService::new(dir.clone(), bundled.to_str().unwrap().into(), 4).unwrap();
+            if import {
+                let candidate = Settings::defaults("external.exe", 4);
+                let imported = service.import_candidate(&candidate).unwrap();
+                assert_eq!(imported.encoder_path(), bundled.to_str().unwrap());
+            } else {
+                service.ensure_settings_file().unwrap();
+            }
+            assert_eq!(service.store.load().unwrap().unwrap().encoder_path(), BUNDLED_ENCODER);
+            assert_eq!(service.load().unwrap().encoder_path(), bundled.to_str().unwrap());
+            let result = build_bootstrap(&service, "test", false, &dir.join("absent")).unwrap();
+            assert_eq!(result["info"]["encoderExists"], false);
+            assert!(result["info"].get("bundledEncoderPath").is_none());
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn bootstrap_does_not_claim_custom_encoder_is_the_bundled_encoder() {
         let dir = directory();
         let bundled = dir.join("cjxl.exe");
@@ -811,6 +890,7 @@ mod tests {
         let value =
             build_bootstrap(&service, "0.2.15", false, &dir.join("absent-electron")).unwrap();
         assert_eq!(value["info"]["encoderExists"], false);
+        assert_eq!(value["info"]["bundledEncoderPath"], json!(bundled));
         assert_eq!(
             value["settings"]["cjxlPath"],
             custom.to_string_lossy().as_ref()
@@ -1110,14 +1190,14 @@ mod tests {
 fn clear_history(
     window: &WebviewWindow,
     service: &SettingsService,
-    adapter: &crate::batch_adapter::BatchAdapter,
+    coordinator: &crate::batch_coordinator::BatchCoordinator,
     archives: bool,
 ) -> Result<(), String> {
     let url = window.url().map_err(|_| "Untrusted window.")?;
     if !crate::batch_adapter::trusted_url(window.label(), &url) {
         return Err("Untrusted window.".into());
     }
-    let (coordinator, _, _) = adapter.move_dependencies();
+    coordinator.background.cancel(None)?;
     let _gate = coordinator
         .lock_for_original_action()
         .map_err(|_| "Wait for the current batch to finish.")?;
@@ -1145,22 +1225,28 @@ fn clear_history(
 
 #[cfg(all(windows, feature = "experimental-batch"))]
 #[tauri::command]
-pub fn clear_previous_results(
+pub async fn clear_previous_results(
     window: WebviewWindow,
     service: State<'_, Arc<SettingsService>>,
     adapter: State<'_, crate::batch_adapter::BatchAdapter>,
 ) -> Result<(), String> {
-    clear_history(&window, &service, &adapter, false)
+    let service = service.inner().clone();
+    let (coordinator, _, _) = adapter.move_dependencies();
+    tauri::async_runtime::spawn_blocking(move || clear_history(&window, &service, &coordinator, false))
+        .await.map_err(|_| "Unable to clear saved history.")?
 }
 
 #[cfg(all(windows, feature = "experimental-batch"))]
 #[tauri::command]
-pub fn clear_archived_queues(
+pub async fn clear_archived_queues(
     window: WebviewWindow,
     service: State<'_, Arc<SettingsService>>,
     adapter: State<'_, crate::batch_adapter::BatchAdapter>,
 ) -> Result<(), String> {
-    clear_history(&window, &service, &adapter, true)
+    let service = service.inner().clone();
+    let (coordinator, _, _) = adapter.move_dependencies();
+    tauri::async_runtime::spawn_blocking(move || clear_history(&window, &service, &coordinator, true))
+        .await.map_err(|_| "Unable to clear saved history.")?
 }
 
 #[cfg(all(windows, feature = "experimental-batch"))]

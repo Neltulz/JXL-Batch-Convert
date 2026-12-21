@@ -65,6 +65,191 @@ fn fixture(
     (root, catalog, id, runtime, entry)
 }
 
+/// Opt-in integration: the source and destination live in a disposable
+/// Dropbox folder, while the authenticated journal is local app data.
+#[test]
+#[ignore = "requires an explicitly supplied disposable Dropbox folder"]
+fn dropbox_saved_move_survives_metadata_only_drift() {
+    use std::{os::windows::fs::FileTimesExt, time::{Duration, UNIX_EPOCH}};
+    let id = uuid::Uuid::new_v4();
+    let cloud = PathBuf::from(std::env::var_os("JXL_DROPBOX_TEST_ROOT").unwrap())
+        .join(format!("jxl-drift-{id}"));
+    let state = std::env::temp_dir().join(format!("jxl-drift-state-{id}"));
+    fs::create_dir(&cloud).unwrap();
+    assert!(crate::recovered_registry::prepare_new_profile(&state).unwrap());
+    let source = cloud.join("source.png");
+    let output = cloud.join("output.jxl");
+    let original = b"disposable Dropbox source pixels";
+    fs::write(&source, original).unwrap();
+    std::thread::sleep(Duration::from_secs(6));
+    let cancel = AtomicBool::new(false);
+    let journal = state.join("journal");
+    let drive_stage = crate::output_transaction::DriveStageBatch::create(&source).unwrap();
+    let staged = drive_stage.create_stage(&cloud, &journal).unwrap();
+    staged.write_bounded(b"disposable verified output", 1024, &cancel).unwrap();
+    let output_identity = staged.capture_after_encoding(&cancel).unwrap();
+    let source_identity = SourceSnapshot::capture(&source, &cancel).unwrap();
+    let receipt = crate::output_commit::commit_png(
+        ConvertedStage::fixture(staged, output_identity, source.clone(), source_identity),
+        &source, &output, &cancel,
+    ).unwrap();
+    let original_identity = receipt.source_identity().clone();
+    let destination = cloud.join("Originals").join("source.png");
+    let key = crate::original_retry_store::id(&receipt).unwrap().to_owned();
+    let registry = ReceiptRegistry::default();
+    registry.insert_retry(id.to_string(), RetryReceipt::Published(receipt),
+        RetryIntent::Move { destination: destination.clone(), prepare_subfolder: true }, false).unwrap();
+    drop(registry);
+    std::thread::sleep(Duration::from_millis(50));
+    crate::original_move_transaction::LockWait::default().retry(&cancel, || {
+        fs::OpenOptions::new().write(true).open(&source)?.set_times(
+            fs::FileTimes::new().set_created(UNIX_EPOCH + Duration::from_secs(1_500_000_000)))
+    }).unwrap();
+    let live = SourceSnapshot::capture(&source, &cancel).unwrap().identity;
+    assert_ne!(live.changed, original_identity.changed);
+    assert!(crate::source_identity::same_verified_output(&live, &original_identity));
+    let catalog = Arc::new(DropState::default());
+    let coordinator = Arc::new(BatchCoordinator::default());
+    let runtime = MoveRuntime::from_parts(coordinator.clone(), catalog.clone(),
+        ThumbnailState::default(), journal.clone());
+    let decoder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("bin/djxl.exe");
+    let result = crate::original_retry_service::RetryService {
+        coordinator: &coordinator, catalog: &catalog, runtime: &runtime,
+        journal: &journal, decoder: &decoder,
+    }.run(&key, |_| true, |_| {}).unwrap();
+    assert_eq!(result.status, "moved");
+    assert!(!source.exists());
+    assert_eq!(fs::read(&destination).unwrap(), original);
+    assert_eq!(fs::read(&output).unwrap(), b"disposable verified output");
+    drop(runtime);
+    drop(coordinator);
+    drop(catalog);
+    drop(drive_stage);
+    for path in [&cloud, &state] {
+        crate::original_move_transaction::LockWait::default()
+            .retry(&cancel, || fs::remove_dir_all(path)).unwrap();
+    }
+}
+
+#[test]
+fn retry_accepts_verbatim_catalog_paths_but_rejects_a_different_hard_link() {
+    let (root, catalog, id, _, entry) = fixture(
+        |root| RetryIntent::Move {
+            destination: root.join("moved.png"),
+            prepare_subfolder: false,
+        },
+        false,
+    );
+    let source = entry.receipt.commit().source_path();
+    let cancel = AtomicBool::new(false);
+    assert_eq!(catalog.resolve_id(&id).unwrap(), fs::canonicalize(source).unwrap());
+    entry.restore_catalog(&id, &catalog, &cancel).unwrap();
+    let alias = root.join("alias.png");
+    fs::hard_link(source, &alias).unwrap();
+    let intake = crate::drop_intake::build_result(
+        crate::catalog::discover(&[alias], &[]),
+        &catalog,
+    ).unwrap();
+    let json = serde_json::to_value(intake).unwrap();
+    let alias_id = json["files"][0]["id"].as_str().unwrap();
+    assert!(entry.restore_catalog(alias_id, &catalog, &cancel).is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn missing_unrelated_catalog_entry_does_not_block_a_move_retry() {
+    tauri::async_runtime::block_on(async {
+        let (root, catalog, id, runtime, entry) = fixture(
+            |root| RetryIntent::Move {
+                destination: root.join("Originals").join("source.png"),
+                prepare_subfolder: true,
+            },
+            false,
+        );
+        let unrelated = root.join("unrelated.png");
+        fs::write(&unrelated, b"unrelated").unwrap();
+        crate::drop_intake::build_result(
+            crate::catalog::discover(&[unrelated.clone()], &[]), &catalog,
+        ).unwrap();
+        fs::remove_file(unrelated).unwrap();
+        let (send, _receive) = mpsc::channel();
+        let result = entry.execute(&id, &runtime, &AtomicBool::new(false), &send).await.unwrap();
+        assert_eq!(result.status, "moved");
+        assert_eq!(fs::read(root.join("Originals").join("source.png")).unwrap(), b"original source pixels");
+        assert!(!root.join("source.png").exists());
+        fs::remove_dir_all(root).unwrap();
+    });
+}
+
+#[test]
+fn saved_move_retry_waits_for_a_temporary_lock_and_rechecks_the_publication() {
+    use std::{os::windows::fs::OpenOptionsExt, thread, time::Duration};
+    for changed in [false, true] {
+        let (root, catalog, id, _, entry) = fixture(
+            |root| RetryIntent::Move {
+                destination: root.join("Originals").join("source.png"),
+                prepare_subfolder: true,
+            },
+            false,
+        );
+        let coordinator = Arc::new(BatchCoordinator::default());
+        let journal = root.join("journal");
+        let decoder = root.join("djxl.exe");
+        let runtime = MoveRuntime::from_parts(
+            coordinator.clone(),
+            catalog.clone(),
+            ThumbnailState::default(),
+            journal.clone(),
+        );
+        let registry = coordinator.review_receipts();
+        registry.insert_retry(id.clone(), entry.receipt, entry.intent, false).unwrap();
+        let source = root.join("source.png");
+        let output = root.join("output.jxl");
+        let locked = fs::OpenOptions::new().read(true).share_mode(0).open(&source).unwrap();
+        let pending = crate::original_retry_store::list(&journal, &decoder, &registry)
+            .unwrap().pop().unwrap();
+        assert_eq!(pending.retry_storage, Some("saved"));
+        assert_eq!(pending.retry_action, Some("move"));
+        assert!(pending.message.contains("in use"), "{}", pending.message);
+        if changed {
+            fs::write(&output, b"changed publication").unwrap();
+        }
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(350));
+            drop(locked);
+        });
+        let mut notices = Vec::new();
+        let result = crate::original_retry_service::RetryService {
+            coordinator: &coordinator,
+            catalog: &catalog,
+            runtime: &runtime,
+            journal: &journal,
+            decoder: &decoder,
+        }.run(&pending.id, |_| true, |notice| notices.push(notice));
+        release.join().unwrap();
+        let destination = root.join("Originals").join("source.png");
+        if changed {
+            assert!(result.unwrap_err().contains("Output identity changed"));
+            assert!(source.is_file());
+            assert!(!destination.exists());
+            assert!(notices.is_empty());
+            let rows = crate::original_retry_store::list(&journal, &decoder, &registry).unwrap();
+            assert_eq!(rows[0].retry_action, None);
+        } else {
+            let completed = result.unwrap();
+            assert_eq!(completed.id, pending.id);
+            assert_eq!(completed.file_id, id);
+            assert_eq!(completed.status, "moved");
+            assert_eq!(notices.len(), 1);
+            assert_eq!(catalog.resolve_id(&id).unwrap(), destination);
+            assert_eq!(fs::read(destination).unwrap(), b"original source pixels");
+            assert_eq!(fs::read(output).unwrap(), b"verified published output");
+            assert!(registry.get_retry(&id).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 #[test]
 fn collision_retry_preserves_intent_and_moves_without_reencoding() {
     tauri::async_runtime::block_on(async {

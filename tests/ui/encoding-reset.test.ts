@@ -6,6 +6,35 @@ import { cleanup, render } from './helpers';
 
 afterEach(cleanup);
 
+it('confirms before resetting all encoding pages while preserving other settings', () => {
+  const settings = {
+    ...defaultSettings('custom.exe'), distance: 3, effort: 10, maxJobs: 2,
+    mathMode: 'modular' as const, minFreeDiskMiB: 700, outputPrefix: 'keep-'
+  };
+  const onchange = vi.fn();
+  const root = render(EncodingSettings, {
+    settings, onchange, disabled: false,
+    cpu: { model: 'CPU', logicalThreads: 12, recommendedJobs: 6 }
+  });
+  const reset = [...root.querySelectorAll<HTMLButtonElement>('button')].find(
+    (button) => button.textContent?.trim() === 'Reset all pages'
+  )!;
+  expect(reset.disabled).toBe(false);
+  expect(reset.closest('.settings-page-scroll')).toBeNull();
+  flushSync(() => reset.click());
+  expect(onchange).not.toHaveBeenCalled();
+  const dialog = root.querySelector('dialog')!;
+  expect(dialog.textContent).toContain('per-file choices will not change');
+  const confirm = [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(
+    (button) => button.textContent?.trim() === 'Reset all pages'
+  )!;
+  flushSync(() => confirm.click());
+  expect(onchange).toHaveBeenCalledWith(expect.objectContaining({
+    distance: 1, effort: 7, maxJobs: 6, mathMode: 'vardct', preset: 'default',
+    minFreeDiskMiB: 256, outputPrefix: 'keep-', cjxlPath: 'custom.exe'
+  }));
+});
+
 it('resets image bit depth without changing other encoding settings when the preset is already default', () => {
   const settings = {
     ...defaultSettings(),
@@ -20,6 +49,8 @@ it('resets image bit depth without changing other encoding settings when the pre
     '[aria-label="Reset Image settings group to default"]'
   )!;
   flushSync(() => reset.click());
+  expect(onchange).not.toHaveBeenCalled();
+  flushSync(() => root.querySelector<HTMLButtonElement>('dialog .variant-danger')!.click());
   expect(onchange).toHaveBeenCalledWith({ ...settings, outputBitDepth: 'auto' });
 });
 

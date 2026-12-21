@@ -89,4 +89,16 @@ export class VirtualHeightIndex {
       end: Math.min(this.count, this.indexAt(Math.max(0, top) + Math.max(0, height)) + 1 + overscan)
     };
   }
+
+  hiddenCounts(top: number, height: number): { above: number; below: number } {
+    if (!this.count || height <= 0) return { above: 0, below: 0 };
+    const start = Math.max(0, top);
+    const end = start + height;
+    const first = this.indexAt(start);
+    const last = this.indexAt(end);
+    return {
+      above: Math.min(this.count, first + Number(this.offset(first + 1) - this.gap <= start)),
+      below: this.count - last - Number(this.offset(last) < end)
+    };
+  }
 }

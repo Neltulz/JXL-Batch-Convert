@@ -73,7 +73,7 @@ pub fn discover_cancellable(
             result.cancelled = true;
             break;
         }
-        if let Err(err) = input_validation::check_path_components(root) {
+        if let Err(err) = input_validation::check_catalog_components(root) {
             error(&mut result, root, err);
             continue;
         }
@@ -104,7 +104,7 @@ pub fn discover_cancellable(
             }
             // Advisory discovery check only: handle-based checks must be repeated
             // by any later conversion or original-file operation.
-            if let Err(err) = input_validation::check_path_components(&path) {
+            if let Err(err) = input_validation::check_catalog_components(&path) {
                 error(&mut result, &path, err);
                 continue;
             }

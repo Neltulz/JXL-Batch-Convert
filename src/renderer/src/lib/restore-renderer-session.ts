@@ -16,6 +16,12 @@ export function restoreRendererSession(
   let buffering = true;
   const pending: SequencedConversionEvent[] = [];
   const apply = (event: SequencedConversionEvent): void => {
+    // Some native move notices are live-only and do not carry a session
+    // sequence. They must not corrupt the cursor used for batch replay.
+    if (!Number.isSafeInteger(event.sessionSequence)) {
+      model.handleConversion(event);
+      return;
+    }
     if (event.sessionSequence <= cursor.sequence) return;
     model.handleConversion(event);
     cursor.sequence = event.sessionSequence;
@@ -54,6 +60,9 @@ export function restoreRendererSession(
         }
       }
       model.running = snapshot.running;
+      model.restoreSessionBatch(snapshot.batchFileIds,
+        snapshot.events.flatMap((event) => event.type === 'file' && event.status === 'success' ? [event.fileId] : []),
+        snapshot.saveSuccessfulForLater ?? false, snapshot.batchId);
       model.paused = snapshot.paused;
       model.cancelling = snapshot.cancelling;
       if (snapshot.running) {
@@ -62,7 +71,7 @@ export function restoreRendererSession(
       }
       for (const event of snapshot.events) apply(event);
       cursor.sequence = Math.max(cursor.sequence, snapshot.sequence);
-      pending.sort((a, b) => a.sessionSequence - b.sessionSequence);
+      pending.sort((a, b) => (a.sessionSequence ?? Number.MAX_SAFE_INTEGER) - (b.sessionSequence ?? Number.MAX_SAFE_INTEGER));
       for (const event of pending) apply(event);
       pending.length = 0;
       buffering = false;

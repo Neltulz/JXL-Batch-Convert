@@ -3,6 +3,8 @@ import { flushSync } from 'svelte';
 import { AppController } from '../../src/renderer/src/lib/controller.svelte';
 import ResizableFileQueue from '../../src/renderer/src/components/files/ResizableFileQueue.svelte';
 import { cleanup, keyboard, render } from './helpers';
+import { settingsObjectSchema } from '../../src/shared/settings-schema';
+import { defaultSettings } from '../../src/shared/settings';
 afterEach(async () => {
   await cleanup();
   vi.restoreAllMocks();
@@ -20,7 +22,7 @@ it('resizes the queue vertically through the shared handle and persists committe
   expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ fileQueueHeight: 252 }));
   expect((root.querySelector('.queue-frame') as HTMLElement).style.height).toBe('252px');
   expect(root.querySelector('.panel-heading')?.closest('.queue-scroll')).toBeNull();
-  expect(root.querySelector('.queue-scroll')?.previousElementSibling).toBe(
+  expect(root.querySelector('.queue-viewport')?.previousElementSibling).toBe(
     root.querySelector('.panel-heading')
   );
   keyboard(divider, 'Home');
@@ -40,4 +42,12 @@ it('resizes the wide-layout left sidebar horizontally', () => {
   keyboard(divider, 'ArrowRight', { shiftKey: true });
   expect(model.settings.fileQueueWidth).toBe(392);
   expect((root.querySelector('.queue-frame') as HTMLElement).style.width).toBe('392px');
+  keyboard(divider, 'Home');
+  expect(model.settings.fileQueueWidth).toBe(100);
+  expect((root.querySelector('.queue-frame') as HTMLElement).style.width).toBe('100px');
+});
+it('accepts and preserves a 100px queue width in settings', () => {
+  const settings = { ...defaultSettings(), fileQueueWidth: 100 };
+  expect(settingsObjectSchema.parse(settings).fileQueueWidth).toBe(100);
+  expect(settingsObjectSchema.safeParse({ ...settings, fileQueueWidth: 99 }).success).toBe(false);
 });

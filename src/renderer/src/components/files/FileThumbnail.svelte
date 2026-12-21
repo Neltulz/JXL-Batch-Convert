@@ -7,39 +7,53 @@
     fileId,
     format,
     refreshPreview,
+    retryToken = 0,
     onvisible,
-    onpreview
+    onpreview,
+    onfailure
   }: {
     fileId: string;
     format: string;
     refreshPreview?: ThumbnailPreview | null;
+    retryToken?: number;
     onvisible?: () => void;
     onpreview?: (preview: ThumbnailPreview) => void;
+    onfailure?: (reason: string | null) => void;
   } = $props();
   let host: HTMLSpanElement;
   let source = $state<string | null>(null);
   let failed = $state(false);
   let generation = 0;
+  let alive = false;
+  async function load(): Promise<void> {
+    const started = ++generation;
+    failed = false;
+    source = null;
+    const result = await requestThumbnail(fileId);
+    if (!alive || started !== generation) return;
+    if (result.preview) onpreview?.(result.preview);
+    source = result.preview?.dataUrl ?? null;
+    failed = !source;
+    onfailure?.(result.error ?? null);
+  }
+  $effect(() => {
+    if (retryToken > 0) void load();
+  });
   $effect(() => {
     if (validThumbnail(refreshPreview)) {
       generation++;
       source = refreshPreview.dataUrl;
       failed = false;
+      onfailure?.(null);
     }
   });
   onMount(() => {
-    let alive = true;
+    alive = true;
     let requested = false;
-    async function load(): Promise<void> {
+    function loadOnce(): void {
       if (requested || validThumbnail(refreshPreview)) return;
       requested = true;
-      const started = generation;
-      const result = await requestThumbnail(fileId);
-      if (result) onpreview?.(result);
-      if (alive && started === generation) {
-        source = result?.dataUrl ?? null;
-        failed = !source;
-      }
+      void load();
     }
     const observer =
       typeof IntersectionObserver === 'undefined'
@@ -49,7 +63,7 @@
               if (entries.some((entry) => entry.isIntersecting)) {
                 observer?.disconnect();
                 onvisible?.();
-                void load();
+                loadOnce();
               }
             },
             { rootMargin: '96px' }
@@ -57,7 +71,7 @@
     if (observer) observer.observe(host);
     else {
       onvisible?.();
-      void load();
+      loadOnce();
     }
     return () => {
       alive = false;
@@ -75,12 +89,11 @@
   {#if source}<img
       src={source}
       alt=""
-      width="96"
-      height="64"
       decoding="async"
       onerror={() => {
         source = null;
         failed = true;
+        onfailure?.('The generated thumbnail could not be displayed.');
       }}
     />
   {:else if failed}<svg viewBox="0 0 24 24">
@@ -97,20 +110,28 @@
     align-items: center;
     justify-content: center;
     gap: 3px;
-    width: 96px;
+    width: min(96px, 100%);
     height: 64px;
-    aspect-ratio: 3 / 2;
+    min-height: 64px;
+    max-height: 64px;
     flex-shrink: 0;
     overflow: hidden;
+    color: var(--muted);
+  }
+  .thumbnail:not([data-preview='ready']) {
     border: 1px solid var(--border);
     border-radius: 6px;
-    color: var(--muted);
     background: var(--bg);
   }
   img {
     display: block;
-    width: 100%;
-    height: 100%;
+    width: auto;
+    height: auto;
+    max-width: 100%;
+    max-height: 100%;
+    box-sizing: border-box;
+    border: 1px solid var(--border);
+    border-radius: 6px;
     object-fit: contain;
     background-color: color-mix(in srgb, var(--text) 22%, var(--bg));
     background-image: conic-gradient(
@@ -133,7 +154,7 @@
   .format {
     max-width: 100%;
     padding: 0 3px;
-    font-size: calc(11px * var(--text-scale, 1));
+    font-size: max(11px, calc(11px * var(--text-scale, 1)));
     font-weight: 650;
     letter-spacing: 0.04em;
     overflow: hidden;

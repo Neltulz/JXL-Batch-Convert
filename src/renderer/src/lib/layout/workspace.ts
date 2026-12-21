@@ -9,14 +9,14 @@ export function sidebarSizes(
   logWidth: number,
   mode: WorkspaceMode = 'wide'
 ) {
-  const space = Math.max(mode === 'wide' ? 540 : 260, available - 360 - (mode === 'wide' ? 2 : 1));
+  const space = Math.max(mode === 'wide' ? 200 : 100, available - 360 - (mode === 'wide' ? 2 : 1));
   const files =
-    mode === 'wide' ? clampSize(fileWidth, { min: 280, max: Math.min(10000, space - 260) }) : 0;
-  const log = clampSize(logWidth, { min: 260, max: Math.min(10000, space - files) });
+    mode === 'wide' ? clampSize(fileWidth, { min: 100, max: Math.min(10000, space - 100) }) : 0;
+  const log = clampSize(logWidth, { min: 100, max: Math.min(10000, space - files) });
   return {
     files,
     log,
-    fileBounds: { min: 280, max: Math.min(10000, space - log) },
-    logBounds: { min: 260, max: Math.min(10000, space - files) }
+    fileBounds: { min: 100, max: Math.min(10000, space - log) },
+    logBounds: { min: 100, max: Math.min(10000, space - files) }
   };
 }

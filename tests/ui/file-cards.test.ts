@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { flushSync } from 'svelte';
 import FileQueue from '../../src/renderer/src/components/FileQueue.svelte';
 import { AppController } from '../../src/renderer/src/lib/controller.svelte';
-import { cleanup, render } from './helpers';
+import { cleanup, clickDialogButton, installPopoverStub, render } from './helpers';
 const visible: (() => void)[] = [];
 beforeEach(() => {
   visible.length = 0;
@@ -47,12 +47,14 @@ it('renders a three-line card with a thumbnail and keeps selection/removal separ
   expect(card.querySelector('.folder')!.textContent).toBe('E:\\images');
   expect(getThumbnail).not.toHaveBeenCalled();
   expect(card.querySelector('[data-preview="pending"] .spinner')).not.toBeNull();
+  expect(card.querySelector('[aria-label^="Thumbnail unavailable"]')).toBeNull();
   flushSync(() => visible[0]());
   await vi.waitFor(() => {
     flushSync();
     expect(card.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,preview');
   });
   expect(getThumbnail).toHaveBeenCalledExactlyOnceWith('image-id');
+  expect(card.querySelector('[aria-label^="Thumbnail unavailable"]')).toBeNull();
   expect(card.querySelector('.spinner')).toBeNull();
   flushSync(() => card.querySelector<HTMLButtonElement>('.file-select')!.click());
   expect(model.selectedId).toBe('image-id');
@@ -60,13 +62,17 @@ it('renders a three-line card with a thumbnail and keeps selection/removal separ
   flushSync(() =>
     card.querySelector<HTMLButtonElement>('[aria-label="Remove photo.avif from queue"]')!.click()
   );
+  expect(root.querySelector('dialog')?.textContent).toContain('photo.avif');
+  clickDialogButton(root, 'Remove file');
   expect(model.files).toHaveLength(0);
   expect(model.selectedId).toBe('');
 });
 it('shows a format placeholder when thumbnail generation fails', async () => {
+  const getThumbnail = vi.fn().mockRejectedValueOnce(new Error('Unsupported image'))
+    .mockResolvedValue({ dataUrl: 'data:image/png;base64,preview', width: 64, height: 32 });
   Object.defineProperty(window, 'desktop', {
     configurable: true,
-    value: { getThumbnail: vi.fn().mockRejectedValue(new Error('Unsupported image')) }
+    value: { getThumbnail }
   });
   const model = new AppController();
   model.files = [
@@ -88,5 +94,18 @@ it('shows a format placeholder when thumbnail generation fails', async () => {
   expect(root.querySelector('img')).toBeNull();
   expect(root.querySelector('.spinner')).toBeNull();
   expect(root.querySelector('.format')!.textContent).toBe('JXL');
+  const warning = root.querySelector<HTMLElement>('[aria-label="Retry thumbnail for broken.jxl"]')!;
+  expect(warning).not.toBeNull();
+  const restorePopover = installPopoverStub();
+  flushSync(() => warning.focus());
+  expect(document.getElementById('shared-no-lag-tooltip')?.textContent).toContain('Thumbnail generation failed');
+  flushSync(() => warning.click());
+  await vi.waitFor(() => {
+    flushSync();
+    expect(root.querySelector('.thumbnail img')?.getAttribute('src')).toBe('data:image/png;base64,preview');
+  });
+  expect(getThumbnail).toHaveBeenCalledTimes(2);
+  expect(model.selectedId).toBe('');
+  restorePopover();
   expect(model.error).toBe('');
 });

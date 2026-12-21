@@ -48,14 +48,14 @@ it('ignores invalid dialog state and restores only safe log view preferences', a
   expect(readOpenDialog()).toBeNull();
   const model = new AppController();
   let root = render(ConversionLog, { model });
-  const filter = [...root.querySelectorAll('button')].find((node) => node.textContent?.includes('Show failures'))!;
+  const filter = root.querySelector<HTMLButtonElement>('[role="switch"]')!;
   flushSync(() => filter.click());
   const copyFilter = root.querySelector<HTMLInputElement>('.copy-filter input')!;
   flushSync(() => copyFilter.click());
   expect(readLogView()).toEqual({ failedOnly: true, copyIssuesOnly: false });
   await cleanup();
   root = render(ConversionLog, { model });
-  expect([...root.querySelectorAll('button')].some((node) => node.textContent?.includes('Show all'))).toBe(true);
+  expect(root.querySelector('[role="switch"]')?.getAttribute('aria-checked')).toBe('true');
   expect(root.querySelector<HTMLInputElement>('.copy-filter input')?.checked).toBe(false);
   sessionStorage.setItem('jxl-batch-convert.log-view', '{bad');
   expect(readLogView()).toEqual({ failedOnly: false, copyIssuesOnly: true });

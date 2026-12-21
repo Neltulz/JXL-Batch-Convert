@@ -229,7 +229,14 @@ fn assess_content(
             "Inspection cancelled",
         ));
     }
-    let content = result.ok();
+    // Keep uncertain formats protected, but let a temporary read conflict
+    // reach the caller so it can reacquire both pins and repeat the proof.
+    let content = match result {
+        Err(error) if extension == "png" && crate::retry::sharing_conflict(&error) => {
+            return Err(error)
+        }
+        other => other.ok(),
+    };
     source.assert_unchanged(cancel)?;
     output.assert_unchanged(cancel)?;
     let reasons = original_protection::protection_reasons(
@@ -344,7 +351,11 @@ impl AutomaticReceipt {
         allow_assumed: bool,
         cancel: &AtomicBool,
     ) -> Result<Self, CommitReceipt> {
-        if verify_png(&commit, decoder, inspector, allow_assumed, cancel).is_ok() {
+        if crate::retry::retry_evidence(cancel, || {
+            verify_png(&commit, decoder, inspector, allow_assumed, cancel)
+        })
+        .is_ok()
+        {
             Ok(Self {
                 commit,
                 kind: VerifiedKind::Png { allow_assumed },
@@ -473,6 +484,19 @@ mod tests {
         fs::create_dir(&root).unwrap();
         root
     }
+
+    pub(super) fn briefly_locked<T>(path: &Path, verify: impl FnOnce() -> T) -> T {
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = File::options().read(true).share_mode(0).open(path).unwrap();
+        assert_eq!(File::open(path).unwrap_err().raw_os_error(), Some(32));
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(25));
+                drop(lock);
+            });
+            verify()
+        })
+    }
     fn png(path: &Path, tagged: bool) {
         let mut encoder = png::Encoder::new(File::create(path).unwrap(), 2, 1);
         encoder.set_color(png::ColorType::Rgb);
@@ -564,6 +588,17 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("samples differ"), "{error}");
+        // Access returning cannot turn mismatched samples into authorization.
+        let protected = briefly_locked(&source, || {
+            AutomaticReceipt::png(
+                receipt,
+                &bin.join("djxl.exe"),
+                &bin.join("jxlinfo.exe"),
+                false,
+                &cancel,
+            )
+        });
+        assert!(protected.is_err());
         assert!(source.exists());
         fs::remove_dir_all(root).unwrap();
     }
@@ -600,8 +635,10 @@ mod tests {
             )
             .unwrap();
             let commit = commit_png(stage, &source, &output, &cancel).unwrap();
-            let verified =
-                AutomaticReceipt::png(commit, &decoder, &inspector, false, &cancel).unwrap();
+            let verified = briefly_locked(if change_source { &source } else { &output }, || {
+                AutomaticReceipt::png(commit, &decoder, &inspector, false, &cancel)
+            })
+            .unwrap();
             let eligibility = assess_automatic_recycle(&verified, false, &cancel)
                 .unwrap()
                 .unwrap();

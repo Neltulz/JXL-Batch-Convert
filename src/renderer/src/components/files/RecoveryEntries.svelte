@@ -3,7 +3,7 @@
   import Disclosure from '../ui/layout/Disclosure.svelte';
   import Button from '../ui/controls/Button.svelte';
 
-  let { entries, inspectable = false }: { entries: RecoveryEntry[]; inspectable?: boolean } = $props();
+  let { entries, inspectable = false, embedded = false }: { entries: RecoveryEntry[]; inspectable?: boolean; embedded?: boolean } = $props();
   let open = $state(false);
   let page = $state(0);
   let inspected = $state<Record<string, RecoveryEntry>>({});
@@ -37,8 +37,7 @@
   }
 </script>
 
-<Disclosure compact bind:open label={`Recovery details (${entries.length})`}>
-  {#if open}
+{#snippet content()}
     <p>These records are read-only. No file action has been resumed.</p>
     {#if inspectionError}<p role="alert">{inspectionError}</p>{/if}
     <ul aria-label="Recovery records">
@@ -53,8 +52,14 @@
         <Button disabled={page + 1 >= pages} onclick={() => page++}>Next</Button>
       </div>
     {/if}
-  {/if}
-</Disclosure>
+{/snippet}
+{#if embedded}
+  {@render content()}
+{:else}
+  <Disclosure compact bind:open label={`Recovery details (${entries.length})`}>
+    {#if open}{@render content()}{/if}
+  </Disclosure>
+{/if}
 
 <style>
   ul { padding-inline-start: 1.2rem; }

@@ -176,6 +176,19 @@ pub(crate) fn prepare_subfolder(
     Ok((parent, child))
 }
 
+/// Dropbox and other sync clients can briefly hold a directory while it is
+/// being prepared. Each failed attempt releases its handles before retrying.
+fn prepare_subfolder_with_retry(
+    source: &Path,
+    destination: &Path,
+    cancel: &AtomicBool,
+) -> io::Result<(
+    crate::output_commit::journal_io::LockedDirectory,
+    crate::output_commit::journal_io::LockedDirectory,
+)> {
+    crate::retry::retry_locked(cancel, || prepare_subfolder(source, destination))
+}
+
 fn record(
     journal: &crate::output_commit::journal_io::LockedDirectory,
     root: &Path,
@@ -203,91 +216,9 @@ fn record(
     file.sync_all()
 }
 
-/// Runs on the active batch worker after conversions complete. The coordinator
-/// retains exclusive ownership until the caller emits the final batch event.
-/// Unrelated formats never enter this typed queue.
-pub fn run_post_conversion(
-    coordinator: &crate::batch_coordinator::BatchCoordinator,
-    runtime: &MoveRuntime,
-    journal_root: &Path,
-    jobs: Vec<DeferredOriginalAction>,
-    cancel: &AtomicBool,
-    notice: &Sender<MoveNotice>,
-    mut report: impl FnMut(&str, Outcome),
-) -> io::Result<()> {
-    if !runtime.uses_coordinator(coordinator) || jobs.len() > 10000 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Invalid automatic move phase",
-        ));
-    }
-    let journal = crate::output_commit::journal_io::LockedDirectory::open(journal_root)?;
-    coordinator.enter_post_conversion()?;
-    for job in jobs {
-        let file_id = job.file_id.clone();
-        let id = uuid::Uuid::new_v4().to_string();
-        let intent = if job.delete { crate::original_action_retry::RetryIntent::Delete } else {
-            crate::original_action_retry::RetryIntent::Move { destination: job.destination.clone(), prepare_subfolder: true }
-        };
-        if let Err(error) = record(&journal, journal_root, &id, "pending", &job).and_then(|_| {
-            crate::original_retry_store::plan(&file_id, job.receipt.commit(), Some(job.receipt.verification()), &intent, job.keep_if_not_smaller)
-        }) {
-            if !cancel.load(std::sync::atomic::Ordering::Acquire) {
-                job.retain_for_retry(coordinator)?;
-            }
-            report(
-                &file_id,
-                Outcome::Review(format!("Could not record pending action: {error}")),
-            );
-            continue;
-        }
-        let receipt = job.receipt.commit();
-        let outcome = if cancel.load(std::sync::atomic::Ordering::Acquire) {
-            Outcome::Review("Cancelled; pending action requires review".into())
-        } else if !job.enabled
-            || (job.keep_if_not_smaller
-                && receipt.output_identity().size >= receipt.source_identity().size)
-        {
-            Outcome::Kept
-        } else if job.delete {
-            tauri::async_runtime::block_on(job.run(runtime, cancel, notice))
-        } else {
-            match prepare_subfolder(receipt.source_path(), &job.destination) {
-                Err(e) => Outcome::Review(e.to_string()),
-                Ok(_guards) => tauri::async_runtime::block_on(job.run(runtime, cancel, notice)),
-            }
-        };
-        if !matches!(&outcome, Outcome::Review(_)) {
-            // A failed completion sync leaves the plan visible for manual review.
-            let _ = crate::original_retry_store::close_plan(receipt);
-        }
-        let retry = matches!(&outcome, Outcome::Review(_)) && !cancel.load(std::sync::atomic::Ordering::Acquire);
-        let phase = match &outcome {
-            Outcome::Moved => "moved",
-            Outcome::Deleted => "deleted",
-            Outcome::Kept => "kept",
-            Outcome::Review(_) => "review",
-        };
-        let status = (|| -> io::Result<()> {
-            let mut f = journal
-                .create_new(&journal_root.join(format!("deferred-move-{id}-{phase}.json")))?;
-            f.write_all(serde_json::to_vec(&serde_json::json!({"version":1,"id":id,"phase":phase,"recovery":"review-only"})).map_err(io::Error::other)?.as_slice())?;
-            f.sync_all()
-        })();
-        if retry { job.retain_for_retry(coordinator)?; }
-        if let Err(error) = status {
-            report(
-                &file_id,
-                Outcome::Review(format!(
-                    "Action status could not be saved; inspect pending records: {error}"
-                )),
-            );
-        } else {
-            report(&file_id, outcome);
-        }
-    }
-    Ok(())
-}
+pub(crate) mod background;
+mod queue;
+pub(crate) use queue::{run_post_conversion, Job};
 
 /// Private blocking supervisor. Pending records are review-only after restart;
 /// they never recreate an action capability or trigger an automatic retry.
@@ -327,7 +258,7 @@ pub fn supervise_after_drain(
         } else if job.delete {
             tauri::async_runtime::block_on(job.run(runtime, cancel, notice))
         } else {
-            match prepare_subfolder(receipt.source_path(), &job.destination) {
+            match prepare_subfolder_with_retry(receipt.source_path(), &job.destination, cancel) {
                 Err(e) => Outcome::Review(e.to_string()),
                 Ok(_guards) => tauri::async_runtime::block_on(job.run(runtime, cancel, notice)),
             }
@@ -363,11 +294,6 @@ pub enum Outcome {
     Review(String),
 }
 impl DeferredOriginalAction {
-    fn retain_for_retry(self, coordinator: &crate::batch_coordinator::BatchCoordinator) -> io::Result<()> {
-        use crate::original_action_retry::{RetryIntent, RetryReceipt};
-        let intent = if self.delete { RetryIntent::Delete } else { RetryIntent::Move { destination: self.destination, prepare_subfolder: true } };
-        coordinator.review_receipts().insert_retry(self.file_id, RetryReceipt::Verified(self.receipt), intent, self.keep_if_not_smaller)
-    }
     pub async fn run(
         &self,
         runtime: &MoveRuntime,

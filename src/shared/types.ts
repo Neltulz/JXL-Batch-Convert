@@ -9,6 +9,7 @@ export interface Settings {
   logPanelWidth: number;
   fileQueueHeight: number;
   fileQueueWidth: number;
+  recoveryHistoryHeight: number;
   cjxlPath: string;
   preset: Preset;
   outputBitDepth: 'auto' | 8 | 10 | 12 | 16;
@@ -125,11 +126,27 @@ export interface IntakeResult {
   errors: { path: string; message: string; fileId?: string; deferred?: boolean }[];
   cancelled: boolean;
 }
+export interface SavedLaterEntry {
+  id: string;
+  path: string;
+  name: string;
+  size: number;
+}
+export interface SaveForLaterResult {
+  entries: SavedLaterEntry[];
+  savedIds: string[];
+  errors: IntakeResult['errors'];
+}
+export interface RestoreSavedLaterResult {
+  entries: SavedLaterEntry[];
+  intake: IntakeResult;
+}
 export interface AppInfo {
   title: string;
   version: string;
   settingsPath: string;
   encoderExists: boolean;
+  bundledEncoderPath?: string;
   recoveryAvailable?: boolean;
   recoveryRegistryState?: 'fresh' | 'not-initialized' | 'legacy-history-unresolved' | 'needs-review';
   cpu?: { model: string; logicalThreads: number; recommendedJobs: number };
@@ -198,12 +215,18 @@ export interface BatchRequest {
   reviewedSourceIdentities?: Record<string, SourceIdentity | null>;
   iffAlphaAssociations?: Record<string, IffAlphaAssociation | null>;
 }
+export type SaveQueuedForLaterRequest = Omit<BatchRequest, 'settings'>;
+export interface StartBatchRequest extends BatchRequest {
+  reviewedSourcePaths: Record<string, string>;
+  saveSuccessfulForLater?: boolean;
+}
 export interface SavedOutputRequest {
   archivePath?: string;
   resultIndex: number;
   expectedOutputPath: string;
 }
 export interface BatchSummary {
+  workerFailed?: boolean;
   succeeded: number;
   failed: number;
   needsReview?: number;
@@ -221,7 +244,7 @@ export interface OriginalReview {
   outputPath: string;
   destinationPath?: string;
   stagingPath?: string;
-  status: 'pending' | 'kept' | 'moved' | 'archived' | 'recycled' | 'deleted' | 'blocked' | 'failed';
+  status: 'pending' | 'kept' | 'moved' | 'archived' | 'recycled' | 'deleted' | 'blocked' | 'failed' | 'uncertain';
   reasons: string[];
   message: string;
   retryAction?: 'move' | 'recycle' | 'delete';
@@ -232,6 +255,8 @@ export interface OriginalActionResult {
   type: 'original-action-result';
   fileId: string;
   sourcePath: string;
+  outputPath?: string;
+  publicationId?: string;
   status: OriginalReview['status'];
   message: string;
   destinationPath?: string;
@@ -262,10 +287,20 @@ export interface EncoderCapabilityInfo {
   encoderPath: string;
   supportedOptions: string[];
 }
+export interface ActiveConversionJob {
+  fileId: string;
+  name: string;
+  sourcePath: string;
+  phase: 'staging' | 'publishing';
+  /** Wall-clock start of this processing phase, in Unix milliseconds. */
+  startedAtMs?: number;
+}
 export type ConversionEvent =
   | OriginalActionResult
   | { type: 'preparing'; completed: number; total: number }
   | { type: 'started'; total: number }
+  | ({ type: 'job-started' } & ActiveConversionJob)
+  | { type: 'job-ended'; fileId: string }
   | {
       type: 'file';
       fileId: string;
@@ -274,6 +309,7 @@ export type ConversionEvent =
       status: 'running' | 'success' | 'error' | 'needs-review' | 'skipped' | 'cancelled';
       message: string;
       outputPath?: string;
+      publicationId?: string;
       inputBytes?: number;
       outputBytes?: number;
       original?: OriginalReview;
@@ -287,12 +323,13 @@ export type ConversionEvent =
   | { type: 'staging'; completed: number; total: number }
   | { type: 'pause-state'; paused: boolean }
   | { type: 'session-interrupted' }
-  | { type: 'finished'; summary: BatchSummary };
+  | { type: 'finished'; summary: BatchSummary; savedForLaterIds?: string[]; savedForLaterError?: string };
 /** Backend-sequenced event for a race-free renderer session restore. */
 export type SequencedConversionEvent = ConversionEvent & { batchId: number; sessionSequence: number };
 export interface RendererSessionSnapshot {
   batchId: number | null;
   batchFileIds: string[];
+  saveSuccessfulForLater?: boolean;
   sequence: number;
   running: boolean;
   paused: boolean;
@@ -361,6 +398,17 @@ export type DiagnosticCopyRequest = {
   entries: { level: string; message: string }[];
   error?: string;
 };
+/** A read-only, backend-issued snapshot for permanent recovery cleanup. */
+export interface RecoveryCleanupItem {
+  path: string;
+  category: string;
+  bytes: number;
+  directory: boolean;
+  entries: { path: string; state: string }[];
+  warning: string | null;
+}
+export interface RecoveryCleanupPreview { token: string; items: RecoveryCleanupItem[]; retained: string[] }
+export interface RecoveryCleanupResult { deleted: number; failures: { path: string; error: string }[] }
 export interface DesktopApi {
   previewElectronHistory(): Promise<ElectronHistoryPreview | null>;
   importPreviewedElectronSettings(token: string): Promise<Settings>;
@@ -404,16 +452,22 @@ export interface DesktopApi {
   cancelColorPreviews(fileId: string): Promise<void>;
   outputPublicationBlocked(): Promise<boolean>;
   restoreRendererSession(request: { fileIds: string[] }): Promise<RendererSessionSnapshot>;
-  startBatch(request: BatchRequest): Promise<void>;
+  startBatch(request: StartBatchRequest): Promise<void>;
   cancelBatch(): Promise<void>;
   setBatchPaused(paused: boolean): Promise<void>;
   revealOutput(fileId: string): Promise<void>;
   revealSavedOutput(request: SavedOutputRequest): Promise<void>;
   saveQueue(request: BatchRequest): Promise<boolean>;
   loadQueue(): Promise<{ intake: IntakeResult; settings: Settings } | null>;
+  listSavedForLater(): Promise<SavedLaterEntry[]>;
+  saveForLater(ids: string[]): Promise<SaveForLaterResult>;
+  saveQueuedForLater(request: SaveQueuedForLaterRequest): Promise<SaveForLaterResult>;
+  restoreSavedForLater(ids: string[], activeIds: string[]): Promise<RestoreSavedLaterResult>;
+  forgetSavedForLater(ids: string[]): Promise<SavedLaterEntry[]>;
   dismissOriginalReviews(ids: string[]): Promise<void>;
   retryOriginal(id: string): Promise<OriginalReview>;
   retryOriginalMoves(ids: string[]): Promise<OriginalMoveRetryResult[]>;
+  cancelBackgroundMoves?(fileIds: string[] | null): Promise<void>;
   listRetryOriginals(): Promise<OriginalReview[]>;
   reviewOriginal(
     id: string,
@@ -427,6 +481,8 @@ export interface DesktopApi {
   archiveQueue(): Promise<string | undefined>;
   clearPreviousResults(): Promise<void>;
   clearArchivedQueues(): Promise<void>;
+  previewRecoveryCleanup(): Promise<RecoveryCleanupPreview>;
+  commitRecoveryCleanup(token: string): Promise<RecoveryCleanupResult>;
   exportResults(entries: ConversionResult[]): Promise<boolean>;
   minimize(): Promise<void>;
   toggleMaximize(): Promise<WindowState>;

@@ -124,7 +124,26 @@ pub struct Eligibility {
     reasons: Vec<String>,
     approved_destination: Option<PathBuf>,
 }
+// Only a move may rebind to a fresh ChangeTime. After capture all pins and
+// revalidation checks use the complete live identity, including ChangeTime.
+fn matches_source(action: Action, live: &SourceIdentity, committed: &SourceIdentity) -> bool {
+    if cfg!(windows) && action == Action::Move {
+        same_verified_output(live, committed)
+    } else {
+        live == committed
+    }
+}
+
+fn identity_context(error: io::Error, label: &str) -> io::Error {
+    if error.raw_os_error().is_some() { error } else {
+        io::Error::new(error.kind(), format!("{label}: {error}"))
+    }
+}
+
 impl Eligibility {
+    pub(crate) fn source_identity(&self) -> &SourceIdentity {
+        &self.source.identity
+    }
     pub fn action(&self) -> Action {
         self.action
     }
@@ -138,15 +157,20 @@ impl Eligibility {
         self.approved_destination.as_deref()
     }
     pub fn revalidate(&self, cancel: &AtomicBool) -> io::Result<()> {
-        self.source.assert_unchanged(cancel)?;
-        self.output.assert_unchanged(cancel)
+        self.source.assert_unchanged(cancel).map_err(|e| identity_context(e, "Original verification"))?;
+        let output = if self.action == Action::Move {
+            self.output.assert_output_unchanged(cancel)
+        } else {
+            self.output.assert_unchanged(cancel)
+        };
+        output.map_err(|e| identity_context(e, "Output verification"))
     }
     /// Bind a candidate to the exact in-memory commit receipt, without
     /// providing authority to mutate either path.
     pub(crate) fn matches_receipt(&self, receipt: &CommitReceipt) -> bool {
         self.source.path() == receipt.source_path()
             && self.output.path() == receipt.destination
-            && &self.source.identity == receipt.source_identity()
+            && matches_source(self.action, self.source_identity(), receipt.source_identity())
             && same_verified_output(&self.output.identity, receipt.output_identity())
     }
 }
@@ -175,6 +199,28 @@ pub(crate) fn assess_protected_move(
     keep_if_not_smaller: bool,
     cancel: &AtomicBool,
 ) -> io::Result<Option<Eligibility>> {
+    assess_pinned(receipt, destination, Action::Move, keep_if_not_smaller, cancel)
+}
+
+/// Pin files for removal retry checks without granting any action.
+#[cfg(windows)]
+pub(crate) fn assess_strict_retry(
+    receipt: &CommitReceipt,
+    destination: &std::path::Path,
+    keep_if_not_smaller: bool,
+    cancel: &AtomicBool,
+) -> io::Result<Option<Eligibility>> {
+    assess_pinned(receipt, destination, Action::Keep, keep_if_not_smaller, cancel)
+}
+
+#[cfg(windows)]
+fn assess_pinned(
+    receipt: &CommitReceipt,
+    destination: &std::path::Path,
+    action: Action,
+    keep_if_not_smaller: bool,
+    cancel: &AtomicBool,
+) -> io::Result<Option<Eligibility>> {
     if !destination.is_absolute()
         || destination == receipt.source_path()
         || destination == receipt.destination
@@ -191,24 +237,32 @@ pub(crate) fn assess_protected_move(
         ));
     }
     let source = SourceSnapshot::capture(receipt.source_path(), cancel)?;
-    if &source.identity != receipt.source_identity() {
+    if !matches_source(action, &source.identity, receipt.source_identity()) {
         return Err(io::Error::other("Source identity changed"));
     }
-    let source_pin = source.pin_read_only(cancel)?;
+    let source_pin = source.pin_read_only(cancel).map_err(|e| identity_context(e, "Original pin"))?;
     let output = SourceSnapshot::capture(&receipt.destination, cancel)?;
     if !same_verified_output(&output.identity, receipt.output_identity()) {
         return Err(io::Error::other("Output identity changed"));
     }
-    let output_pin = output.pin_read_only(cancel)?;
+    let output_pin = if action == Action::Move {
+        output.pin_verified_output(cancel)
+    } else {
+        output.pin_read_only(cancel)
+    }.map_err(|e| identity_context(e, "Output pin"))?;
     if keep_if_not_smaller && output.identity.size >= source.identity.size {
         return Ok(None);
     }
     // A same-volume handle rename preserves named streams and other links.
     // Destructive actions perform the stricter stream and link check separately.
-    source.assert_unchanged(cancel)?;
-    output.assert_unchanged(cancel)?;
+    source.assert_unchanged(cancel).map_err(|e| identity_context(e, "Original verification"))?;
+    if action == Action::Move {
+        output.assert_output_unchanged(cancel)
+    } else {
+        output.assert_unchanged(cancel)
+    }.map_err(|e| identity_context(e, "Output verification"))?;
     Ok(Some(Eligibility {
-        action: Action::Move,
+        action,
         source,
         output,
         _source_pin: source_pin,
@@ -230,7 +284,7 @@ pub fn assess_automatic_recycle(
         .parent()
         .ok_or_else(|| io::Error::other("Source folder unavailable"))?;
     let mut eligibility =
-        assess_automatic_verified(verified, parent, true, keep_if_not_smaller, cancel)?;
+        assess_strict_retry(verified.commit(), parent, keep_if_not_smaller, cancel)?;
     if let Some(value) = eligibility.as_mut() {
         verify_single_stream_and_link(value.source.path())?;
         value.action = Action::Recycle;
@@ -246,12 +300,12 @@ pub fn assess_automatic_verified_delete(
     keep_if_not_smaller: bool,
     cancel: &AtomicBool,
 ) -> io::Result<Option<Eligibility>> {
-    // Share the preservation, identity, single-link and single-stream
-    // checks with moves. Only the typed automatic receipt can reach this path.
-    let mut eligibility = assess_automatic_verified(
-        verified,
+    if !enabled {
+        return Ok(None);
+    }
+    let mut eligibility = assess_strict_retry(
+        verified.commit(),
         unused_move_destination,
-        enabled,
         keep_if_not_smaller,
         cancel,
     )?;
@@ -346,7 +400,7 @@ pub fn assess(
         ));
     }
     let source = SourceSnapshot::capture(receipt.source_path(), cancel)?;
-    if &source.identity != receipt.source_identity() {
+    if !matches_source(policy.action, &source.identity, receipt.source_identity()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Source changed since conversion",
@@ -389,7 +443,7 @@ pub fn assess(
     if approval.action != policy.action
         || approval.source_path != receipt.source_path()
         || approval.output_path != receipt.destination
-        || approval.source != source.identity
+        || &approval.source != receipt.source_identity()
         || !same_verified_output(&approval.output, &output.identity)
     {
         return Err(io::Error::new(

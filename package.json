@@ -1,6 +1,6 @@
 {
   "name": "jxl-batch-convert-tauri",
-  "version": "0.2.34",
+  "version": "0.2.46",
   "private": true,
   "type": "module",
   "scripts": {

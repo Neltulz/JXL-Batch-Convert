@@ -133,15 +133,34 @@ mod tests {
             })
             .collect();
         assert_eq!(preparations, (1..=9).collect::<Vec<_>>());
-        assert_eq!(progress.len(), 20);
+        let mut active = std::collections::HashMap::new();
+        let mut published = Vec::new();
+        for event in &progress {
+            match *event {
+                BatchEvent::JobPhaseStarted { index, phase } => {
+                    assert!(active.insert(index, phase).is_none());
+                    if phase == batch_scheduler::JobPhase::Publishing {
+                        published.push(index);
+                    }
+                }
+                BatchEvent::JobPhaseEnded { index } => {
+                    assert!(active.remove(&index).is_some());
+                }
+                BatchEvent::Staging { completed: 9, .. } => assert!(active.is_empty()),
+                _ => {}
+            }
+        }
+        assert!(active.is_empty());
+        published.sort_unstable();
+        assert_eq!(published, vec![0, 2, 4, 5, 6, 7, 8]);
         assert_eq!(progress[0], BatchEvent::Started { total: 9 });
         assert_eq!(
-            progress[19],
-            BatchEvent::Finished {
+            progress.last(),
+            Some(&BatchEvent::Finished {
                 total: 9,
                 completed: 9,
                 cancelled: false
-            }
+            })
         );
         for (index, item) in result.items.into_iter().enumerate() {
             match index {
@@ -494,7 +513,7 @@ where
     H: Fn(&str, P, &BatchControl) -> Outcome<R, E> + Sync,
     G: for<'a> FnMut(CheckpointNotice<'a, R, E>),
 {
-    use batch_scheduler::{JobResult, SchedulerNotice};
+    use batch_scheduler::{JobPhase, JobResult, SchedulerNotice};
     let total = items.len();
     if max_workers == 0 {
         return Err("A batch requires at least one worker");
@@ -537,24 +556,26 @@ where
                 WorkOutcome::Cancelled => WorkOutcome::Cancelled,
             }
         },
-        |notice| {
-            if let SchedulerNotice::Result {
-                index,
-                result: JobResult::Success(Err(result)),
-            } = notice
-            {
-                notify(&mut observer, index, result);
-            } else if let SchedulerNotice::Progress(BatchEvent::JobFinished {
-                completed,
-                total,
-                ..
-            }) = notice
-            {
+        |notice| match notice {
+            SchedulerNotice::Progress(BatchEvent::JobStarted { index }) => {
+                observer(CheckpointNotice::Progress(BatchEvent::JobPhaseStarted {
+                    index,
+                    phase: JobPhase::Staging,
+                }));
+            }
+            SchedulerNotice::Result { index, result } => {
+                observer(CheckpointNotice::Progress(BatchEvent::JobPhaseEnded { index }));
+                if let JobResult::Success(Err(result)) = result {
+                    notify(&mut observer, index, result);
+                }
+            }
+            SchedulerNotice::Progress(BatchEvent::JobFinished { completed, total, .. }) => {
                 observer(CheckpointNotice::Progress(BatchEvent::Staging {
                     completed,
                     total,
                 }));
             }
+            _ => {}
         },
     )?;
     let mut results = Vec::with_capacity(total);
@@ -589,10 +610,19 @@ where
         max_workers,
         control,
         |(id, value), control| persist(checkpoint, &id, control, publish(&id, value, control)),
-        |notice| {
-            if let SchedulerNotice::Result { index, result } = notice {
-                notify(&mut observer, indices[index], result)
+        |notice| match notice {
+            SchedulerNotice::Progress(BatchEvent::JobStarted { index }) => {
+                observer(CheckpointNotice::Progress(BatchEvent::JobPhaseStarted {
+                    index: indices[index],
+                    phase: JobPhase::Publishing,
+                }));
             }
+            SchedulerNotice::Result { index, result } => {
+                let index = indices[index];
+                observer(CheckpointNotice::Progress(BatchEvent::JobPhaseEnded { index }));
+                notify(&mut observer, index, result);
+            }
+            _ => {}
         },
     )?;
     for (index, item) in indices.into_iter().zip(published.items) {

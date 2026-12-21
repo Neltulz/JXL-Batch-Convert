@@ -37,12 +37,72 @@ const files = (length: number) =>
     extension: '.png',
     size: 100
   }));
+it('supports queue-scoped keyboard selection and navigation', async () => {
+  Object.defineProperty(window, 'desktop', { configurable: true, value: {
+    getThumbnail: vi.fn().mockResolvedValue(null), getFileDetails: vi.fn().mockResolvedValue({ metadata: {} })
+  } });
+  const model = new AppController();
+  model.ready = true;
+  model.files = files(20);
+  const root = render(FileQueue, { model });
+  const scroll = root.querySelector<HTMLDivElement>('.queue-scroll')!;
+  const list = root.querySelector<HTMLUListElement>('.file-cards')!;
+  Object.defineProperty(scroll, 'clientHeight', { configurable: true, value: 180 });
+  scroll.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
+  list.getBoundingClientRect = () => ({ top: -scroll.scrollTop }) as DOMRect;
+  flushSync(() => scroll.dispatchEvent(new Event('scroll')));
+  const first = list.querySelector<HTMLButtonElement>('.file-select')!;
+  first.focus();
+  const press = (target: Element, key: string, options: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options });
+    flushSync(() => target.dispatchEvent(event));
+    return event;
+  };
+  expect(press(first, 'a', { ctrlKey: true }).defaultPrevented).toBe(true);
+  expect(model.selectedFileIds).toHaveLength(20);
+  press(first, 'Escape');
+  expect(model.selectedFileIds).toHaveLength(0);
+  press(first, 'ArrowDown');
+  await vi.waitFor(() => expect(document.activeElement?.closest('.file-card')?.getAttribute('aria-posinset')).toBe('2'));
+  expect(model.selectedFileIds).toEqual(['id-1']);
+  press(document.activeElement!, 'ArrowDown', { shiftKey: true });
+  await vi.waitFor(() => expect(document.activeElement?.closest('.file-card')?.getAttribute('aria-posinset')).toBe('3'));
+  expect(model.selectedFileIds).toEqual(['id-1', 'id-2']);
+  press(document.activeElement!, 'End', { ctrlKey: true });
+  await vi.waitFor(() => expect(document.activeElement?.closest('.file-card')?.getAttribute('aria-posinset')).toBe('20'));
+  expect(model.selectedFileIds).toEqual(['id-1', 'id-2']);
+  press(document.activeElement!, ' ', { ctrlKey: true });
+  expect(model.selectedFileIds).toEqual(['id-1', 'id-2', 'id-19']);
+  const otherButton = root.querySelector<HTMLButtonElement>('.remove button')!;
+  expect(press(otherButton, 'a', { ctrlKey: true }).defaultPrevented).toBe(true);
+  expect(model.selectedFileIds).toHaveLength(20);
+  press(otherButton, 'Escape');
+  expect(model.selectedFileIds).toEqual([]);
+  press(otherButton, 'ArrowDown');
+  await vi.waitFor(() => expect(document.activeElement?.closest('.file-card')?.getAttribute('aria-posinset')).toBe('1'));
+  expect(model.selectedFileIds).toEqual(['id-0']);
+  const input = document.createElement('input');
+  root.querySelector('.queue')!.appendChild(input);
+  expect(press(input, 'a', { ctrlKey: true }).defaultPrevented).toBe(false);
+  expect(model.selectedFileIds).toEqual(['id-0']);
+});
 it('calculates ranges using measured heights and bounds', () => {
   const offsets = virtualOffsets(['a', 'b', 'c'], new Map([['b', 130]]), 80, 8);
   expect(offsets).toEqual([0, 88, 226, 314]);
   expect(virtualRange(offsets, 90, 100, 0)).toEqual({ start: 1, end: 2 });
   expect(virtualRange(offsets, 9999, 100, 1)).toEqual({ start: 1, end: 3 });
   expect(virtualRange([0], 0, 500, 4)).toEqual({ start: 0, end: 0 });
+});
+it('counts fully hidden cards at viewport edges, including gaps and measured heights', () => {
+  const index = new VirtualHeightIndex(['a', 'b', 'c'], new Map([['b', 130]]), 80, 8);
+  expect(index.hiddenCounts(0, 80)).toEqual({ above: 0, below: 2 });
+  expect(index.hiddenCounts(80, 8)).toEqual({ above: 1, below: 2 });
+  expect(index.hiddenCounts(88, 130)).toEqual({ above: 1, below: 1 });
+  expect(index.hiddenCounts(217, 10)).toEqual({ above: 1, below: 0 });
+  expect(index.hiddenCounts(226, 80)).toEqual({ above: 2, below: 0 });
+  index.setHeight(0, 100);
+  expect(index.hiddenCounts(80, 28)).toEqual({ above: 0, below: 2 });
+  expect(new VirtualHeightIndex([], new Map(), 80, 8).hiddenCounts(0, 100)).toEqual({ above: 0, below: 0 });
 });
 it('renders only the visible window and preserves positions and selection while scrolling', async () => {
   Object.defineProperty(window, 'desktop', {
@@ -62,6 +122,8 @@ it('renders only the visible window and preserves positions and selection while 
   scroll.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
   list.getBoundingClientRect = () => ({ top: -scroll.scrollTop }) as DOMRect;
   flushSync(() => scroll.dispatchEvent(new Event('scroll')));
+  expect(root.querySelector('.scroll-count.top')).toBeNull();
+  expect(root.querySelector('.scroll-count.bottom')?.textContent).toContain('below');
   expect(list.querySelectorAll('.file-card').length).toBeLessThan(15);
   expect(list.querySelector('.file-card')?.getAttribute('aria-setsize')).toBe('100000');
   flushSync(() => {
@@ -69,6 +131,7 @@ it('renders only the visible window and preserves positions and selection while 
     scroll.dispatchEvent(new Event('scroll'));
   });
   const cards = [...list.querySelectorAll<HTMLElement>('.file-card')];
+  expect(root.querySelector('.scroll-count.top')?.textContent).toContain('above');
   expect(cards.length).toBeLessThan(15);
   expect(Number(cards[0].getAttribute('aria-posinset'))).toBeGreaterThan(900);
   const chosen = cards[0].querySelector<HTMLButtonElement>('.file-select')!;

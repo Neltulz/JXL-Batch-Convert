@@ -218,5 +218,7 @@ it('retains compression overrides below the previews with tooltip help and valid
   expect(button(root, 'Use for this file').disabled).toBe(true);
   expect(root.textContent).toContain('Enter a whole-number effort from 1 to 11.');
   flushSync(() => button(root, 'Use global settings').click());
+  expect(clear).not.toHaveBeenCalled();
+  flushSync(() => button(root, 'Clear file settings').click());
   expect(clear).toHaveBeenCalledOnce();
 });

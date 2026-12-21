@@ -11,6 +11,37 @@ pub(crate) struct Limits {
     pub samples: usize,
 }
 pub(crate) const STANDARD: Limits = Limits { encoded: 160 * 1024 * 1024, samples: 128 * 1024 * 1024 };
+
+impl Limits {
+    /// Batch admission reserves 64 bytes per pixel. Allow up to two independently
+    /// decoded 16-bit RGBA images plus compressed data within that reservation.
+    pub(crate) fn for_batch(width: u64, height: u64) -> io::Result<Self> {
+        let samples = width.checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(8))
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .filter(|bytes| (1..=crate::still_format::MAX_SAMPLE_BYTES).contains(bytes))
+            .ok_or_else(|| invalid("Still image exceeds the 67 megapixel verification budget"))?;
+        Ok(Self {
+            samples,
+            encoded: STANDARD.encoded.max(samples + samples / 8 + 1024 * 1024),
+        })
+    }
+
+    pub(crate) fn decoder_limit(self, info: &crate::verification::SourceInfo) -> io::Result<usize> {
+        let channels = if info.colorspace == "sRGB-gray" { 1 } else { 3 }
+            + usize::from(info.has_alpha);
+        let samples = (info.width as usize)
+            .checked_mul(info.height as usize)
+            .and_then(|v| v.checked_mul(channels))
+            .and_then(|v| v.checked_mul((info.depth / 8) as usize))
+            .filter(|v| *v > 0 && *v <= self.samples)
+            .ok_or_else(|| invalid("PNG samples exceed verification size limit"))?;
+        samples.checked_add(samples / 8)
+            .and_then(|v| v.checked_add(1024 * 1024))
+            .map(|v| v.min(self.encoded))
+            .ok_or_else(|| invalid("PNG verification limit overflow"))
+    }
+}
 const MAX_SAMPLES: usize = 64 * 1024 * 1024;
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -287,6 +318,26 @@ fn compare_bounded(source: &[u8], output: &[u8], comparison: Comparison, cancel:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn admitted_png_budget_covers_large_samples_and_bounds_decoder_capture() {
+        let mut info = crate::verification::SourceInfo {
+            width: 8192, height: 8192, orientation: 1, frames: 1, depth: 16,
+            has_alpha: true, alpha_proven_opaque: false, colorspace: "sRGB".into(),
+            profiles: vec![], source_srgb_proven: true,
+        };
+        let limits = Limits::for_batch(info.width.into(), info.height.into()).unwrap();
+        assert!(STANDARD.decoder_limit(&info).is_err());
+        assert_eq!(limits.decoder_limit(&info).unwrap(), 577 * 1024 * 1024);
+        info.colorspace = "sRGB-gray".into();
+        info.has_alpha = false;
+        assert_eq!(limits.decoder_limit(&info).unwrap(), 145 * 1024 * 1024);
+        info.depth = 8;
+        info.has_alpha = true;
+        assert_eq!(limits.decoder_limit(&info).unwrap(), 145 * 1024 * 1024);
+        assert!(Limits::for_batch(8193, 8192).is_err());
+        assert!(Limits::for_batch(u64::MAX, 2).is_err());
+        assert!(Limits::for_batch(0, 10).is_err());
+    }
     fn png(pixels: &[u8], depth: png::BitDepth, color: png::ColorType) -> Vec<u8> {
         let mut result = Vec::new();
         {

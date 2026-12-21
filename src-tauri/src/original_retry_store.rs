@@ -69,9 +69,10 @@ impl Authenticated {
     }
 }
 pub fn id(receipt: &CommitReceipt) -> io::Result<&str> {
-    receipt
-        .intent_path
-        .file_name()
+    publication_id(&receipt.intent_path)
+}
+pub(crate) fn publication_id(intent: &std::path::Path) -> io::Result<&str> {
+    intent.file_name()
         .and_then(|v| v.to_str())
         .and_then(|v| v.strip_suffix(".intent.json"))
         .filter(|v| canonical(v))
@@ -282,7 +283,7 @@ impl Claim {
         }
     }
 }
-fn read(dir: &LockedDirectory, path: &Path, key: &str) -> io::Result<Authenticated> {
+fn check_unclaimed(path: &Path, key: &str) -> io::Result<()> {
     if !canonical(key) {
         return Err(invalid());
     }
@@ -291,6 +292,17 @@ fn read(dir: &LockedDirectory, path: &Path, key: &str) -> io::Result<Authenticat
             return Err(invalid());
         }
     }
+    Ok(())
+}
+/// For status reporting under admission only. File presence never authorizes a move.
+pub(crate) fn still_pending(journal: &Path, key: &str) -> io::Result<bool> {
+    let path = directory(journal);
+    let _dir = LockedDirectory::open(&path)?;
+    check_unclaimed(&path, key)?;
+    path.join(format!("{key}.retry")).try_exists()
+}
+fn read(dir: &LockedDirectory, path: &Path, key: &str) -> io::Result<Authenticated> {
+    check_unclaimed(path, key)?;
     read_evidence(dir, path, key, "retry")
 }
 fn read_evidence(

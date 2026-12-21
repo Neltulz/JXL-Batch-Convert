@@ -83,7 +83,7 @@
 </section>
 
 <style>
-  .electron-preview { padding: 12px 18px; overflow: auto; flex: 0 1 auto; }
+  .electron-preview { padding: 12px 18px; overflow: auto; scrollbar-gutter: stable both-edges; flex: 0 1 auto; }
   p, .detail { color: var(--muted); }
   ul { padding-inline-start: 1.2rem; }
   li, pre { overflow-wrap: anywhere; }

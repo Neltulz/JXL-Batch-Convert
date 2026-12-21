@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-commit-recovery-cleanup"
+description = "Enables the commit_recovery_cleanup command without any pre-configured scope."
+commands.allow = ["commit_recovery_cleanup"]
+
+[[permission]]
+identifier = "deny-commit-recovery-cleanup"
+description = "Denies the commit_recovery_cleanup command without any pre-configured scope."
+commands.deny = ["commit_recovery_cleanup"]

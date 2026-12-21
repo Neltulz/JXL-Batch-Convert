@@ -271,6 +271,7 @@
     box-sizing: border-box;
     height: 100dvh;
     overflow: auto;
+    scrollbar-gutter: stable both-edges;
     padding: 24px;
   }
   header {

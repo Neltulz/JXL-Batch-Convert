@@ -6,7 +6,7 @@ use crate::{
     drop_intake::DropState,
     original_eligibility::Eligibility,
     original_move::Action,
-    original_move_transaction::{self, MovePoint},
+    original_move_transaction::{self, LockWait, MovePoint},
     output_commit::CommitReceipt,
     thumbnail_commands::ThumbnailState,
 };
@@ -23,6 +23,10 @@ use std::{
     rename_all_fields = "camelCase"
 )]
 pub enum MoveNotice {
+    Warning {
+        name: String,
+        message: String,
+    },
     #[serde(rename = "original-moved")]
     Moved {
         file_id: String,
@@ -48,6 +52,27 @@ pub struct MoveRecoveryEntry {
     pub destination_path: Option<PathBuf>,
     pub output_path: Option<PathBuf>,
     pub issues: Vec<String>,
+}
+
+/// Only repeat preflight operations. The transaction owns the rename boundary.
+pub(crate) async fn wait_for_access<T>(
+    wait: &mut original_move_transaction::LockWait,
+    cancel: &AtomicBool,
+    mut operation: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Move cancelled"));
+        }
+        let error = match operation() {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let Some(delay) = wait.delay(&error) else {
+            return Err(error);
+        };
+        tokio::time::sleep(delay).await;
+    }
 }
 
 /// Constructed only from the batch adapter to share its coordinator and
@@ -132,27 +157,21 @@ impl MoveRuntime {
         notice: &Sender<MoveNotice>,
     ) -> io::Result<Option<PathBuf>> {
         let destination = policy.protected_destination(receipt.source_path())?;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        let eligibility = loop {
-            if cancel.load(Ordering::Acquire) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "Move cancelled"));
-            }
-            match crate::original_eligibility::assess_protected_move(receipt, &destination, false, cancel) {
-                Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) && tokio::time::Instant::now() < deadline => {
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                }
-                result => break result?,
-            }
-        };
-        let Some(eligibility) = eligibility
+        let mut wait = original_move_transaction::LockWait::default();
+        let Some(eligibility) = wait_for_access(&mut wait, cancel, || {
+            crate::original_eligibility::assess_protected_move(receipt, &destination, false, cancel)
+        })
+        .await?
         else {
             return Ok(None);
         };
-        let _folders =
-            crate::original_auto_move::prepare_subfolder(receipt.source_path(), &destination)?;
+        let _folders = wait_for_access(&mut wait, cancel, || {
+            crate::original_auto_move::prepare_subfolder(receipt.source_path(), &destination)
+        })
+        .await?;
         // Avoid invalidating an unchanged catalog entry on an obvious collision.
         // The handle rename still enforces no replacement if a file appears later.
-        if destination.try_exists()? {
+        if wait_for_access(&mut wait, cancel, || destination.try_exists()).await? {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "Protected destination already exists",
@@ -204,6 +223,22 @@ impl MoveRuntime {
         )
         .await
         .map(Some)
+    }
+
+    pub(crate) async fn move_queued(
+        &self,
+        file_id: &str,
+        receipt: &CommitReceipt,
+        eligibility: Eligibility,
+        destination: &Path,
+        cancel: &AtomicBool,
+        notice: &Sender<MoveNotice>,
+    ) -> io::Result<MoveResult> {
+        move_with_hook(
+            &self.coordinator, &self.catalog, &self.thumbnails, file_id, receipt,
+            eligibility, destination, &self.journal, cancel, notice,
+            LockWait::immediate(), |_| Ok(()),
+        ).await
     }
 
     pub async fn move_original(
@@ -370,6 +405,7 @@ async fn move_original(
         journal,
         cancel,
         notice,
+        LockWait::default(),
         |_| Ok(()),
     )
     .await
@@ -385,6 +421,7 @@ async fn move_with_hook(
     journal: &Path,
     cancel: &AtomicBool,
     notice: &Sender<MoveNotice>,
+    mut wait: LockWait,
     mut hook: impl FnMut(MovePoint) -> io::Result<()>,
 ) -> io::Result<MoveResult> {
     let _batch_gate = coordinator.lock_for_original_action()?;
@@ -397,30 +434,31 @@ async fn move_with_hook(
             "Move approval does not match this conversion",
         ));
     }
-    eligibility.revalidate(cancel)?;
+    wait_for_access(&mut wait, cancel, || eligibility.revalidate(cancel)).await?;
+    let live_source = eligibility.source_identity().clone();
     let aliases = catalog
-        .discover_catalog_aliases(file_id, receipt.source_identity(), cancel)
-        .map_err(io::Error::other)?;
+        .discover_move_aliases(file_id, &live_source, cancel, &mut wait)?;
     let mut guards = Vec::with_capacity(aliases.len());
     for id in &aliases {
         guards.push(thumbnails.quiesce(id).await.map_err(io::Error::other)?);
     }
     let lease = catalog
-        .wait_catalog_mutation(file_id, receipt.source_identity(), cancel).await
-        .map_err(io::Error::other)?;
+        .wait_move_mutation(file_id, &live_source, cancel, &mut wait).await?;
     if lease.aliases() != aliases {
         return Err(io::Error::other(
             "Catalog aliases changed during quiescence",
         ));
     }
-    eligibility.revalidate(cancel)?;
+    wait_for_access(&mut wait, cancel, || eligibility.revalidate(cancel)).await?;
     drop(eligibility);
     let attempted = Cell::new(false);
-    let result = original_move_transaction::move_from_receipt_observed(
+    let result = original_move_transaction::move_from_live_source(
         receipt,
+        &live_source,
         destination,
         journal,
         cancel,
+        wait,
         |point| {
             if point == MovePoint::BeforeRename {
                 lease.mark_source_action_attempt();
@@ -446,23 +484,43 @@ async fn move_with_hook(
                         "Move requires review; catalog or notification failed: {error}"
                     )));
                 }
+                // Once rename was attempted, never surface a queueable OS
+                // error. The transaction already retried on its pinned handles.
+                return Err(io::Error::other(error));
             }
             return Err(error);
         }
     };
-    if let Err(error) = lease.update_after_move(destination, cancel) {
-        let _ = lease.invalidate_uncertain();
-        drop(lease);
-        drop(guards);
-        let _ = notice.send(MoveNotice::Invalidated {
-            file_id: file_id.to_owned(),
-        });
-        return Err(io::Error::other(format!(
-            "Move completed but catalog update requires review: {error}"
-        )));
-    }
+    // Cancellation cannot undo a committed rename. Finish catalog verification.
+    let _moved_identity = match lease.update_after_move(destination, &AtomicBool::new(false)) {
+        Ok(identity) => identity,
+        Err(error) => {
+            let _ = lease.invalidate_uncertain();
+            drop(lease);
+            drop(guards);
+            let _ = notice.send(MoveNotice::Invalidated {
+                file_id: file_id.to_owned(),
+            });
+            return Err(io::Error::other(format!(
+                "Move completed but catalog update requires review: {error}"
+            )));
+        }
+    };
     drop(lease);
     drop(guards);
+    #[cfg(feature = "experimental-batch")]
+    if let Some(root) = journal.parent() {
+        if let Err(error) = crate::saved_for_later::moved(root, receipt.source_path(), destination, &_moved_identity) {
+            eprintln!("[JXL] Could not update Saved for later after move: {error}");
+            let _ = notice.send(MoveNotice::Warning {
+                name: "Saved for later".into(),
+                message: format!(
+                    "Original moved to {}. The saved list could not be updated. Add the moved file manually and forget the old entry.",
+                    crate::drop_intake::display_path(destination)
+                ),
+            });
+        }
+    }
     let delivered = notice
         .send(MoveNotice::Moved {
             file_id: file_id.to_owned(),
@@ -811,6 +869,131 @@ mod tests {
         });
     }
     #[test]
+    fn move_rebinds_change_time_only_and_keeps_conversion_evidence() {
+        use std::{
+            os::windows::fs::FileTimesExt,
+            time::{Duration, UNIX_EPOCH},
+        };
+        let (root, catalog, id, receipt) = fixture();
+        let destination = root.join("moved.png");
+        let cancel = AtomicBool::new(false);
+        let approval = ReviewApproval::acknowledge_move(&receipt, &destination, true).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        fs::File::options()
+            .write(true)
+            .open(receipt.source_path())
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new().set_created(UNIX_EPOCH + Duration::from_secs(1_500_000_000)),
+            )
+            .unwrap();
+        let live = SourceSnapshot::capture(receipt.source_path(), &cancel)
+            .unwrap()
+            .identity;
+        assert_ne!(live.changed, receipt.source_identity().changed);
+        assert!(
+            original_eligibility::assess_strict_retry(&receipt, &root, false, &cancel).is_err()
+        );
+        for action in [Action::Delete, Action::Recycle, Action::Archive] {
+            let removal = if action == Action::Recycle {
+                ReviewApproval::acknowledge_recycle(&receipt, &root, true)
+            } else {
+                ReviewApproval::acknowledge(&receipt, action, true)
+            }
+            .unwrap();
+            assert!(original_eligibility::assess(
+                Some(&receipt),
+                Policy {
+                    action,
+                    keep_if_not_smaller: false
+                },
+                Some(removal),
+                &cancel,
+            )
+            .is_err());
+        }
+        let manual = original_eligibility::assess(
+            Some(&receipt),
+            Policy {
+                action: Action::Move,
+                keep_if_not_smaller: false,
+            },
+            Some(approval),
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(manual.matches_receipt(&receipt));
+        assert_eq!(manual.source_identity(), &live);
+        drop(manual);
+        let candidate =
+            original_eligibility::assess_protected_move(&receipt, &destination, false, &cancel)
+                .unwrap()
+                .unwrap();
+        let (send, _receive) = mpsc::channel();
+        let result = tauri::async_runtime::block_on(runtime_for(&root, &catalog).move_original(
+            &id,
+            &receipt,
+            candidate,
+            &destination,
+            &cancel,
+            &send,
+        ))
+        .unwrap();
+        assert_eq!(catalog.resolve_id(&id).unwrap(), destination);
+        assert_eq!(fs::read(&destination).unwrap(), b"original source pixels");
+        use crate::original_move_recovery::{assess, ExpectedMove, Observation};
+        let reviews = crate::move_review::enumerate(&root.join("journal")).unwrap();
+        assert_eq!(reviews.len(), 1);
+        assert!(reviews[0].issues.is_empty());
+        assert!(reviews[0].completion.is_some());
+        let expected = ExpectedMove {
+            id: &reviews[0].id,
+            source: receipt.source_path(),
+            destination: &destination,
+            output: &receipt.destination,
+            source_identity: receipt.source_identity(),
+            output_identity: receipt.output_identity(),
+        };
+        assert_eq!(
+            assess(&result.intent_path, &expected, &cancel),
+            Observation::AfterMove
+        );
+        let wrong_record = ExpectedMove {
+            source_identity: &live,
+            ..expected
+        };
+        assert_eq!(
+            assess(&result.intent_path, &wrong_record, &cancel),
+            Observation::Uncertain
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "experimental-batch")]
+    #[test]
+    fn saved_list_failure_warns_and_still_reports_a_committed_move() {
+        let (root, catalog, id, receipt) = fixture();
+        let dest = root.join("moved.png");
+        let dir = root.join("saved-for-later-v1");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("entries"), b"invalid").unwrap();
+        let (send, receive) = mpsc::channel();
+        let result = tauri::async_runtime::block_on(move_original(
+            &BatchCoordinator::default(), &catalog, &ThumbnailState::default(),
+            &id, &receipt, eligible(&receipt, &dest), &dest, &root.join("journal"),
+            &AtomicBool::new(false), &send,
+        )).unwrap();
+        assert!(result.notification_delivered);
+        assert!(matches!(receive.try_recv().unwrap(), MoveNotice::Warning { message, .. }
+            if message.contains("moved.png") && message.contains("manually")));
+        assert!(matches!(receive.try_recv().unwrap(), MoveNotice::Moved { new_path, .. } if new_path == dest));
+        assert_eq!(catalog.resolve_id(&id).unwrap(), dest);
+        assert_eq!(fs::read(dir.join("entries")).unwrap(), b"invalid");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn verified_move_updates_catalog_and_notifies() {
         tauri::async_runtime::block_on(async {
             let (root, catalog, id, receipt) = fixture();
@@ -909,6 +1092,46 @@ mod tests {
         });
     }
     #[test]
+    fn cancelling_protected_move_during_output_lock_preserves_catalog_and_files() {
+        use std::os::windows::fs::OpenOptionsExt;
+        tauri::async_runtime::block_on(async {
+            let (root, catalog, id, receipt) = fixture();
+            let runtime = runtime_for(&root, &catalog);
+            let (send, receive) = mpsc::channel();
+            let mut settings =
+                serde_json::to_value(crate::settings::Settings::defaults("", 4)).unwrap();
+            settings["protectedOriginalAction"] = "move".into();
+            let policy = crate::original_auto_move::AutomaticMovePolicy::from_settings(
+                &crate::settings::Settings::parse(settings).unwrap(),
+            )
+            .unwrap();
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&receipt.destination)
+                .unwrap();
+            let cancel = AtomicBool::new(false);
+            let movement = runtime.move_protected(&id, &receipt, &policy, &cancel, &send);
+            let interrupt = async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                cancel.store(true, Ordering::Release);
+            };
+            let (result, ()) = tokio::join!(movement, interrupt);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            drop(lock);
+            assert!(runtime.review_inventory().unwrap().is_empty());
+            assert!(!receipt.mutation_possible.load(Ordering::Acquire));
+            assert!(receive.try_recv().is_err());
+            assert_eq!(
+                fs::read(catalog.resolve_id(&id).unwrap()).unwrap(),
+                b"original source pixels"
+            );
+            assert_eq!(fs::read(&receipt.destination).unwrap(), b"verified output");
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    #[test]
     fn protected_move_waits_for_catalog_readers_and_blocks_new_ones() {
         tauri::async_runtime::block_on(async {
             let output = b"verified output larger than the original source pixels";
@@ -965,6 +1188,48 @@ mod tests {
         });
     }
     #[test]
+    fn cancellation_after_rename_finishes_catalog_update_once() {
+        tauri::async_runtime::block_on(async {
+            let (root, catalog, id, receipt) = fixture();
+            let dest = root.join("moved.png");
+            let (send, receive) = mpsc::channel();
+            let cancel = AtomicBool::new(false);
+            move_with_hook(
+                &BatchCoordinator::default(),
+                &catalog,
+                &ThumbnailState::default(),
+                &id,
+                &receipt,
+                eligible(&receipt, &dest),
+                &dest,
+                &root.join("journal"),
+                &cancel,
+                &send,
+                LockWait::default(),
+                |point| {
+                    if point == MovePoint::AfterRename {
+                        cancel.store(true, Ordering::Release);
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            assert!(cancel.load(Ordering::Acquire));
+            assert!(receipt.mutation_possible.load(Ordering::Acquire));
+            assert_eq!(catalog.resolve_id(&id).unwrap(), dest);
+            assert_eq!(fs::read(&dest).unwrap(), b"original source pixels");
+            assert_eq!(fs::read(&receipt.destination).unwrap(), b"verified output");
+            assert!(matches!(
+                receive.try_recv().unwrap(),
+                MoveNotice::Moved { .. }
+            ));
+            assert!(receive.try_recv().is_err());
+            fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    #[test]
     fn interruption_after_rename_invalidates_and_leaves_review_record() {
         tauri::async_runtime::block_on(async {
             let (root, catalog, id, receipt) = fixture();
@@ -981,16 +1246,20 @@ mod tests {
                 &root.join("journal"),
                 &AtomicBool::new(false),
                 &send,
+                LockWait::immediate(),
                 |point| {
                     if point == MovePoint::AfterRename {
-                        Err(io::Error::other("simulated crash"))
+                        Err(io::Error::from_raw_os_error(32))
                     } else {
                         Ok(())
                     }
                 },
             )
             .await;
-            assert!(result.is_err());
+            let error = result.unwrap_err();
+            assert_eq!(error.raw_os_error(), None);
+            assert_ne!(error.kind(), io::ErrorKind::WouldBlock);
+            assert!(receipt.mutation_possible.load(Ordering::Acquire));
             assert_eq!(fs::read(&dest).unwrap(), b"original source pixels");
             assert!(receipt.destination.is_file());
             assert!(catalog.resolve_id(&id).is_err());
@@ -1036,6 +1305,7 @@ mod tests {
                 &runtime.journal,
                 &AtomicBool::new(false),
                 &send,
+                LockWait::default(),
                 |point| {
                     if point == MovePoint::AfterRename {
                         Err(io::Error::other("simulated crash"))

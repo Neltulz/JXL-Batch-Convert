@@ -7,6 +7,7 @@ import {
   readLogPanelWidth
 } from '../../src/renderer/src/lib/preferences/log-panel';
 import { defaultSettings } from '../../src/shared/settings';
+import { settingsSchema } from '../../src/shared/settings-schema';
 import { cleanup, keyboard, render } from './helpers';
 afterEach(async () => {
   await cleanup();
@@ -56,6 +57,23 @@ it('validates cache values and falls back when storage is unavailable', () => {
     throw new Error('Unavailable');
   });
   expect(readLogPanelWidth(500)).toBe(500);
+});
+it('allows and persists a 100px log sidebar', async () => {
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1600);
+  const saveSettings = vi.fn().mockImplementation(async (settings) => settings);
+  Object.defineProperty(window, 'desktop', { configurable: true, value: { saveSettings } });
+  const model = new AppController();
+  model.ready = true;
+  const root = render(ResizableLogPanel, { model });
+  const divider = root.querySelector<HTMLElement>('[role="separator"]')!;
+  expect(divider.getAttribute('aria-valuemin')).toBe('100');
+  keyboard(divider, 'Home');
+  expect(model.settings.logPanelWidth).toBe(100);
+  expect(root.querySelector<HTMLElement>('aside')?.style.width).toBe('100px');
+  expect(readLogPanelWidth(400)).toBe(100);
+  expect(new AppController().settings.logPanelWidth).toBe(100);
+  expect(settingsSchema.parse({ ...defaultSettings(), logPanelWidth: 100 }).logPanelWidth).toBe(100);
+  await vi.waitFor(() => expect(saveSettings).toHaveBeenCalledWith(expect.objectContaining({ logPanelWidth: 100 })));
 });
 it('updates the cache when settings are explicitly reset or imported', async () => {
   cacheLogPanelWidth(700);

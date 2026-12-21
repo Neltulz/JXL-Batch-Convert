@@ -3,6 +3,7 @@
   let {
     label,
     disabled = false,
+    destructive = false,
     checked,
     selection = 'radio',
     icon,
@@ -18,6 +19,7 @@
   }: {
     label: string;
     disabled?: boolean;
+    destructive?: boolean;
     checked?: boolean;
     selection?: 'checkbox' | 'radio';
     icon?: Snippet;
@@ -46,6 +48,7 @@
   aria-expanded={submenu ? expanded : undefined}
   tabindex="-1"
   {disabled}
+  class:destructive
   onclick={onactivate}
   onpointermove={(event) => {
     // Layout/placement can fire pointerenter under a stationary cursor. Only
@@ -108,6 +111,8 @@
     color: var(--muted);
     transition: color 120ms ease;
   }
+  button.destructive, button.destructive .icon { color: var(--danger); }
+  button.destructive:is(:hover:enabled, :focus-visible) .icon { color: var(--danger); }
   .chevron {
     color: var(--muted);
     transition: transform 140ms ease-out, color 120ms ease;

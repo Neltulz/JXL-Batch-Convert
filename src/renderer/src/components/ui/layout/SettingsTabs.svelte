@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  type Tab = { id: string; label: string };
+  type Tab = { id: string; label: string; count?: number };
   let {
     tabs,
     value = $bindable(''),
@@ -63,12 +63,14 @@
       id={idPrefix ? `${idPrefix}-${tab.id}-tab` : undefined}
       aria-controls={idPrefix ? `${idPrefix}-${tab.id}-panel` : undefined}
       aria-selected={value === tab.id}
+      aria-label={tab.count === undefined ? undefined : `${tab.label}, ${tab.count.toLocaleString()}`}
       tabindex={value === tab.id ? 0 : -1}
       class:selected={value === tab.id}
       onclick={() => select(tab.id)}
       onkeydown={(event) => keydown(event, index)}
     >
-      {tab.label}
+      <span class="tab-label" data-label={tab.label}><span>{tab.label}</span></span>
+      {#if tab.count !== undefined}<span class="tab-count">{tab.count.toLocaleString()}</span>{/if}
     </button>
   {/each}
 </div>
@@ -101,6 +103,9 @@
     background: var(--hover);
   }
   button {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     border: 0;
     border-radius: 6px 6px 0 0;
     background: transparent;
@@ -110,6 +115,18 @@
     border-bottom: 2px solid transparent;
     cursor: pointer;
   }
+  .tab-label { display: inline-grid; }
+  .tab-label span,
+  .tab-label::after {
+    grid-area: 1 / 1;
+  }
+  .tab-label::after {
+    content: attr(data-label);
+    font-weight: 600;
+    visibility: hidden;
+  }
+  .tab-count { min-width: 1.4em; padding: 1px 4px; border-radius: 999px; background: var(--hover); color: var(--muted); font-size: .85em; font-weight: 600; line-height: 1.2; text-align: center; }
+  button.selected .tab-count { color: var(--text); background: color-mix(in srgb, var(--accent-secondary) 18%, var(--panel)); }
   button.selected {
     color: var(--text);
     border-bottom-color: var(--accent-secondary);

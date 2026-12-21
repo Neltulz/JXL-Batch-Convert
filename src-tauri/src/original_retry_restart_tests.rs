@@ -84,6 +84,67 @@ fn move_entry() -> (PathBuf, String, RetryEntry) {
     (root, id, entry)
 }
 
+fn drift_change_time(source: &Path, original: &crate::source_identity::SourceIdentity) {
+    use std::os::windows::fs::FileTimesExt;
+    std::thread::sleep(Duration::from_millis(50));
+    fs::OpenOptions::new()
+        .write(true)
+        .open(source)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_created(
+            std::time::UNIX_EPOCH + Duration::from_secs(1_500_000_000),
+        ))
+        .unwrap();
+    let mut live = SourceSnapshot::capture(source, &AtomicBool::new(false))
+        .unwrap()
+        .identity;
+    assert_ne!(live.changed, original.changed);
+    live.changed.clone_from(&original.changed);
+    assert_eq!(&live, original);
+}
+
+#[test]
+fn saved_move_restores_live_identity_after_sync_and_keeps_original_evidence() {
+    let (root, id, entry) = move_entry();
+    let original = entry.receipt.commit().source_identity().clone();
+    let key = record(&id, entry);
+    let source = root.join("source.png");
+    drift_change_time(&source, &original);
+    assert_eq!(inventory(&root)[0].retry_action, Some("move"));
+    let target = root.join("Originals/renamed.png");
+    fs::create_dir(target.parent().unwrap()).unwrap();
+    fs::write(&target, b"occupied").unwrap();
+    let cancel = AtomicBool::new(false);
+    assert!(execute(&root, &key, &cancel).unwrap_err().contains("Destination exists"));
+    assert_eq!(fs::read(&target).unwrap(), b"occupied");
+    assert_eq!(fs::read(&source).unwrap(), b"original source pixels");
+    let saved = store::load(&root.join("journal"), &key, &decoder()).unwrap();
+    assert_eq!(saved.entry.receipt.commit().source_identity(), &original);
+    fs::remove_file(&target).unwrap();
+    assert_eq!(execute(&root, &key, &cancel).unwrap().status, "moved");
+    assert!(!source.exists());
+    assert_eq!(fs::read(&target).unwrap(), b"original source pixels");
+    assert_eq!(fs::read(root.join("output.jxl")).unwrap(), b"verified published output");
+    assert!(inventory(&root).is_empty());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn sync_change_time_still_blocks_saved_delete_and_recycle_before_preservation() {
+    for intent in [RetryIntent::Delete, RetryIntent::Recycle { decoder: decoder() }] {
+        let (root, _, id, _, entry) = fixture(|_| intent, true);
+        let original = entry.receipt.commit().source_identity().clone();
+        let key = record(&id, entry);
+        let source = root.join("source.png");
+        drift_change_time(&source, &original);
+        assert_eq!(inventory(&root)[0].retry_action, None);
+        let saved = store::load(&root.join("journal"), &key, &decoder()).unwrap();
+        assert!(saved.entry.check_files(&AtomicBool::new(false)).is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"original source pixels");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 #[test]
 fn collision_cancel_and_success_across_batches_and_restart() {
     let (root, id, entry) = move_entry();
@@ -124,6 +185,36 @@ fn collision_cancel_and_success_across_batches_and_restart() {
     fs::write(pending, replay).unwrap();
     assert!(inventory(&root).is_empty());
     assert!(store::load(&journal, &key, &decoder()).is_err());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn inventory_isolates_corrupt_neighbors_and_keeps_claims_inert() {
+    let (root, id, entry) = move_entry();
+    let journal = root.join("journal");
+    let folder = journal.join("original-retries");
+    store::plan(&id, entry.receipt.commit(), None, &entry.intent, false).unwrap();
+    let key = record(&id, entry);
+    let bad = uuid::Uuid::new_v4().to_string();
+    let corrupt = folder.join(format!("{bad}.retry"));
+    fs::write(&corrupt, b"untrusted").unwrap();
+    let rows = inventory(&root);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|r| r.id == bad && r.retry_action.is_none()));
+    assert!(rows.iter().any(|r| r.id == key && r.retry_action == Some("move")));
+
+    let pending = folder.join(format!("{key}.retry"));
+    let replay = fs::read(&pending).unwrap();
+    let saved = store::load(&journal, &key, &decoder()).unwrap();
+    drop(saved.claim(&journal).unwrap());
+    fs::write(&pending, &replay).unwrap();
+    let rows = inventory(&root);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r.retry_action.is_none()));
+    assert!(rows.iter().any(|r| r.id == key && r.retry_storage == Some("interrupted")));
+    assert_eq!(fs::read(corrupt).unwrap(), b"untrusted");
+    assert_eq!(fs::read(pending).unwrap(), replay);
+    drop(saved);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -242,6 +333,8 @@ fn admission_gate_remains_but_old_history_does_not_block_move_retry() {
 fn refuses_changed_missing_or_staged_files_and_corrupt_evidence() {
     for issue in [
         "source",
+        "same-size-and-mtime",
+        "modified",
         "output",
         "missing",
         "staged",
@@ -257,6 +350,17 @@ fn refuses_changed_missing_or_staged_files_and_corrupt_evidence() {
         let output = root.join("output.jxl");
         match issue {
             "source" => fs::write(&source, b"original source PIXELS").unwrap(),
+            "same-size-and-mtime" => {
+                let modified = fs::metadata(&source).unwrap().modified().unwrap();
+                fs::write(&source, b"original source PIXELS").unwrap();
+                fs::OpenOptions::new().write(true).open(&source).unwrap()
+                    .set_modified(modified).unwrap();
+            }
+            "modified" => {
+                fs::OpenOptions::new().write(true).open(&source).unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_500_000_000))
+                    .unwrap();
+            }
             "output" => fs::write(&output, b"verified published OUTPUT").unwrap(),
             "missing" => fs::remove_file(&output).unwrap(),
             "staged" => fs::rename(&source, root.join("staged.png")).unwrap(),

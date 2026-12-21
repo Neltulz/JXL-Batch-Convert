@@ -7,6 +7,7 @@ export type MenuEntry =
       id: string;
       label: string;
       disabled?: boolean;
+      destructive?: boolean;
       checked?: boolean;
       selection?: 'checkbox' | 'radio';
       icon?: Snippet;

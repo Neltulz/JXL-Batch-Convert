@@ -47,6 +47,11 @@ afterEach(async () => {
   Reflect.deleteProperty(window, 'desktop');
 });
 function hover(node: HTMLElement): void {
+  if (node.getAttribute('aria-label') === `File information for ${file.name}`) {
+    const outer = new Event('pointerenter');
+    Object.defineProperty(outer, 'pointerType', { value: 'mouse' });
+    flushSync(() => node.parentElement!.dispatchEvent(outer));
+  }
   const event = new Event('pointerenter');
   Object.defineProperties(event, {
     pointerType: { value: 'mouse' },
@@ -66,8 +71,56 @@ function card(disabled = false, ondetails = vi.fn()) {
     ondetails,
     onremove: vi.fn()
   });
-  return { root, onselect, button: root.querySelector<HTMLButtonElement>('.file-select')! };
+  return {
+    root, onselect,
+    button: root.querySelector<HTMLElement>(`[aria-label="File information for ${file.name}"]`)!,
+    select: root.querySelector<HTMLButtonElement>('.file-select')!
+  };
 }
+
+it('shows complete file details from the information icon on keyboard focus', async () => {
+  const getFileDetails = vi.fn().mockResolvedValue({ metadata: { width: 640, height: 480 } });
+  Object.defineProperty(window, 'desktop', { configurable: true, value: {
+    getFileDetails, getPreviewDetails: vi.fn().mockResolvedValue({ preview: null })
+  }});
+  const { root } = card();
+  const icon = root.querySelector<HTMLElement>('[aria-label="File information for photo.png"]')!;
+  expect(icon).not.toBeNull();
+  flushSync(() => icon.focus());
+  await vi.waitFor(() => expect(getFileDetails).toHaveBeenCalledWith('source-id'));
+  await tick();
+  flushSync();
+  const tooltip = document.getElementById('shared-no-lag-tooltip')!;
+  expect(tooltip.textContent).toContain('640 × 480 px');
+  expect(tooltip.textContent).toContain(file.path);
+});
+
+it('loads details and shows the tooltip when hovering the information icon', async () => {
+  const getFileDetails = vi.fn().mockResolvedValue({ metadata: { colorSpace: 'sRGB' } });
+  Object.defineProperty(window, 'desktop', { configurable: true, value: {
+    getFileDetails, getPreviewDetails: vi.fn().mockResolvedValue({ preview: null })
+  }});
+  const { root } = card();
+  const icon = root.querySelector<HTMLElement>('[aria-label="File information for photo.png"]')!;
+  hover(icon.parentElement!);
+  hover(icon);
+  vi.advanceTimersByTime(120);
+  await Promise.resolve();
+  await tick();
+  flushSync();
+  expect(getFileDetails).toHaveBeenCalledWith('source-id');
+  const tooltip = document.getElementById('shared-no-lag-tooltip')!;
+  expect(tooltip.textContent).toContain('sRGB');
+  expect(tooltip.textContent).toContain(file.path);
+});
+
+it('does not show file details when hovering the card itself', () => {
+  const { select } = card();
+  hover(select);
+  vi.advanceTimersByTime(500);
+  expect(select.getAttribute('aria-describedby')).not.toContain('shared-no-lag-tooltip');
+  expect(document.getElementById('shared-no-lag-tooltip')?.dataset.testOpen).toBeUndefined();
+});
 
 it('loads source details only on hover and updates the visible tooltip with a larger preview column', async () => {
   let finish!: (details: FileDetails) => void;
@@ -132,12 +185,12 @@ it('loads source details only on hover and updates the visible tooltip with a la
 it('does not queue metadata when the pointer only passes over a file', () => {
   const getFileDetails = vi.fn();
   Object.defineProperty(window, 'desktop', { configurable: true, value: { getFileDetails } });
-  const { button } = card();
+  const { button, root } = card();
   const event = new Event('pointerenter');
   Object.defineProperty(event, 'pointerType', { value: 'mouse' });
-  flushSync(() => button.dispatchEvent(event));
+  flushSync(() => root.querySelector('.info-icon')!.dispatchEvent(event));
   vi.advanceTimersByTime(99);
-  flushSync(() => button.dispatchEvent(new Event('pointerleave')));
+  flushSync(() => root.querySelector('.info-icon')!.dispatchEvent(new Event('pointerleave')));
   vi.advanceTimersByTime(100);
   expect(getFileDetails).not.toHaveBeenCalled();
 });
@@ -235,12 +288,12 @@ it('keeps keyboard details available while selection is disabled and isolates lo
     configurable: true,
     value: { getFileDetails: vi.fn().mockRejectedValue(new Error('private details')) }
   });
-  const { button, onselect } = card(true);
-  expect(button.disabled).toBe(false);
-  expect(button.getAttribute('aria-disabled')).toBe('true');
+  const { button, select, onselect } = card(true);
+  expect(select.disabled).toBe(false);
+  expect(select.getAttribute('aria-disabled')).toBe('true');
   flushSync(() => {
     button.focus();
-    button.click();
+    select.click();
   });
   await Promise.resolve();
   await tick();
@@ -317,6 +370,7 @@ it('retries transient failures on a later hover without starting simultaneous or
   vi.advanceTimersByTime(500);
   expect(getFileDetails).toHaveBeenCalledTimes(1);
   button.dispatchEvent(new Event('pointerleave'));
+  button.parentElement!.dispatchEvent(new Event('pointerleave'));
   hover(button);
   await Promise.resolve();
   await tick();
@@ -336,6 +390,7 @@ it('revalidates successful details on a later hover so the backend can detect ch
   await tick();
   flushSync();
   button.dispatchEvent(new Event('pointerleave'));
+  button.parentElement!.dispatchEvent(new Event('pointerleave'));
   getFileDetails.mockResolvedValue({ metadata: { width: 800, height: 600 }, preview: null });
   hover(button);
   await Promise.resolve();

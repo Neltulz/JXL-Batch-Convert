@@ -15,9 +15,18 @@ use std::time::{Duration, Instant};
 pub struct Settings(Map<String, Value>);
 
 impl Settings {
+    pub(crate) fn encoder_path(&self) -> &str {
+        self.0["cjxlPath"].as_str().expect("validated encoder path")
+    }
+
+    pub(crate) fn with_encoder_path(mut self, path: &str) -> Self {
+        self.0.insert("cjxlPath".into(), path.into());
+        self
+    }
+
     pub fn defaults(encoder: &str, logical_threads: usize) -> Self {
         let mut value: Value = serde_json::from_str(r#"{
-            "zoomPercent":100,"logPanelWidth":400,"fileQueueHeight":220,"fileQueueWidth":360,
+            "zoomPercent":100,"logPanelWidth":400,"fileQueueHeight":220,"fileQueueWidth":360,"recoveryHistoryHeight":200,
             "cjxlPath":"","preset":"default","outputBitDepth":"auto","exrAssumeSrgb":true,
             "assumeUntaggedSrgb":true,"iffColor":"srgb","distance":1,"showQuality":false,
             "effort":7,"maxJobs":2,"encoderThreads":"auto",
@@ -25,10 +34,10 @@ impl Settings {
             "minFreeMemoryMiB":512,"estimatedJobMemoryMiB":512,"mathMode":"vardct",
             "forceVardct":true,"progressive":false,"fasterDecoding":0,"alphaDistance":0,
             "keepInvisible":true,"groupOrder":"auto","buffering":"auto","noise":false,"noiseIso":100,
-            "jpegFallback":true,"compareNearLossless":false,"compareJpegTranscode":false,"compareLosslessThresholdPercent":1,"appendNames":true,"filenameHdr":true,"filenameMode":true,"filenameBitDepth":true,"filenameColor":true,"filenameProgressive":true,"filenameNoise":true,"stripFilenameBrackets":true,"outputPrefix":"","outputSuffix":"",
+            "jpegFallback":true,"compareNearLossless":true,"compareJpegTranscode":true,"compareLosslessThresholdPercent":1,"appendNames":true,"filenameHdr":true,"filenameMode":true,"filenameBitDepth":true,"filenameColor":true,"filenameProgressive":true,"filenameNoise":true,"stripFilenameBrackets":true,"outputPrefix":"","outputSuffix":"",
             "copyOutputCreationTime":true,"copyOutputModifiedTime":true,"originalPrefix":"",
-            "originalSuffix":"","originalAction":"keep","originalSubfolder":"_JXLBC_Originals",
-            "protectOriginals":true,"allowAssumedSrgbOriginalActions":false,"protectedOriginalAction":"keep","protectedUseConfiguredSubfolder":true,
+            "originalSuffix":"","originalAction":"move","originalSubfolder":"_JXLBC_Originals",
+            "protectOriginals":true,"allowAssumedSrgbOriginalActions":false,"protectedOriginalAction":"move","protectedUseConfiguredSubfolder":true,
             "protectedOriginalDestination":"configured","protectedCustomSubfolder":"_JXLBC_Originals",
             "archivePreset":"ultra","archiveThreads":2,"archiveThumbnail":true,"keepOriginalIfNotSmaller":true,
             "outputMode":"subfolder","outputDir":"","subfolder":"_JXLBC_Output","folderDefaultsVersion":1,
@@ -50,6 +59,7 @@ impl Settings {
                 .or_insert(Value::String("comfortable".into()));
             object.entry("fontScalePercent").or_insert(Value::from(100));
             object.entry("reduceMotion").or_insert(Value::Bool(false));
+            object.entry("recoveryHistoryHeight").or_insert(Value::from(200));
             // The former option was enabled by default but only affected one preset.
             // Expanding it to every lossy conversion requires a new opt-in.
             if !object.contains_key("compareLosslessThresholdPercent") {
@@ -85,9 +95,10 @@ impl Settings {
         for (key, min, max) in [
             ("zoomPercent", 50, 200),
             ("fontScalePercent", 100, 130),
-            ("logPanelWidth", 260, 10000),
+            ("logPanelWidth", 100, 10000),
             ("fileQueueHeight", 140, 10000),
-            ("fileQueueWidth", 280, 10000),
+            ("fileQueueWidth", 100, 10000),
+            ("recoveryHistoryHeight", 96, 10000),
             ("effort", 1, 11),
             ("compareLosslessThresholdPercent", 0, 10),
             ("maxJobs", 1, 32),
@@ -481,14 +492,43 @@ mod tests {
         let settings = Settings::defaults("cjxl.exe", 16);
         assert_eq!(settings.0["maxJobs"], 8);
         assert_eq!(settings.0["effort"], 7);
-        assert_eq!(settings.0["protectedOriginalAction"], "keep");
+        assert_eq!(settings.0["originalAction"], "move");
+        assert_eq!(settings.0["protectedOriginalAction"], "move");
+        assert_eq!(settings.0["compareNearLossless"], true);
+        assert_eq!(settings.0["compareJpegTranscode"], true);
         assert!(Settings::parse(serde_json::to_value(settings).unwrap()).is_ok());
         assert_eq!(Settings::defaults("", 1).0["maxJobs"], 1);
     }
     #[test]
-    fn comparison_is_opt_in_and_validates_the_percentage() {
+    fn queue_width_accepts_the_new_minimum() {
         let mut value = serde_json::to_value(Settings::defaults("", 4)).unwrap();
-        assert_eq!(value["compareNearLossless"], false);
+        value["fileQueueWidth"] = json!(100);
+        assert_eq!(Settings::parse(value.clone()).unwrap().0["fileQueueWidth"], 100);
+        value["fileQueueWidth"] = json!(99);
+        assert!(Settings::parse(value).is_err());
+    }
+    #[test]
+    fn log_width_accepts_the_new_minimum() {
+        let mut value = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+        value["logPanelWidth"] = json!(100);
+        assert_eq!(Settings::parse(value.clone()).unwrap().0["logPanelWidth"], 100);
+        value["logPanelWidth"] = json!(99);
+        assert!(Settings::parse(value).is_err());
+    }
+    #[test]
+    fn recovery_panel_height_migrates_and_is_validated() {
+        let mut value = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+        value.as_object_mut().unwrap().remove("recoveryHistoryHeight");
+        assert_eq!(Settings::parse(value.clone()).unwrap().0["recoveryHistoryHeight"], 200);
+        value["recoveryHistoryHeight"] = json!(245);
+        assert_eq!(Settings::parse(value.clone()).unwrap().0["recoveryHistoryHeight"], 245);
+        value["recoveryHistoryHeight"] = json!(95);
+        assert!(Settings::parse(value).is_err());
+    }
+    #[test]
+    fn comparison_defaults_on_and_validates_the_percentage() {
+        let mut value = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+        assert_eq!(value["compareNearLossless"], true);
         assert_eq!(value["compareLosslessThresholdPercent"], 1);
         value["compareNearLossless"] = json!(true);
         value.as_object_mut().unwrap().remove("compareLosslessThresholdPercent");
@@ -519,11 +559,11 @@ mod tests {
     #[test]
     fn jpeg_comparison_is_independent_and_opt_in() {
         let mut raw = serde_json::to_value(Settings::defaults("", 4)).unwrap();
-        assert_eq!(raw.as_object_mut().unwrap().remove("compareJpegTranscode"), Some(json!(false)));
+        assert_eq!(raw.as_object_mut().unwrap().remove("compareJpegTranscode"), Some(json!(true)));
         assert_eq!(Settings::parse(raw.clone()).unwrap().0["compareJpegTranscode"], false);
         raw["compareJpegTranscode"] = json!(true);
         let parsed = Settings::parse(raw.clone()).unwrap();
-        assert_eq!(parsed.0["compareNearLossless"], false);
+        assert_eq!(parsed.0["compareNearLossless"], true);
         assert_eq!(parsed.0["compareJpegTranscode"], true);
         raw["compareJpegTranscode"] = json!(1);
         assert!(Settings::parse(raw).is_err());

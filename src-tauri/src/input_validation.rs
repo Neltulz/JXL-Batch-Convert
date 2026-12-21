@@ -6,7 +6,7 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, File, Metadata, OpenOptions},
+    fs::{self, File, OpenOptions},
     io,
     path::{Component, Path, PathBuf},
 };
@@ -41,23 +41,19 @@ pub fn is_supported(path: &Path) -> bool {
         })
 }
 
-#[cfg(windows)]
-fn is_reparse(metadata: &Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    metadata.file_type().is_symlink()
-        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-#[cfg(not(windows))]
-fn is_reparse(metadata: &Metadata) -> bool {
-    metadata.file_type().is_symlink()
-}
-
 /// Rejects relative paths, traversal, symlinks and Windows junctions in any
 /// existing path component. This is not race-free: a component may be replaced
 /// after the check, so it must not guard a destructive operation.
 pub fn check_path_components(path: &Path) -> io::Result<()> {
+    check_components(path, false)
+}
+
+/// Discovery may list a supported online-only input without reading its data.
+pub(crate) fn check_catalog_components(path: &Path) -> io::Result<()> {
+    check_components(path, is_supported(path))
+}
+
+fn check_components(path: &Path, _allow_online_leaf: bool) -> io::Result<()> {
     if !path.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -76,11 +72,21 @@ pub fn check_path_components(path: &Path) -> io::Result<()> {
         if matches!(component, Component::Prefix(_)) {
             continue;
         }
-        if is_reparse(&fs::symlink_metadata(&current)?) {
+        let metadata = fs::symlink_metadata(&current)?;
+        if metadata.file_type().is_symlink() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Reparse points and symbolic links are not accepted",
+                "Symbolic links are not accepted",
             ));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if _allow_online_leaf && current == path && metadata.is_file() {
+                crate::windows_cloud::check_catalog_file(&current, metadata.file_attributes())?;
+            } else {
+                crate::windows_cloud::check_component(&current, metadata.file_attributes())?;
+            }
         }
     }
     Ok(())
@@ -105,7 +111,7 @@ fn opened_identity(file: &File) -> io::Result<GeneratedIdentity> {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
         FILE_BASIC_INFO,
     };
     let handle = file.as_raw_handle() as _;
@@ -126,9 +132,8 @@ fn opened_identity(file: &File) -> io::Result<GeneratedIdentity> {
         return Err(io::Error::last_os_error());
     }
     let inode = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    if inode == 0
-        || info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    {
+    crate::windows_cloud::validate(file, info.dwFileAttributes)?;
+    if inode == 0 || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "File identity unavailable",

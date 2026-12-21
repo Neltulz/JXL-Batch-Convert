@@ -6,9 +6,12 @@
   import MenuIcon from './menu/MenuIcon.svelte';
   import AboutDialog from './AboutDialog.svelte';
   import AppSettingsDialog from './AppSettingsDialog.svelte';
+  import ConfirmDialog from './ui/overlays/ConfirmDialog.svelte';
   import { readOpenDialog, saveOpenDialog, type RestorableDialog } from '../lib/preferences/open-dialog';
-  let { model }: { model: AppController } = $props();
+  let { model, onclose }: { model: AppController; onclose?: () => void } = $props();
   let openDialog = $state<RestorableDialog | null>(readOpenDialog());
+  let confirmReset = $state(false);
+  let confirmImport = $state(false);
   function setDialog(value: RestorableDialog | null): void {
     openDialog = value;
     saveOpenDialog(value);
@@ -67,10 +70,9 @@
               id: 'import',
               icon: icon_import,
               label: 'Import settings…',
+              destructive: true,
               disabled: model.running,
-              action: () => {
-                void model.importSettings();
-              }
+              action: () => { confirmImport = true; }
             },
             {
               kind: 'item',
@@ -96,10 +98,9 @@
               id: 'reset',
               icon: icon_reset,
               label: 'Reset settings',
+              destructive: true,
               disabled: model.running,
-              action: () => {
-                void model.resetSettings();
-              }
+              action: () => { confirmReset = true; }
             },
           ]
         },
@@ -110,7 +111,7 @@
           icon: icon_exit,
           label: 'Exit',
           action: () => {
-            void model.perform(() => window.desktop.close());
+            if (onclose) onclose(); else void model.perform(() => window.desktop.close());
           }
         }
       ]
@@ -123,21 +124,24 @@
           kind: 'item',
           id: 'zoom-in',
           icon: icon_zoom_in,
-          label: 'Zoom in (Ctrl + +)',
+          label: 'Zoom in',
+          shortcut: 'Ctrl + +',
           action: () => model.stepZoom(1)
         },
         {
           kind: 'item',
           id: 'zoom-out',
           icon: icon_zoom_out,
-          label: 'Zoom out (Ctrl + -)',
+          label: 'Zoom out',
+          shortcut: 'Ctrl + -',
           action: () => model.stepZoom(-1)
         },
         {
           kind: 'item',
           id: 'zoom-reset',
           icon: icon_zoom_reset,
-          label: `Actual size (${model.settings.zoomPercent}%) (Ctrl + 0)`,
+          label: `Reset zoom to 100% (current ${model.settings.zoomPercent}%)`,
+          shortcut: 'Ctrl + 0',
           action: () => model.setZoom(100)
         },
         { kind: 'separator', id: 'zoom-separator' },
@@ -191,6 +195,24 @@
 {#snippet icon_advanced()}<MenuIcon name="tools" />{/snippet}
 
 <MenuBar {menus} compact />
+{#if confirmImport}<ConfirmDialog
+    open
+    destructive
+    title="Import settings?"
+    message="Importing settings will replace your current settings. Choose a settings file to continue."
+    confirmLabel="Choose settings file"
+    oncancel={() => { confirmImport = false; }}
+    onconfirm={() => { confirmImport = false; if (!model.running) void model.importSettings(); }}
+  />{/if}
+{#if confirmReset}<ConfirmDialog
+    open
+    destructive
+    title="Reset all settings?"
+    message="Reset all settings to their defaults? Your current settings will be lost."
+    confirmLabel="Reset settings"
+    oncancel={() => { confirmReset = false; }}
+    onconfirm={() => { confirmReset = false; if (!model.running) void model.resetSettings(); }}
+  />{/if}
 {#if openDialog === 'about'}<AboutDialog
     info={model.info}
     onclose={() => {

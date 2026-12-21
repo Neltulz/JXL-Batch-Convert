@@ -75,6 +75,13 @@ pub enum JobResult<R, E> {
     Panicked,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JobPhase {
+    Staging,
+    Publishing,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchEvent {
     Preparing { completed: usize, total: usize },
@@ -86,6 +93,13 @@ pub enum BatchEvent {
         total: usize,
     },
     JobStarted {
+        index: usize,
+    },
+    JobPhaseStarted {
+        index: usize,
+        phase: JobPhase,
+    },
+    JobPhaseEnded {
         index: usize,
     },
     JobFinished {

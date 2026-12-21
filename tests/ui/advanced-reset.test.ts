@@ -16,6 +16,8 @@ it('shows individual reset controls for changed advanced settings and restores e
     assumeUntaggedSrgb: false,
     forceVardct: true,
     jpegFallback: false,
+    compareNearLossless: false,
+    compareJpegTranscode: false,
     progressive: true,
     groupOrder: 'center' as const,
     fasterDecoding: 3,

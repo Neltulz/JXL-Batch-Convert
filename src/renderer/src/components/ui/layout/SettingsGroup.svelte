@@ -4,6 +4,7 @@
   import NoLagTooltipTrigger from '../overlays/NoLagTooltipTrigger.svelte';
   import type { TooltipContent } from '../overlays/no-lag-tooltip';
   import ResetIcon from '../controls/ResetIcon.svelte';
+  import ConfirmDialog from '../overlays/ConfirmDialog.svelte';
   let {
     title,
     help,
@@ -18,16 +19,21 @@
     children: Snippet;
   } = $props();
   const headingId = $props.id();
+  let confirmReset = $state(false);
 </script>
 
 <section class="settings-group" aria-labelledby={headingId}>
   <div class="group-heading">
     <h3 id={headingId}>{title}</h3>
     {#if help}<NoLagTooltipTrigger label={`About ${title.toLowerCase()}`} text={help} />{/if}
-    <ResetIcon label={`${title} group`} disabled={resetDisabled} {onreset} />
+    <span class="group-reset"><ResetIcon label={`${title} group`} disabled={resetDisabled} onreset={onreset ? () => { confirmReset = true; } : undefined} /></span>
   </div>
   <ResponsiveFieldGroup><div class="settings-rows">{@render children()}</div></ResponsiveFieldGroup>
 </section>
+{#if confirmReset}<ConfirmDialog open destructive title="Reset group settings?"
+  message={`Reset ${title} settings to their defaults? Current values in this group will be lost.`}
+  confirmLabel="Reset settings" oncancel={() => { confirmReset = false; }}
+  onconfirm={() => { confirmReset = false; if (!resetDisabled) onreset?.(); }} />{/if}
 
 <style>
   .settings-group {
@@ -50,4 +56,5 @@
     gap: 1px;
     min-width: 0;
   }
+  .group-reset :global(.reset-icon) { color: var(--danger); }
 </style>

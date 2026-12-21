@@ -1867,7 +1867,7 @@ dependencies = [
 
 [[package]]
 name = "jxl-batch-convert"
-version = "0.2.34"
+version = "0.2.46"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -1880,6 +1880,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "tempfile",
  "tiff",
  "tokio",
  "uuid",

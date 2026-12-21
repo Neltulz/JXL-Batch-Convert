@@ -14,13 +14,13 @@ const pages = [
   ['Output folder', { outputMode: 'subfolder', outputDir: '', subfolder: '_JXLBC_Output' }],
   [
     'Original handling',
-    { originalAction: 'keep', originalSubfolder: '_JXLBC_Originals', keepOriginalIfNotSmaller: true }
+    { originalAction: 'move', originalSubfolder: '_JXLBC_Originals', keepOriginalIfNotSmaller: true }
   ],
   [
     'Protected originals',
     {
       protectOriginals: true,
-      protectedOriginalAction: 'keep',
+      protectedOriginalAction: 'move',
       archivePreset: 'ultra',
       archiveThreads: 2,
       archiveThumbnail: true

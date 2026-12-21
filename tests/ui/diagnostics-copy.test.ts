@@ -2,10 +2,13 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { flushSync, tick } from 'svelte';
 import ConversionLog from '../../src/renderer/src/components/ConversionLog.svelte';
 import { AppController } from '../../src/renderer/src/lib/controller.svelte';
-import { cleanup, render } from './helpers';
+import { cleanup, clickDialogButton, render } from './helpers';
+import { get } from 'svelte/store';
+import { toasts } from '../../src/renderer/src/lib/toasts';
 
 afterEach(async () => {
   await cleanup();
+  toasts.clear();
   Reflect.deleteProperty(window, 'desktop');
 });
 
@@ -31,7 +34,7 @@ it('copies a short log or verbose report only after the corresponding user actio
     issuesOnly: true,
     entries: [{ level: 'error', message: 'Batch: checkpoint failed' }]
   });
-  expect(root.querySelector('[role="status"]')?.textContent).toContain('Short log copied');
+  expect(get(toasts).visible.some((toast) => toast.message === 'Short log copied.')).toBe(true);
   flushSync(() => button('Copy diagnostics').click());
   await Promise.resolve();
   await tick();
@@ -61,7 +64,7 @@ it('reports clipboard failures', async () => {
   flushSync(() => button.click());
   await Promise.resolve();
   await tick();
-  expect(root.querySelector('[role="status"]')?.textContent).toContain('Clipboard unavailable');
+  expect(get(toasts).visible.some((toast) => toast.message.includes('Clipboard unavailable') && toast.tone === 'error')).toBe(true);
 });
 
 it('clears result rows from the log without erasing conversion state', () => {
@@ -71,11 +74,17 @@ it('clears result rows from the log without erasing conversion state', () => {
     one: { name: 'image.png', status: 'success', inputBytes: 100, outputBytes: 20 }
   };
   const root = render(ConversionLog, { model });
+  flushSync(() => root.querySelector<HTMLButtonElement>('[aria-label="Expand Successfully converted"]')!.click());
   expect(root.textContent).toContain('image.png');
   const clear = [...root.querySelectorAll('button')].find(
     (button) => button.textContent?.trim() === 'Clear log'
   )!;
   flushSync(() => clear.click());
+  clickDialogButton(root, 'Cancel');
+  expect(model.logs).toHaveLength(1);
+  expect(root.textContent).toContain('image.png');
+  flushSync(() => clear.click());
+  clickDialogButton(root, 'Clear log');
   expect(root.textContent).not.toContain('image.png');
   expect(model.results.one.name).toBe('image.png');
   flushSync(() => {
@@ -84,6 +93,7 @@ it('clears result rows from the log without erasing conversion state', () => {
       two: { name: 'new.png', status: 'success', inputBytes: 20, outputBytes: 10 }
     };
   });
+  flushSync(() => root.querySelector<HTMLButtonElement>('[aria-label="Expand Successfully converted"]')!.click());
   expect(root.textContent).toContain('new.png');
   expect(root.textContent).not.toContain('image.png');
 });

@@ -10,6 +10,22 @@ const file = (id: string) => ({ id, name: `${id}.png`, path: `C:\\${id}.png`, di
 const event = (value: Record<string, unknown>, sessionSequence: number) => ({ ...value, batchId: 1, sessionSequence }) as SequencedConversionEvent;
 afterEach(() => { sessionStorage.clear(); Reflect.deleteProperty(window, 'desktop'); vi.restoreAllMocks(); });
 
+it('restores the conversion phase before the first job finishes', async () => {
+  Object.defineProperty(window, 'desktop', { configurable: true, value: {
+    subscribeConversion: async () => () => {},
+    restoreRendererSession: async () => ({ batchId: 1, batchFileIds: [one], sequence: 2, running: true, paused: false, cancelling: false, interrupted: false,
+      files: [file(one)], events: [event({ type: 'started', total: 1 }, 1), event({ type: 'job-started', fileId: one, name: 'one.png', sourcePath: 'C:\\one.png', phase: 'staging', startedAtMs: 123456 }, 2)] })
+  } });
+  const model = new AppController();
+  const ready = vi.fn();
+  const stop = restoreRendererSession(model, async () => { model.ready = true; }, { sequence: 0 }, ready, vi.fn());
+  await vi.waitFor(() => expect(ready).toHaveBeenCalledOnce());
+  expect(model.staging).toBe(true);
+  expect(model.activeJobs[0]?.phase).toBe('staging');
+  expect(model.activeJobs[0]?.startedAtMs).toBe(123456);
+  stop();
+});
+
 it('subscribes before snapshot, replays buffered events once, and blocks unverified rows', async () => {
   saveSessionQueue([one, two], two);
   let receive!: (event: SequencedConversionEvent) => void;
@@ -103,4 +119,24 @@ it('allows retrying files without a terminal event after an interrupted batch', 
   expect(model.error).toContain('retry');
   model.removeFile(two);
   expect(model.restoredReviewIds).toEqual([]);
+});
+
+it('handles an unsequenced move notice without losing the batch event cursor', async () => {
+  saveSessionQueue([one], one);
+  let receive!: (value: SequencedConversionEvent) => void;
+  Object.defineProperty(window, 'desktop', { configurable: true, value: {
+    subscribeConversion: async (handler: typeof receive) => { receive = handler; return () => {}; },
+    restoreRendererSession: async () => ({ batchId: 1, batchFileIds: [one], sequence: 3,
+      running: false, paused: false, cancelling: false, interrupted: false, files: [file(one)], events: [] })
+  } });
+  const model = new AppController();
+  const cursor = { sequence: 0, restored: false };
+  const ready = vi.fn();
+  const stop = restoreRendererSession(model, async () => { model.ready = true; }, cursor, ready, vi.fn());
+  await vi.waitFor(() => expect(ready).toHaveBeenCalled());
+  receive({ type: 'original-moved', fileId: one, oldPath: `C:\\${one}.png`, newPath: `C:\\Originals\\${one}.png` } as SequencedConversionEvent);
+  receive(event({ type: 'progress', completed: 1, total: 2 }, 4));
+  await vi.waitFor(() => expect(cursor.sequence).toBe(4));
+  expect(model.files[0].path).toBe(`C:\\Originals\\${one}.png`);
+  stop();
 });

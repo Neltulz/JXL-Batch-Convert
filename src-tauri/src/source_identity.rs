@@ -32,6 +32,17 @@ pub fn same_verified_output(a: &SourceIdentity, b: &SourceIdentity) -> bool {
         && a.sha256 == b.sha256
 }
 
+/// A changed Windows bookkeeping timestamp can be rechecked by a new move
+/// attempt. A changed file ID, content, size or mtime is never transient.
+pub(crate) fn identity_mismatch(expected: &SourceIdentity, actual: &SourceIdentity, label: &'static str) -> io::Error {
+    let kind = if expected != actual && same_verified_output(expected, actual) {
+        io::ErrorKind::WouldBlock
+    } else {
+        io::ErrorKind::InvalidData
+    };
+    io::Error::new(kind, label)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Attributes {
     device: u64,
@@ -57,13 +68,18 @@ fn uncertain(message: &str) -> io::Error {
 
 #[cfg(windows)]
 fn attributes(file: &File) -> io::Result<Attributes> {
+    windows_attributes(file, false)
+}
+
+#[cfg(windows)]
+fn windows_attributes(file: &File, catalog_only: bool) -> io::Result<Attributes> {
     use std::{
         mem::{size_of, zeroed},
         os::windows::io::AsRawHandle,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
         FILE_BASIC_INFO,
     };
     let handle = file.as_raw_handle() as _;
@@ -84,8 +100,13 @@ fn attributes(file: &File) -> io::Result<Attributes> {
     {
         return Err(io::Error::last_os_error());
     }
-    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        return Err(uncertain("Source is not a regular non-reparse file"));
+    if catalog_only {
+        crate::windows_cloud::validate_catalog_file(file, info.dwFileAttributes)?;
+    } else {
+        crate::windows_cloud::validate(file, info.dwFileAttributes)?;
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(uncertain("Source is not a regular file"));
     }
     let inode = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     if inode == 0 {
@@ -217,7 +238,7 @@ fn actual_handle_path(handle: &File) -> io::Result<PathBuf> {
 #[cfg(windows)]
 pub(crate) fn catalog_identity_key(path: &Path) -> io::Result<(String, String)> {
     use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
     let absolute = std::path::absolute(path)?;
     if absolute.to_str().is_none() {
         return Err(uncertain("Catalog path is not Unicode"));
@@ -229,17 +250,73 @@ pub(crate) fn catalog_identity_key(path: &Path) -> io::Result<(String, String)> 
     }
     let file = OpenOptions::new()
         .read(true)
+        // Alias discovery needs only the file ID and attributes. Requesting
+        // data-read access here lets an unrelated catalog file's sharing mode
+        // block every completed original from moving.
+        .access_mode(FILE_READ_ATTRIBUTES)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&absolute)?;
     let final_path = actual_handle_path(&file)?;
     if final_path.to_str().is_none() || normalize(&final_path) != normalize(&absolute) {
         return Err(uncertain("Catalog handle path changed"));
     }
-    let info = attributes(&file)?;
+    let info = windows_attributes(&file, true)?;
     if info.device == 0 || info.inode == 0 {
         return Err(uncertain("Catalog file identity unavailable"));
     }
     Ok((info.device.to_string(), info.inode.to_string()))
+}
+
+/// Only initial batch preparation may request data for an authorized input.
+/// Never hydrate during ordinary capture, recovery, or original-file actions.
+#[cfg(windows)]
+pub(crate) fn prepare_authorized_input(
+    path: &Path,
+    cancel: &AtomicBool,
+    minimum_mib: u64,
+    timeout: Duration,
+) -> io::Result<()> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ,
+    };
+    cancelled(cancel)?;
+    let parent = path.parent().ok_or_else(|| uncertain("Missing source parent"))?;
+    let _directory = crate::output_commit::journal_io::LockedDirectory::open(parent)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() {
+        return Err(uncertain("Source is not a regular file"));
+    }
+    if crate::windows_cloud::needs_data(metadata.file_attributes()) {
+        if !crate::input_validation::is_supported(path)
+            || path.file_name().and_then(|name| name.to_str()).is_none_or(|name| name.contains(':'))
+        {
+            return Err(uncertain("Invalid cloud image path"));
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OVERLAPPED)
+            .open(path)?;
+        let resolved = actual_handle_path(&file)?;
+        if resolved.to_str().is_none() || path.to_str().is_none() || normalize(&resolved) != normalize(path) {
+            return Err(uncertain("Cloud input path changed"));
+        }
+        let before = windows_attributes(&file, true)?;
+        cancelled(cancel)?;
+        let file = crate::windows_cloud::hydrate(
+            file, cancel, parent, before.device, before.size, minimum_mib, timeout,
+        )?;
+        let after = attributes(&file)?;
+        if (before.device, before.inode, before.size, before.modified)
+            != (after.device, after.inode, after.size, after.modified)
+        {
+            return Err(uncertain("Cloud input changed during download"));
+        }
+    }
+    // The provider can update ChangeTime. Bind the first fingerprint only
+    // after hydration has completed and initial sync metadata has settled.
+    crate::windows_cloud::settle_new_input(path, cancel)
 }
 
 pub struct SourceSnapshot {
@@ -259,16 +336,47 @@ pub(crate) struct ReadPin {
 }
 #[cfg(windows)]
 impl ReadPin {
+    /// The saved identity is only an expectation. Lock every path component
+    /// before reading a byte, then compare the fingerprint of the pinned file.
+    #[cfg(feature = "experimental-batch")]
+    pub(crate) fn open_expected(
+        path: &Path,
+        expected: &SourceIdentity,
+        cancel: &AtomicBool,
+    ) -> io::Result<Self> {
+        let pin = Self::capture_current(path, cancel)?;
+        if pin.identity != *expected {
+            return Err(identity_mismatch(expected, &pin.identity, "Pinned input changed"));
+        }
+        Ok(pin)
+    }
+
+    #[cfg(feature = "experimental-batch")]
+    pub(crate) fn capture_current(path: &Path, cancel: &AtomicBool) -> io::Result<Self> {
+        let parent = path.parent().ok_or_else(|| uncertain("Input has no parent"))?;
+        let directory = crate::output_commit::journal_io::LockedDirectory::open(parent)?;
+        let file = directory.read_locked(path)?;
+        let identity = fingerprint(&file, cancel)?;
+        Ok(Self { _directory: directory, file, identity })
+    }
+
+    #[cfg(feature = "experimental-batch")]
+    pub(crate) fn identity(&self) -> &SourceIdentity {
+        &self.identity
+    }
+
     pub fn assert_unchanged(&self, cancel: &AtomicBool) -> io::Result<()> {
-        if fingerprint(&self.file, cancel)? != self.identity {
-            return Err(uncertain("Pinned input changed"));
+        let current = fingerprint(&self.file, cancel)?;
+        if current != self.identity {
+            return Err(identity_mismatch(&self.identity, &current, "Pinned input changed"));
         }
         Ok(())
     }
 
 }
 impl SourceSnapshot {
-    /// For app-owned output stages only; never authorize actions on originals.
+    /// Check an app-owned stage or published output; never use this to identify
+    /// an original or as authority to alter one.
     pub(crate) fn assert_output_unchanged(&self, cancel: &AtomicBool) -> io::Result<()> {
         if !same_verified_output(&fingerprint(&self.handle, cancel)?, &self.identity) {
             return Err(uncertain("Staged output changed during conversion"));
@@ -281,16 +389,28 @@ impl SourceSnapshot {
     }
     #[cfg(windows)]
     pub(crate) fn pin_read_only(&self, cancel: &AtomicBool) -> io::Result<ReadPin> {
+        self.pin_read_only_inner(cancel, false)
+    }
+    /// A published JXL remains the same verified output when a sync client
+    /// changes only its filesystem ChangeTime. Content, path and file ID must
+    /// still match the receipt, and the pin continues to exclude writers.
+    #[cfg(windows)]
+    pub(crate) fn pin_verified_output(&self, cancel: &AtomicBool) -> io::Result<ReadPin> {
+        self.pin_read_only_inner(cancel, true)
+    }
+    #[cfg(windows)]
+    fn pin_read_only_inner(&self, cancel: &AtomicBool, output: bool) -> io::Result<ReadPin> {
         let parent = self
             .path
             .parent()
             .ok_or_else(|| uncertain("Input has no parent"))?;
         let directory = crate::output_commit::journal_io::LockedDirectory::open(parent)?;
         let file = directory.read_locked(&self.path)?;
-        if fingerprint(&file, cancel)? != self.identity {
-            return Err(uncertain("Input changed before it could be pinned"));
+        let current = fingerprint(&file, cancel)?;
+        if !(current == self.identity || (output && same_verified_output(&current, &self.identity))) {
+            return Err(identity_mismatch(&self.identity, &current, "Input changed before it could be pinned"));
         }
-        self.assert_unchanged(cancel)?;
+        if output { self.assert_output_unchanged(cancel)?; } else { self.assert_unchanged(cancel)?; }
         Ok(ReadPin {
             _directory: directory,
             file,
@@ -365,14 +485,15 @@ impl SourceSnapshot {
         })
     }
     pub fn assert_unchanged(&self, cancel: &AtomicBool) -> io::Result<()> {
-        if fingerprint(&self.handle, cancel)? != self.identity {
-            return Err(uncertain(
+        let held = fingerprint(&self.handle, cancel)?;
+        if held != self.identity {
+            return Err(identity_mismatch(&self.identity, &held,
                 "Source changed during conversion; original left untouched",
             ));
         }
         let current = Self::capture(&self.path, cancel)?;
         if current.identity != self.identity {
-            return Err(uncertain(
+            return Err(identity_mismatch(&self.identity, &current.identity,
                 "Source was replaced during conversion; original left untouched",
             ));
         }
@@ -384,6 +505,19 @@ impl SourceSnapshot {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+    #[cfg(windows)]
+    #[test]
+    fn alias_identity_does_not_require_reading_a_locked_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = temporary();
+        let path = root.join("locked.png");
+        fs::write(&path, b"other catalog file").unwrap();
+        let expected = catalog_identity_key(&path).unwrap();
+        let locked = OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert_eq!(catalog_identity_key(&path).unwrap(), expected);
+        drop(locked);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[cfg(windows)]
     #[test]
     fn output_check_allows_metadata_only_changes_but_not_content_changes() {
@@ -402,9 +536,14 @@ mod tests {
         )).unwrap();
         drop(file);
         assert!(snapshot.assert_output_unchanged(&cancel).is_ok());
-        assert!(snapshot.assert_unchanged(&cancel).is_err());
+        assert_eq!(snapshot.assert_unchanged(&cancel).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(snapshot.pin_read_only(&cancel).err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        let output_pin = snapshot.pin_verified_output(&cancel).unwrap();
+        drop(output_pin);
         fs::write(&path, b"modified output").unwrap();
+        assert_eq!(snapshot.assert_unchanged(&cancel).unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert!(snapshot.assert_output_unchanged(&cancel).is_err());
+        assert!(snapshot.pin_verified_output(&cancel).is_err());
         drop(snapshot);
         fs::remove_dir_all(root).unwrap();
     }

@@ -6,8 +6,9 @@
   let {
     info,
     onerror,
+    onclose,
     children
-  }: { info: AppInfo; onerror: (message: string) => void; children: Snippet } = $props();
+  }: { info: AppInfo; onerror: (message: string) => void; onclose?: () => void; children: Snippet } = $props();
   let maximized = $state(false);
   async function control(action: () => Promise<unknown>): Promise<void> {
     try {
@@ -68,7 +69,7 @@
       class="close"
       aria-label="Close"
       use:noLagTooltip={'Close'}
-      onclick={() => control(() => window.desktop.close())}
+      onclick={() => onclose ? onclose() : control(() => window.desktop.close())}
     >
       <svg viewBox="0 0 12 12" aria-hidden="true"><path d="m1.5 1.5 9 9m0-9-9 9" /></svg>
     </button>

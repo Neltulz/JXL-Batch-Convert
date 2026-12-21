@@ -12,7 +12,6 @@
   import OriginalSettings from './OriginalSettings.svelte';
   import SettingsTabs from './ui/layout/SettingsTabs.svelte';
   import ConfirmDialog from './ui/overlays/ConfirmDialog.svelte';
-  import OriginalReview from './OriginalReview.svelte';
   import AutoSizeTextarea from './ui/controls/AutoSizeTextarea.svelte';
   import ResetIcon from './ui/controls/ResetIcon.svelte';
   import { noLagTooltip } from './ui/overlays/no-lag-tooltip';
@@ -74,12 +73,14 @@
         <div class="output-actions">
           <Button
             size="sm"
+            variant="danger"
             disabled={model.running || !model.ready || pageIsDefault}
             onclick={() => (pendingReset = activeTab as OutputPage)}
           >
             Reset this page's settings
           </Button>
         </div>
+        <div class="settings-page-scroll">
         <fieldset disabled={model.running || !model.ready}>
           {#if activeTab === 'output-filenames'}
             <div class="filename-groups">
@@ -366,14 +367,15 @@
             />
           {/if}
         </fieldset>
+        </div>
       </div>
     </div>
   </div>
-  <OriginalReview {model} />
 </div>
 {#if pendingReset}
   <ConfirmDialog
     open
+    destructive
     title="Reset page settings?"
     message={`Reset ${tabs.find((tab) => tab.id === pendingReset)?.label ?? 'this page'} settings to their defaults? Other pages will not change.`}
     confirmLabel="Reset settings"
@@ -402,29 +404,50 @@
   }
   .output-settings {
     min-width: 0;
+    min-height: 0;
+    height: 100%;
   }
   .output-actions {
     display: flex;
+    flex: none;
     justify-content: flex-end;
-    margin-bottom: var(--section-space);
+    padding: var(--section-space) var(--section-space) 16px 0;
   }
   .output-layout-container {
     container-type: inline-size;
     min-width: 0;
+    height: 100%;
   }
   .output-layout {
     display: grid;
+    height: 100%;
+    min-height: 0;
     grid-template-columns: minmax(130px, 180px) minmax(0, 1fr);
-    align-items: start;
+    grid-template-rows: minmax(0, 1fr);
+    align-items: stretch;
     gap: var(--section-space);
+    padding: 0 0 0 var(--section-space);
   }
-  [role='tabpanel'] {
+  [role='tabpanel']:not([hidden]) {
+    display: flex;
+    flex-direction: column;
     min-width: 0;
+    min-height: 0;
+  }
+  .settings-page-scroll {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    overflow: auto;
+    scrollbar-gutter: stable both-edges;
+    padding-inline-end: var(--section-space);
+    padding-block-end: var(--section-space);
   }
   @container (max-width: 800px) {
     .output-layout {
       grid-template-columns: minmax(0, 1fr);
-      gap: var(--row-space);
+      grid-template-rows: auto minmax(0, 1fr);
+      row-gap: 0;
     }
   }
   fieldset:not(.output-group) {

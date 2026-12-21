@@ -207,6 +207,7 @@ pub fn inspect_photo(path: &Path, approved_srgb: &Path) -> io::Result<PhotoEvide
     let mut ancillary_metadata = false;
     let mut jfif = false;
     let mut adobe_ycbcr = false;
+    let mut unmarked_ycbcr = false;
     let mut cleaned = vec![0xff, 0xd8];
     let mut pos = 2usize;
     loop {
@@ -234,6 +235,17 @@ pub fn inspect_photo(path: &Path, approved_srgb: &Path) -> io::Result<PhotoEvide
             .ok_or_else(invalid)?;
         let data = &bytes[pos + 2..end];
         match marker {
+            0xc0 | 0xc2 => {
+                // In the absence of JFIF, Adobe or EXIF, accept only the
+                // conventional 1/2/3 YCbCr identifiers and matching chroma
+                // sampling. RGB component identifiers are not interchangeable.
+                unmarked_ycbcr = data.len() == 15
+                    && [data[6], data[9], data[12]] == [1, 2, 3]
+                    && data[10] == data[13]
+                    && (data[7] >> 4) >= (data[10] >> 4)
+                    && (data[7] & 15) >= (data[10] & 15);
+                cleaned.extend_from_slice(&bytes[start..end]);
+            }
             0xe1 => {
                 if data.starts_with(b"Exif\0\0") {
                     if exif.is_some() { return Err(invalid()); }
@@ -258,9 +270,15 @@ pub fn inspect_photo(path: &Path, approved_srgb: &Path) -> io::Result<PhotoEvide
         }
         pos = end;
     }
-    if !jfif && (adobe_ycbcr || exif.is_some()) {
-        // The strict frame parser expects a JFIF marker. Synthesize it only in
-        // the inspection buffer for an Adobe YCbCr image; the source is never changed.
+    if !jfif {
+        if !adobe_ycbcr && exif.is_none() && !unmarked_ycbcr {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Untagged JPEG color layout is ambiguous"));
+        }
+        // Some untagged JPEGs have conventional YCbCr component IDs but no
+        // APP0 marker. Supply one only to the inspection buffer; the strict
+        // frame parser still rejects ambiguous layouts and unexpected markers.
+        // Untagged color remains an assumption and does not authorize source
+        // actions. The source itself is never modified.
         cleaned.splice(2..2, [0xff,0xe0,0x00,0x10,b'J',b'F',b'I',b'F',0,1,1,0,0,1,0,1,0,0]);
     }
     let mut frame = crate::jpeg_inspection::inspect_lossy_bytes(&cleaned)?;
@@ -280,6 +298,7 @@ pub fn verify_jxl_profile(
     output: &Path,
     magick: &Path,
     expected: &RgbProfile,
+    pixels: u64,
     cancel: &AtomicBool,
     timeout: Duration,
 ) -> io::Result<()> {
@@ -287,6 +306,11 @@ pub fn verify_jxl_profile(
         .to_str()
         .filter(|s| !s.contains(['[', ']', '%', '\r', '\n']))
         .ok_or_else(invalid)?;
+    // ImageMagick must decode the image to export its ICC profile. Scale both
+    // caches with the image rather than rejecting valid larger images at the
+    // old fixed limits. Their combined ceiling stays within the caller's
+    // dimension-based JPEG memory reservation.
+    let (memory, map) = profile_cache_limits(pixels)?;
     let data = crate::process_runner::run_tool_binary(
         magick,
         &[
@@ -295,10 +319,10 @@ pub fn verify_jxl_profile(
             "1".into(),
             "-limit".into(),
             "memory".into(),
-            "128MiB".into(),
+            memory.to_string().into(),
             "-limit".into(),
             "map".into(),
-            "256MiB".into(),
+            map.to_string().into(),
             "-limit".into(),
             "disk".into(),
             "0".into(),
@@ -314,6 +338,14 @@ pub fn verify_jxl_profile(
         return Err(invalid());
     }
     Ok(())
+}
+
+fn profile_cache_limits(pixels: u64) -> io::Result<(u64, u64)> {
+    if pixels == 0 || pixels > 64 * 1024 * 1024 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid JPEG pixel count"));
+    }
+    let pixel_cache = pixels.checked_mul(32).ok_or_else(invalid)?;
+    Ok((128 * 1024 * 1024 + pixel_cache, 256 * 1024 * 1024 + pixel_cache))
 }
 
 #[cfg(test)]
@@ -375,6 +407,42 @@ mod tests {
         let block = vec![0u8; 60000];
         let parts: Vec<_> = (1..=71).map(|i| (i, 71, block.as_slice())).collect();
         assert!(assemble_bytes(&jpeg(&parts)).is_err());
+    }
+    #[test]
+    fn profile_cache_limits_scale_within_jpeg_memory_reservation() {
+        for pixels in [1, 4096 * 4096, 64 * 1024 * 1024] {
+            let (memory, map) = profile_cache_limits(pixels).unwrap();
+            assert!(memory >= pixels * 32);
+            assert!(memory + map <= (768 * 1024 * 1024u64).max(pixels * 64 + 384 * 1024 * 1024));
+        }
+        assert!(profile_cache_limits(0).is_err());
+        assert!(profile_cache_limits(64 * 1024 * 1024 + 1).is_err());
+    }
+    #[test]
+    fn accepts_conventional_unmarked_jpeg_but_rejects_ambiguous_components() {
+        let root = std::env::temp_dir().join(format!("jpeg-no-jfif-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("input.jpg");
+        let mut bytes = vec![0xff, 0xd8];
+        let segment = |out: &mut Vec<u8>, marker: u8, data: &[u8]| {
+            out.extend([0xff, marker]);
+            out.extend(((data.len() + 2) as u16).to_be_bytes());
+            out.extend(data);
+        };
+        segment(&mut bytes, 0xdb, &[0; 65]);
+        segment(&mut bytes, 0xc4, &[0; 17]);
+        segment(&mut bytes, 0xc0, &[8, 0, 2, 0, 3, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0]);
+        segment(&mut bytes, 0xda, &[3, 1, 0, 2, 0, 3, 0, 0, 63, 0]);
+        bytes.extend([0x31, 0xff, 0xd9]);
+        std::fs::write(&path, &bytes).unwrap();
+        let evidence = inspect_photo(&path, &root.join("unused.icc")).unwrap();
+        assert_eq!((evidence.frame.width, evidence.frame.height), (3, 2));
+        assert!(evidence.icc.is_none());
+        let sof = bytes.windows(2).position(|v| v == [0xff, 0xc0]).unwrap();
+        bytes[sof + 10] = b'R';
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(inspect_photo(&path, &root.join("unused.icc")).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[cfg(windows)]
     #[test]
@@ -439,10 +507,10 @@ mod tests {
             timeout,
         )
         .unwrap();
-        verify_jxl_profile(&output, &magick, &expected, &cancel, timeout).unwrap();
+        verify_jxl_profile(&output, &magick, &expected, 13 * 7, &cancel, timeout).unwrap();
         let mut wrong = expected.clone();
         wrong.0[100] ^= 1;
-        assert!(verify_jxl_profile(&output, &magick, &wrong, &cancel, timeout).is_err());
+        assert!(verify_jxl_profile(&output, &magick, &wrong, 13 * 7, &cancel, timeout).is_err());
         assert_eq!(fs::read(&source).unwrap(), before);
         fs::remove_dir_all(root).unwrap();
     }

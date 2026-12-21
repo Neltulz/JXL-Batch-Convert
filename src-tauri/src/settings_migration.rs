@@ -81,6 +81,8 @@ pub(crate) fn migrate_electron_settings(value: Value) -> Result<Settings, String
     // Electron's settings schema fills these legacy omissions differently from
     // the defaults for a newly created batch. Keep originals if no action was saved.
     defaults.insert("originalAction".into(), Value::String("keep".into()));
+    defaults.insert("compareNearLossless".into(), Value::Bool(false));
+    defaults.insert("compareJpegTranscode".into(), Value::Bool(false));
     defaults.insert(
         "protectedOriginalAction".into(),
         Value::String("move".into()),
