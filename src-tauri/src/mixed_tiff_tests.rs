@@ -166,7 +166,7 @@ fn mixed_tiff_continues_after_unsupported_image_and_preserves_originals() {
     assert_ne!(output, occupied);
     let name = output.file_name().unwrap().to_string_lossy();
     assert!(name.contains("[ICC]"));
-    assert!(!name.contains("sRGB-assumed"));
+    assert!(!name.contains("sRGB-asm"));
     assert_eq!(fs::read(occupied).unwrap(), b"existing output");
     assert!(sixteen.is_file());
     assert!(sixteen
@@ -178,7 +178,7 @@ fn mixed_tiff_continues_after_unsupported_image_and_preserves_originals() {
         .file_name()
         .unwrap()
         .to_string_lossy()
-        .contains("sRGB-assumed"));
+        .contains("sRGB-asm"));
     assert_eq!(
         fs::metadata(&good).unwrap().modified().unwrap(),
         fs::metadata(output).unwrap().modified().unwrap()

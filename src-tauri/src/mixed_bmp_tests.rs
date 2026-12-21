@@ -226,7 +226,7 @@ fn mixed_bmp_continues_after_unsupported_image_and_preserves_originals() {
         .file_name()
         .unwrap()
         .to_string_lossy()
-        .contains("out-8bit"));
+        .contains("8b"));
     assert_ne!(output, occupied);
     assert_eq!(fs::read(occupied).unwrap(), b"existing output");
     assert!(sixteen.is_file());
@@ -234,7 +234,7 @@ fn mixed_bmp_continues_after_unsupported_image_and_preserves_originals() {
         .file_name()
         .unwrap()
         .to_string_lossy()
-        .contains("sRGB-assumed"));
+        .contains("sRGB-asm"));
     assert_eq!(
         fs::metadata(&good).unwrap().modified().unwrap(),
         fs::metadata(output).unwrap().modified().unwrap()

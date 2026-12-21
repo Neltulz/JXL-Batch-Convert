@@ -25,6 +25,11 @@ Compatibility is still uneven: some image viewers, editing apps, websites, and o
 - Browse up to 20 previous conversion logs, including their batch summaries.
 - Keep originals, or choose how eligible originals are handled after conversion.
 
+When filename details are enabled, short tags describe the output: for example,
+`[d1-5 e7 VD 8b] [sRGB-asm anim]` means distance 1.5, effort 7, VarDCT,
+8-bit output, assumed sRGB, and animation. The animation label is included only
+when animation is detected; disabling filename details omits these tags.
+
 ## Getting started
 
 1. Add images or folders to **Files to convert**.

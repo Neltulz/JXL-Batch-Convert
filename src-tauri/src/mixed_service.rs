@@ -2782,7 +2782,7 @@ mod tests {
             }
         }
         if source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jxl")) {
-            assert!(!result.file_name().unwrap().to_string_lossy().contains("sRGB-assumed"));
+            assert!(!result.file_name().unwrap().to_string_lossy().contains("sRGB-asm"));
         }
         if comparison_disabled {
             assert!(result.file_name().unwrap().to_string_lossy().contains("d0-1"));

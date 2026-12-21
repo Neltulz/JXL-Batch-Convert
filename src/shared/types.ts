@@ -166,6 +166,8 @@ export interface ImageMetadata {
   channels?: number;
   colorSpace?: string;
   hasIcc?: boolean;
+  frameCount?: number;
+  isAnimated?: boolean;
   hdr?: 'PQ' | 'HLG' | 'scRGB';
   alphaChannel?: 'none' | 'present';
 }

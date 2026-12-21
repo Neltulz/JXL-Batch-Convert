@@ -6,9 +6,9 @@ const MAX_APNG: usize = 64 * 1024 * 1024;
 const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
 
 struct Frame { millis: u64, rgba: Vec<u8> }
-struct Timeline { width: u32, height: u32, plays: u32, frames: Vec<Frame> }
+pub(super) struct Timeline { width: u32, height: u32, plays: u32, frames: Vec<Frame> }
 
-fn timeline(bytes: &[u8]) -> io::Result<Timeline> {
+pub(super) fn timeline(bytes: &[u8]) -> io::Result<Timeline> {
     if bytes.len() > MAX_APNG { return Err(invalid("Animation verification input exceeds limit")); }
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_limits(png::Limits { bytes: MAX_FRAME_BYTES });
@@ -67,7 +67,7 @@ fn timeline(bytes: &[u8]) -> io::Result<Timeline> {
     Ok(Timeline { width, height, plays: control.num_plays, frames })
 }
 
-fn compare(a: &Timeline, b: &Timeline, lossless: bool, keep_invisible: bool) -> io::Result<()> {
+pub(super) fn compare(a: &Timeline, b: &Timeline, lossless: bool, keep_invisible: bool) -> io::Result<()> {
     if (a.width, a.height, a.plays) != (b.width, b.height, b.plays) { return Err(invalid("Animation dimensions or loop count changed")); }
     let (mut i, mut j, mut ar, mut br) = (0, 0, 0, 0);
     while i < a.frames.len() && j < b.frames.len() {

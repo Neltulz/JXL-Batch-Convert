@@ -554,6 +554,7 @@ pub(crate) fn commit_gif(
     cancel: &AtomicBool,
     timestamps: Option<crate::output_times::TimestampPolicy<'_>>,
 ) -> io::Result<GifReceipt> {
+    let animated = converted.animated;
     let evidence = if converted.lossy {
         EncodingEvidence::GifSrgb8Lossy
     } else {
@@ -566,13 +567,13 @@ pub(crate) fn commit_gif(
         cancel,
         None,
         timestamps,
-        Some(evidence),
+        if animated { None } else { Some(evidence) },
     )?;
     Ok(GifReceipt {
         source_bytes: receipt.source_identity.size,
         output_bytes: receipt.output_identity.size,
         destination: receipt.destination.clone(),
-        pending: Some(crate::original_protection_evidence::PendingRaster::new(receipt, matches!(evidence, EncodingEvidence::GifSrgb8Lossless))),
+        pending: if animated { None } else { Some(crate::original_protection_evidence::PendingRaster::new(receipt, matches!(evidence, EncodingEvidence::GifSrgb8Lossless))) },
     })
 }
 /// AVIF publication evidence supports configured protected moves.

@@ -323,6 +323,12 @@ it('rejects unsafe preview sources and does not infer missing source properties'
   expect(tooltip.rows?.find((row) => row.label === 'ICC profile')?.value).toBe('Not reported');
 });
 
+it('shows GIF animation frame counts when reported', () => {
+  const tooltip = fileDetailsTooltip(file, { metadata: { frameCount: 45 } }, false);
+  if (typeof tooltip === 'string') throw new Error('Expected structured details');
+  expect(tooltip.rows?.find((row) => row.label === 'Animation')?.value).toBe('45 frames');
+});
+
 it.each(['pointerleave', 'Escape'])(
   'does not reopen dismissed details after %s while loading',
   async (dismissal) => {

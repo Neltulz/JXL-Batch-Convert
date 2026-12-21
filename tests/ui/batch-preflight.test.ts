@@ -58,7 +58,7 @@ it.each<[string, Partial<Settings>, string]>([
   ['a.gif', { noise: true }, 'photon noise'],
   ['a.jpe', { noise: true, forceVardct: false }, 'pixel re-encoding'],
   ['a.wdp', {}, 'JPEG XR'],
-  ['photo [d1 e7 VarDCT].jxl', { outputMode: 'original', existingAction: 'skip' }, 'cannot replace'],
+  ['photo [d1 e7 VD].jxl', { outputMode: 'original', existingAction: 'skip' }, 'cannot replace'],
   ['a.jxl', { outputMode: 'original', appendNames: false, existingAction: 'overwrite' }, 'cannot replace']
 ])('blocks the whole batch for %s with an actionable reason', async (name, settings, reason) => {
   const { model, startBatch } = batch(['other.png', name], settings);
@@ -315,7 +315,7 @@ it('does not query old publication history before starting', async () => {
 
 it.each([false, true])('blocks duplicate tagged JPEG destinations (forceVarDCT=%s)', async forceVardct => {
   const { model, startBatch } = batch(['photo.jpg', 'photo.jpeg'], { existingAction: 'skip', forceVardct });
-  const expected = forceVardct ? 'photo [d1 e7 VarDCT out-8bit] [sRGB-assumed].jxl' : 'photo [JPEG transcode e7].jxl';
+  const expected = forceVardct ? 'photo [d1 e7 VD 8b] [sRGB-asm].jxl' : 'photo [JPEG transcode e7].jxl';
   expect(model.files.map(file => plannedFilename(file, model.settings))).toEqual([expected, expected]);
   await model.start();
   expect(model.preflight?.issues.filter(issue => issue.reason.includes('Duplicate planned output'))).toHaveLength(2);

@@ -41,6 +41,78 @@ it('shows the reason for a review status in the file information tooltip', () =>
     info.blur();
   } finally { restorePopover(); }
 });
+
+it('labels animated and still GIFs and marks only animated thumbnails', async () => {
+  const getFileDetails = vi.fn(async (id: string) => ({ metadata: { frameCount: id === 'animated' ? 45 : 1 } }));
+  Object.defineProperty(window, 'desktop', { configurable: true, value: {
+    getThumbnail: vi.fn().mockResolvedValue(null), getFileDetails, getPreviewDetails: vi.fn().mockResolvedValue({})
+  } });
+  const model = new AppController();
+  model.files = ['animated', 'still'].map((id) => ({
+    id, name: `${id}.gif`, path: `C:\\in\\${id}.gif`, directory: 'C:\\in', extension: '.gif', size: 100
+  }));
+  const root = render(FileQueue, { model });
+  const cards = root.querySelectorAll('li.file-card');
+  expect(cards[0].textContent).not.toContain('Animated');
+  expect(cards[1].textContent).not.toContain('Still');
+  flushSync(() => visible.slice().forEach((notify) => notify()));
+  await vi.waitFor(() => {
+    flushSync();
+    expect(cards[0].querySelector('.metadata')?.textContent).toContain('Animated');
+    expect(cards[1].querySelector('.metadata')?.textContent).toContain('Still');
+  });
+  expect(cards[0].querySelector('[data-animation-indicator]')).not.toBeNull();
+  expect(cards[1].querySelector('[data-animation-indicator]')).toBeNull();
+  expect(getFileDetails).toHaveBeenCalledTimes(2);
+});
+
+it('does not guess whether a GIF is animated when metadata is unavailable', async () => {
+  const getFileDetails = vi.fn().mockResolvedValue({ metadata: {}, metadataError: 'Unavailable' });
+  Object.defineProperty(window, 'desktop', { configurable: true, value: {
+    getThumbnail: vi.fn().mockResolvedValue(null), getFileDetails
+  } });
+  const model = new AppController();
+  model.files = [{ id: 'unknown', name: 'unknown.gif', path: 'C:\\in\\unknown.gif', directory: 'C:\\in', extension: '.gif', size: 100 }];
+  const root = render(FileQueue, { model });
+  flushSync(() => visible.slice().forEach((notify) => notify()));
+  await vi.waitFor(() => expect(getFileDetails).toHaveBeenCalledTimes(1));
+  const card = root.querySelector('li.file-card')!;
+  expect(card.querySelector('.metadata')?.textContent).not.toContain('Still');
+  expect(card.querySelector('.metadata')?.textContent).not.toContain('Animated');
+  expect(card.querySelector('[data-animation-indicator]')).toBeNull();
+});
+
+it.each(['webp', 'jxl', 'avif', 'png', 'apng'])('marks animated %s files in the queue', async (extension) => {
+  const getFileDetails = vi.fn().mockResolvedValue({ metadata: { isAnimated: true } });
+  Object.defineProperty(window, 'desktop', { configurable: true, value: {
+    getThumbnail: vi.fn().mockResolvedValue(null), getFileDetails, getPreviewDetails: vi.fn().mockResolvedValue({})
+  } });
+  const model = new AppController();
+  model.files = [{ id: 'animated', name: `animated.${extension}`, path: `C:\\in\\animated.${extension}`, directory: 'C:\\in', extension: `.${extension}`, size: 100 }];
+  const root = render(FileQueue, { model });
+  flushSync(() => visible.slice().forEach((notify) => notify()));
+  await vi.waitFor(() => {
+    flushSync();
+    expect(root.querySelector('.metadata')?.textContent).toContain('Animated');
+    expect(root.querySelector('[data-animation-indicator]')).not.toBeNull();
+  });
+});
+
+it.each(['webp', 'jxl', 'avif'])('labels still %s files without an animation icon', async (extension) => {
+  const getFileDetails = vi.fn().mockResolvedValue({ metadata: { isAnimated: false, frameCount: 1 } });
+  Object.defineProperty(window, 'desktop', { configurable: true, value: {
+    getThumbnail: vi.fn().mockResolvedValue(null), getFileDetails, getPreviewDetails: vi.fn().mockResolvedValue({})
+  } });
+  const model = new AppController();
+  model.files = [{ id: 'still', name: `still.${extension}`, path: `C:\\in\\still.${extension}`, directory: 'C:\\in', extension: `.${extension}`, size: 100 }];
+  const root = render(FileQueue, { model });
+  flushSync(() => visible.slice().forEach((notify) => notify()));
+  await vi.waitFor(() => {
+    flushSync();
+    expect(root.querySelector('.metadata')?.textContent).toContain('Still');
+  });
+  expect(root.querySelector('[data-animation-indicator]')).toBeNull();
+});
 it('renders a three-line card with a thumbnail and keeps selection/removal separate', async () => {
   const getThumbnail = vi
     .fn()

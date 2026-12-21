@@ -704,6 +704,7 @@ pub(crate) fn safe_unsupported_message(message: &str) -> Option<&str> {
         | "TGA currently requires assumed sRGB, distance 0–5, effort 1–9, 8-bit or auto depth and one thread"
         | "TGA layout, alpha or metadata needs review"
         | "GIF animation, transparency or metadata needs review"
+        | "GIF layout, timing, transparency or metadata needs review"
         | "GIF currently requires assumed sRGB, distance 0–5, effort 1–9, 8-bit or auto depth and one thread"
         | "HEIC requires explicit sRGB, distance 0–5, effort 1–9, 8-bit or auto depth and one thread"
         | "Recovered files require Rename new, Keep originals, and protected originals set to Keep for review."

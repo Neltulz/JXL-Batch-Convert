@@ -16,6 +16,38 @@ pub(super) fn fixture(indices: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "requires explicitly selected GIF source"]
+fn selected_animated_gif_runs_in_mixed_batch() {
+    use crate::{batch_scheduler::JobResult, checkpointed_batch::Completed, mixed_batch::MixedReceipt, per_file_settings::Choices};
+    let actual = PathBuf::from(std::env::var_os("JXL_TEST_ANIMATED_GIF").unwrap());
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("input.gif");
+    fs::copy(&actual, &source).unwrap();
+    let before = fs::read(&source).unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let ids = vec![id.clone()];
+    let bin = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("bin");
+    let (encoder, decoder, inspector, magick) = (bin.join("cjxl.exe"), bin.join("djxl.exe"), bin.join("jxlinfo.exe"), bin.join("imagemagick/magick.exe"));
+    let mut raw = serde_json::to_value(Settings::defaults("", 4)).unwrap();
+    raw["originalAction"] = json!("keep");
+    raw["protectedOriginalAction"] = json!("keep");
+    let settings = Settings::parse(raw).unwrap();
+    let checkpoint_path = root.path().join("queue.json");
+    let report = run_resolved_observed(
+        |key| if key == id { Ok(source.clone()) } else { Err(io::Error::other("unknown")) },
+        &ids, &settings, &Choices::default(), checkpoint_path.clone(), &root.path().join("journal"), root.path(), &magick,
+        &Tools { encoder: &encoder, decoder: &decoder, inspector: &inspector },
+        &JpegTools { encoder: &encoder, decoder: &decoder },
+        &BatchControl::new(), &AtomicBool::new(false), |_| {},
+    ).unwrap();
+    assert!(matches!(&report.results.items[0], Some(JobResult::Success(Completed::Success(MixedReceipt::Gif(Some(_)))))));
+    let checkpoint = QueueCheckpoint::new(checkpoint_path).read().unwrap().unwrap();
+    assert_eq!(checkpoint.results[&id]["status"], "success");
+    assert_eq!(checkpoint.results[&id]["message"], "Animated GIF converted; original retained.");
+    assert_eq!(fs::read(&source).unwrap(), before);
+}
+
+#[test]
 fn lossless_gif_is_independently_verified_and_preserves_source() {
     let root = std::env::temp_dir().join(format!("jxl-gif-lossless-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&root).unwrap();
@@ -216,7 +248,7 @@ fn mixed_gif_continues_after_unsupported_image_and_preserves_originals() {
         .file_name()
         .unwrap()
         .to_string_lossy()
-        .contains("out-8bit"));
+        .contains("8b"));
     assert_ne!(output, occupied);
     assert_eq!(fs::read(occupied).unwrap(), b"existing output");
     assert!(sixteen.is_file());
@@ -224,7 +256,7 @@ fn mixed_gif_continues_after_unsupported_image_and_preserves_originals() {
         .file_name()
         .unwrap()
         .to_string_lossy()
-        .contains("sRGB-assumed"));
+        .contains("sRGB-asm"));
     assert_eq!(
         fs::metadata(&good).unwrap().modified().unwrap(),
         fs::metadata(output).unwrap().modified().unwrap()

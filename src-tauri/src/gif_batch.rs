@@ -76,6 +76,7 @@ pub async fn execute(
         Ok(false) => (),
     }
     let mut destination = job.destination.clone();
+    let mut animated = false;
     let comparing = comparison.is_some();
     let result = async {
         if control.is_cancelled() || cancel.load(Ordering::Acquire) {
@@ -129,6 +130,7 @@ pub async fn execute(
         );
         let converted = crate::near_comparison::select(comparison, &mut destination, cancel,
             || encode(encoding), || encode(&crate::near_comparison::lossless(encoding)?))?;
+        animated = converted.animated;
 
         drop(_reservation);
         let converted = converted.for_publication(cancel).await?;
@@ -160,7 +162,7 @@ pub async fn execute(
     match result {
         Ok(receipt) => Outcome::Success {
             value: MixedReceipt::Gif(Some(receipt)),
-            record: json!({"name":name,"status":"success","outputPath":destination,"encoding":if encoding.encoder().distance == 0.0 {"pixel-lossless"} else {"lossy-pixels"},"distance":encoding.encoder().distance,"effort":encoding.encoder().effort,"sourceColor":"sRGB (assumed)","message":"Original retained for review"}),
+            record: json!({"name":name,"status":"success","outputPath":destination,"encoding":if encoding.encoder().distance == 0.0 {"pixel-lossless"} else {"lossy-pixels"},"distance":encoding.encoder().distance,"effort":encoding.encoder().effort,"sourceColor":"sRGB (assumed)","message":if animated { "Animated GIF converted; original retained." } else { "Original retained for review" }}),
         },
         Err(error)
             if error.kind() == io::ErrorKind::Interrupted
@@ -175,7 +177,7 @@ pub async fn execute(
                 io::ErrorKind::Unsupported | io::ErrorKind::InvalidData
             ) =>
         {
-            review(job, "GIF animation, transparency or metadata needs review")
+            review(job, "GIF layout, timing, transparency or metadata needs review")
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => review(
             job,

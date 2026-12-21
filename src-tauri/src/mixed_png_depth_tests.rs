@@ -311,7 +311,7 @@ fn untagged_requires_checkpointed_assumption_and_is_labeled() {
             assert!(saved.results[&ids[0]]["outputPath"]
                 .as_str()
                 .unwrap()
-                .contains("[sRGB-assumed]"));
+                .contains("[sRGB-asm]"));
         } else {
             assert!(matches!(
                 report.results.items[0],

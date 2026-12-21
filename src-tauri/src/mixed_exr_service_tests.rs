@@ -102,7 +102,7 @@ fn mixed_rgba16_requires_reviewed_straight_alpha_and_preserves_sources() {
     .unwrap();
     assert!(iff_output.to_string_lossy().contains("LsRGB"));
     assert!(iff_output.to_string_lossy().contains("alpha-straight"));
-    assert!(iff_output.to_string_lossy().contains("out-16bit"));
+    assert!(iff_output.to_string_lossy().contains("16b"));
     let pt = Tools {
         encoder: &encoder,
         decoder: &decoder,

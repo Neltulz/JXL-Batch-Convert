@@ -13,7 +13,9 @@ use std::{
     sync::{atomic::AtomicBool, Arc, OnceLock},
     time::Duration,
 };
-use tauri::{State, WebviewWindow};
+use tauri::{AppHandle, State, WebviewWindow};
+#[cfg(not(debug_assertions))]
+use tauri::Manager;
 use tokio::sync::Semaphore;
 
 const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
@@ -35,6 +37,10 @@ struct ImageMetadata {
     alpha_channel: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     has_icc: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frame_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_animated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hdr: Option<&'static str>,
 }
@@ -58,13 +64,13 @@ fn unavailable(message: &'static str) -> FileDetails {
 }
 
 #[cfg(windows)]
-fn inspect(path: &Path) -> FileDetails {
+fn inspect_with_tools(path: &Path, bin: &Path) -> FileDetails {
     let extension = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !matches!(extension.as_str(), "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "exr" | "iff") {
+    if !matches!(extension.as_str(), "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "apng" | "gif" | "webp" | "jxl" | "avif" | "exr" | "iff") {
         return unavailable("Metadata inspection is not supported for this format yet.");
     }
     let cancel = AtomicBool::new(false);
@@ -91,7 +97,7 @@ fn inspect(path: &Path) -> FileDetails {
                 },
                 Err(_) => unavailable("This JPEG layout is not supported by metadata inspection."),
             },
-            "png" => {
+            "png" | "apng" => {
                 let result = (|| -> Result<ImageMetadata, ()> {
                     let properties = png_metadata::inspect(path, &cancel).map_err(|_| ())?;
                     let file = std::fs::File::open(path).map_err(|_| ())?;
@@ -124,6 +130,8 @@ fn inspect(path: &Path) -> FileDetails {
                         channels: Some(channels),
                         alpha_channel: Some(if alpha { "present" } else { "none" }),
                         has_icc: Some(properties.has_icc),
+                        frame_count: info.animation_control.map(|v| v.num_frames),
+                        is_animated: info.animation_control.map(|v| v.num_frames > 1),
                         hdr: match properties.transfer {
                             Some(16) => Some("PQ"),
                             Some(18) => Some("HLG"),
@@ -140,6 +148,37 @@ fn inspect(path: &Path) -> FileDetails {
                     Err(_) => {
                         unavailable("This PNG layout is not supported by metadata inspection.")
                     }
+                }
+            }
+            "gif" => match crate::gif_metadata::inspect(path) {
+                Ok(info) => FileDetails {
+                    metadata: ImageMetadata {
+                        width: Some(info.width.into()),
+                        height: Some(info.height.into()),
+                        bit_depth: Some(8),
+                        frame_count: Some(info.frames),
+                        is_animated: Some(info.frames > 1),
+                        alpha_channel: Some(if info.alpha { "present" } else { "none" }),
+                        ..Default::default()
+                    },
+                    review_issue: None,
+                    metadata_error: None,
+                },
+                Err(_) => unavailable("This GIF could not be inspected."),
+            },
+            "webp" | "jxl" | "avif" => {
+                let result = if extension == "webp" {
+                    crate::animation_metadata::webp(path)
+                } else {
+                    crate::animation_metadata::with_tool(path, &extension, bin, &cancel)
+                };
+                match result {
+                    Ok(info) => FileDetails {
+                        metadata: ImageMetadata { frame_count: info.frame_count, is_animated: Some(info.animated), ..Default::default() },
+                        review_issue: None,
+                        metadata_error: None,
+                    },
+                    Err(_) => unavailable("Animation details could not be determined."),
                 }
             }
             "exr" => {
@@ -195,13 +234,14 @@ fn inspect(path: &Path) -> FileDetails {
 }
 
 #[cfg(not(windows))]
-fn inspect(_path: &Path) -> FileDetails {
+fn inspect_with_tools(_path: &Path, _bin: &Path) -> FileDetails {
     unavailable("Metadata inspection is unavailable on this platform.")
 }
 
 #[tauri::command]
 pub async fn file_details(
     file_id: String,
+    app: AppHandle,
     window: WebviewWindow,
     catalog: State<'_, DropState>,
 ) -> Result<FileDetails, String> {
@@ -220,11 +260,17 @@ pub async fn file_details(
     let (path, catalog_read) = catalog.begin_catalog_read(&file_id)?;
     #[cfg(not(windows))]
     let path = catalog.resolve_id(&file_id)?;
+    #[cfg(debug_assertions)]
+    let bin = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap_or(Path::new("")).join("bin");
+    #[cfg(not(debug_assertions))]
+    let bin = app.path().resource_dir().map_err(|_| "Application resources are unavailable.")?.join("bin");
+    #[cfg(debug_assertions)]
+    let _ = app;
     let task = tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
         #[cfg(windows)]
         let _catalog_read = catalog_read;
-        inspect(&path)
+        inspect_with_tools(&path, &bin)
     });
     tokio::time::timeout(Duration::from_secs(15), task)
         .await
@@ -235,6 +281,79 @@ pub async fn file_details(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn inspect(path: &Path) -> FileDetails {
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("bin");
+        inspect_with_tools(path, &bin)
+    }
+    #[cfg(windows)]
+    #[test]
+    fn animated_gif_reports_frame_count_without_changing_source() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("animation.gif");
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = gif::Encoder::new(&mut bytes, 2, 1, &[255, 0, 0, 0, 0, 255]).unwrap();
+            for pixels in [vec![0, 1], vec![1, 0]] {
+                let frame = gif::Frame { width: 2, height: 1, delay: 6, buffer: pixels.into(), ..Default::default() };
+                encoder.write_frame(&frame).unwrap();
+            }
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let details = serde_json::to_value(inspect(&path)).unwrap();
+        assert_eq!(details["metadata"]["frameCount"], 2);
+        assert_eq!(details["metadata"]["width"], 2);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let settings = crate::settings::Settings::defaults("", 4);
+        let output = crate::mixed_output_plan::base(&path, &settings, None).unwrap();
+        assert!(output.file_name().unwrap().to_string_lossy().contains("[anim"));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn detects_animation_in_real_png_webp_jxl_and_avif() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("bin");
+        let still = root.path().join("still.png");
+        let other = root.path().join("other.png");
+        let animated = root.path().join("animated.png");
+        for (path, multiple) in [(&still, false), (&other, false), (&animated, true)] {
+            let mut encoder = png::Encoder::new(std::fs::File::create(path).unwrap(), 8, 8);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            if multiple { encoder.set_animated(2, 0).unwrap(); }
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[if path == &other { 0 } else { 255 }; 8 * 8 * 3]).unwrap();
+            if multiple { writer.write_image_data(&[0; 8 * 8 * 3]).unwrap(); }
+            writer.finish().unwrap();
+        }
+        let png = serde_json::to_value(inspect(&animated)).unwrap();
+        assert_eq!(png["metadata"]["isAnimated"], true, "{png}");
+        assert_eq!(png["metadata"]["frameCount"], 2);
+        let run = |tool: &Path, args: Vec<std::ffi::OsString>| {
+            crate::process_runner::run_tool(tool, &args, &AtomicBool::new(false), Duration::from_secs(30)).unwrap();
+        };
+        for (extension, tool) in [("webp", "imagemagick/magick.exe"), ("jxl", "cjxl.exe"), ("avif", "avifenc.exe")] {
+            for multiple in [false, true] {
+                let output = root.path().join(format!("{}.{extension}", if multiple { "animated" } else { "still" }));
+                let args = match extension {
+                    "webp" if multiple => vec![still.as_os_str().into(), other.as_os_str().into(), "-loop".into(), "0".into(), output.as_os_str().into()],
+                    "webp" => vec![still.as_os_str().into(), output.as_os_str().into()],
+                    "jxl" => vec![if multiple { animated.as_os_str() } else { still.as_os_str() }.into(), output.as_os_str().into(), "-e".into(), "3".into()],
+                    "avif" if multiple => vec!["-s".into(), "10".into(), "-j".into(), "1".into(), still.as_os_str().into(), other.as_os_str().into(), output.as_os_str().into()],
+                    _ => vec!["-s".into(), "10".into(), "-j".into(), "1".into(), still.as_os_str().into(), output.as_os_str().into()],
+                };
+                run(&bin.join(tool), args);
+                let before = std::fs::read(&output).unwrap();
+                let details = serde_json::to_value(inspect(&output)).unwrap();
+                assert_eq!(details["metadata"]["isAnimated"], multiple, "{extension}: {details}");
+                assert_eq!(std::fs::read(&output).unwrap(), before);
+                if extension == "webp" {
+                    let settings = crate::settings::Settings::defaults("", 4);
+                    let name = crate::mixed_output_plan::base(&output, &settings, None).unwrap();
+                    assert_eq!(name.file_name().unwrap().to_string_lossy().contains("[anim"), multiple);
+                }
+            }
+        }
+    }
     #[cfg(windows)]
     #[test]
     fn real_png_and_progressive_jpeg_report_metadata_without_inventing_color() {

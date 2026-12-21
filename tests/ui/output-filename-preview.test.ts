@@ -6,11 +6,11 @@ describe('output filename preview', () => {
   const file = { id: '1', name: 'wasserfassstelle_original [d0 e7] [sRGB-assumed].jxl', path: 'C:\\images\\wasserfassstelle_original [d0 e7] [sRGB-assumed].jxl', directory: 'C:\\images', extension: '.jxl', size: 1 };
   it('removes old bracketed details by default and previews the chosen settings', () => {
     const settings = defaultSettings();
-    expect(outputFilenamePreview(settings, file)).toBe('wasserfassstelle_original [d1 e7 VarDCT].jxl');
+    expect(outputFilenamePreview(settings, file)).toBe('wasserfassstelle_original [d1 e7 VD].jxl');
     settings.stripFilenameBrackets = false;
     expect(outputFilenamePreview(settings, file)).toContain('[d0 e7] [sRGB-assumed]');
     settings.filenameMode = false;
-    expect(outputFilenamePreview(settings, file)).not.toContain('VarDCT');
+    expect(outputFilenamePreview(settings, file)).not.toContain('VD');
   });
   it('omits disabled details and labels JPEG transcodes separately', () => {
     const settings = defaultSettings(); settings.noise = true; settings.noiseIso = 400;

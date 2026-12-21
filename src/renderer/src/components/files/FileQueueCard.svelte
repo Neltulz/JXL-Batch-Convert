@@ -1,11 +1,12 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { KeyboardSensor, PointerSensor } from '@dnd-kit/svelte';
   import { QueueDragActivation } from './queue-drag-activation';
   import { createSortable } from '@dnd-kit/svelte/sortable';
   import type { FileDetails, InputFile, Settings, ThumbnailPreview } from '../../../../shared/types';
   import { bytes } from '../../lib/format';
   import { fileDetailsTooltip } from '../../lib/file-details';
+  import { requestFileDetails } from '../../lib/file-details-request';
   import { fileWarnings, fileWarningTooltip, isConvertibleFormat } from '../../lib/file-warnings';
   import { fileFormatColor, fileSizeCategory } from './queue-file-style';
   import IconButton from '../ui/controls/IconButton.svelte';
@@ -30,6 +31,7 @@
     total,
     onmeasure,
     cachedPreview,
+    cachedDetails,
     ondetails,
     onpreview
   }: {
@@ -48,6 +50,7 @@
     total?: number;
     onmeasure?: (node: HTMLLIElement) => () => void;
     cachedPreview?: ThumbnailPreview;
+    cachedDetails?: FileDetails;
     ondetails?: (details: FileDetails) => void;
     onpreview?: (preview: ThumbnailPreview) => void;
   } = $props();
@@ -73,7 +76,10 @@
     return { destroy: () => cleanup?.() };
   }
   const format = $derived(file.extension.replace(/^\./, '').toUpperCase());
-  let details = $state<FileDetails>();
+  let details = $state<FileDetails | undefined>(untrack(() => cachedDetails));
+  const animation = $derived(details?.metadata?.isAnimated ??
+    (format === 'GIF' && details?.metadata?.frameCount !== undefined ? details.metadata.frameCount > 1 : undefined));
+  const showAnimation = $derived(animation !== undefined && (format !== 'PNG' || animation));
   let thumbnailFailure = $state<string | null>(null);
   let thumbnailRetry = $state(0);
   let loading = $state(false);
@@ -119,7 +125,9 @@
     const id = file.id;
     loading = true;
     try {
-      const result = await window.desktop.getFileDetails(id);
+      const result = ['GIF', 'WEBP', 'JXL', 'AVIF', 'APNG'].includes(format)
+        ? await requestFileDetails(id, () => alive && file.id === id)
+        : await window.desktop.getFileDetails(id);
       if (alive && file.id === id) {
         details = { ...details, ...result };
         ondetails?.({ metadata: result.metadata, metadataError: result.metadataError, reviewIssue: result.reviewIssue });
@@ -195,6 +203,7 @@
     <FileThumbnail
       fileId={file.id}
       {format}
+      animated={animation === true}
       retryToken={thumbnailRetry}
       refreshPreview={details?.preview ?? cachedPreview}
       onfailure={(reason) => { thumbnailFailure = reason; }}
@@ -203,13 +212,13 @@
         if (alive) details = { metadata: {}, ...details, preview };
       }}
       onvisible={() => {
-        if (!loading) void loadMetadata();
+        if (!loading && !cachedDetails) void loadMetadata();
       }}
     />
     <span class="details">
       <strong class="filename">{file.name}</strong>
       <span class="metadata">
-        <span class={['file-size', fileSizeCategory(file.size)]}>{bytes(file.size)}</span><span class="format-badge" style:--format-color={fileFormatColor(format)}>{format}</span><Badge
+        <span class={['file-size', fileSizeCategory(file.size)]}>{bytes(file.size)}</span><span class="format-badge" style:--format-color={fileFormatColor(format)}>{format}</span>{#if showAnimation}<Badge tone={animation ? 'info' : 'neutral'}>{animation ? 'Animated' : 'Still'}</Badge>{/if}<Badge
           {tone}
         >
           {displayStatus}

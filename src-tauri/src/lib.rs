@@ -97,6 +97,8 @@ mod exr_rgb_pipeline;
 #[allow(dead_code)]
 mod exr_samples;
 mod file_details_commands;
+#[cfg(windows)]
+mod animation_metadata;
 mod file_picker;
 #[cfg(windows)]
 #[allow(dead_code)]
@@ -104,6 +106,8 @@ mod gif_batch;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod gif_reference;
+#[cfg(windows)]
+mod gif_metadata;
 #[cfg(windows)]
 #[allow(dead_code)]
 mod heic_batch;

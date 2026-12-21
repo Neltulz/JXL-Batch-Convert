@@ -28,6 +28,8 @@ export function plannedFilename(file: InputFile, s: Settings): string | undefine
     const custom = s.outputMode !== 'original' || s.outputPrefix || s.outputSuffix || s.existingAction === 'rename-new';
     return name + s.outputSuffix + (custom && straight ? ' [alpha-straight]' : '') + '.jxl';
   }
+  // Animation is determined from source data by the backend during planning.
+  if (ext === '.gif' || ext === '.webp') return;
   const overrides = ext === '.iff' || ext === '.exr' || jpeg.test(ext) ? file.encodingOverrides : undefined;
   const distance = overrides?.distance ?? s.distance;
   const effort = overrides?.effort ?? s.effort;
@@ -43,9 +45,9 @@ export function plannedFilename(file: InputFile, s: Settings): string | undefine
   const alphaChange = (ext === '.png' || ext === '.jxl') && (!s.keepInvisible || s.alphaDistance !== 0);
   const tag = [`d${String(distance).replace('.', '-')} e${effort}`];
   if (distance === 0 && !alphaChange) tag.unshift('pixel lossless');
-  if (s.filenameMode) tag.push(distance === 0 || s.mathMode === 'modular' ? 'modular' : 'VarDCT');
+  if (s.filenameMode) tag.push(distance === 0 || s.mathMode === 'modular' ? 'modular' : 'VD');
   const bits = depth === 'auto' && (eightBit.test(ext) || jpeg.test(ext)) ? 8 : depth;
-  if (s.filenameBitDepth && bits !== 'auto') tag.push(`out-${bits}bit`);
+  if (s.filenameBitDepth && bits !== 'auto') tag.push(`${bits}b`);
   if (s.filenameProgressive && s.progressive) tag.push('prog');
   if (s.filenameNoise && s.noise && distance > 0 && s.mathMode !== 'modular') tag.push(`noise${s.noiseIso}`);
   const labels: string[] = [];
@@ -58,7 +60,7 @@ export function plannedFilename(file: InputFile, s: Settings): string | undefine
     if (ext === '.exr' && (file.colorInterpretation === 'linear-srgb' || !file.colorInterpretation && s.exrAssumeSrgb))
       labels.push('LsRGB');
     if ((eightBit.test(ext) || jpeg.test(ext) && s.forceVardct) && s.assumeUntaggedSrgb)
-      labels.push('sRGB-assumed');
+      labels.push('sRGB-asm');
   }
   if (straight) labels.push('alpha-straight');
   const properties = straight && s.filenameBitDepth ? ' [src-16bit]' : '';

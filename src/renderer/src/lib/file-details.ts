@@ -42,6 +42,11 @@ export function fileDetailsTooltip(
       value: metadata.sampleType === 'floating-point' ? 'Floating point' : 'Integer'
     });
   if (metadata.hdr) rows.push({ label: 'Dynamic range', value: metadata.hdr });
+  if (metadata.frameCount !== undefined)
+    rows.push({ label: 'Animation', value: metadata.isAnimated || metadata.frameCount > 1
+      ? `${metadata.frameCount.toLocaleString()} ${metadata.frameCount === 1 ? 'frame' : 'frames'}` : 'Still image' });
+  else if (metadata.isAnimated !== undefined)
+    rows.push({ label: 'Animation', value: metadata.isAnimated ? 'Animated' : 'Still image' });
   if (statusReason) rows.push({ label: 'Status', value: statusReason });
   if (loading) rows.push({ label: 'Image details', value: 'Loading…' });
   else if (details?.metadataError)

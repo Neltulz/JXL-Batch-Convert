@@ -243,10 +243,10 @@ pub fn output_path(
             let label = if distance == 0.0 && !reduces_precision && !may_change_alpha { "pixel lossless " } else { "" };
             let mut tag = format!(" [{label}d{} e{effort}", number(distance).replace('.', "-"));
             if settings.filename_mode {
-                tag.push_str(if distance == 0.0 || settings.modular { " modular" } else { " VarDCT" });
+                tag.push_str(if distance == 0.0 || settings.modular { " modular" } else { " VD" });
             }
             if let Some(bits) = output_depth.filter(|_| settings.filename_bit_depth) {
-                tag.push_str(&format!(" out-{bits}bit"));
+                tag.push_str(&format!(" {bits}b"));
             }
             if settings.progressive && settings.filename_progressive {
                 tag.push_str(" prog");
@@ -331,7 +331,7 @@ mod tests {
         };
         assert_eq!(
             name(output_path(&source("photo.avif"), &s, p).unwrap()),
-            "photo [HDR-PQ src-10bit] [d1 e7 VarDCT out-16bit].jxl"
+            "photo [HDR-PQ src-10bit] [d1 e7 VD 16b].jxl"
         );
     }
     #[test]
@@ -358,7 +358,7 @@ mod tests {
         f.overrides.output_bit_depth = Some(Some(16));
         assert_eq!(
             name(output_path(&f, &s, ImageProperties::default()).unwrap()),
-            "image [d1 e5 VarDCT out-16bit].jxl"
+            "image [d1 e5 VD 16b].jxl"
         );
     }
     #[test]
@@ -392,10 +392,10 @@ mod tests {
             "image [pixel lossless d0 e7 modular].jxl");
         s.output_bit_depth = Some(16);
         assert_eq!(name(output_path(&source("image.png"), &s, ImageProperties::default()).unwrap()),
-            "image [pixel lossless d0 e7 modular out-16bit].jxl");
+            "image [pixel lossless d0 e7 modular 16b].jxl");
         s.output_bit_depth = Some(8);
         assert_eq!(name(output_path(&source("image.png"), &s, ImageProperties { bit_depth: Some(16), hdr: None }).unwrap()),
-            "image [src-16bit] [d0 e7 modular out-8bit].jxl");
+            "image [src-16bit] [d0 e7 modular 8b].jxl");
         s.output_bit_depth = None;
         s.force_vardct = false;
         assert_eq!(name(output_path(&source("photo.jpg"), &s, ImageProperties::default()).unwrap()),
@@ -407,9 +407,9 @@ mod tests {
     #[test]
     fn strips_complete_brackets_only_when_enabled() {
         let mut s = settings();
-        assert_eq!(name(output_path(&source("wasserfassstelle_original [d0 e7] [sRGB-assumed].png"), &s, ImageProperties::default()).unwrap()), "wasserfassstelle_original [d1 e7 VarDCT].jxl");
+        assert_eq!(name(output_path(&source("wasserfassstelle_original [d0 e7] [sRGB-assumed].png"), &s, ImageProperties::default()).unwrap()), "wasserfassstelle_original [d1 e7 VD].jxl");
         s.strip_filename_brackets = false;
-        assert_eq!(name(output_path(&source("image [old].png"), &s, ImageProperties::default()).unwrap()), "image [old] [d1 e7 VarDCT].jxl");
+        assert_eq!(name(output_path(&source("image [old].png"), &s, ImageProperties::default()).unwrap()), "image [old] [d1 e7 VD].jxl");
         s.strip_filename_brackets = true;
         assert!(output_path(&source("[only].png"), &s, ImageProperties::default()).is_err());
         assert_eq!(strip_bracketed("name [unfinished"), "name [unfinished");
@@ -420,7 +420,7 @@ mod tests {
         s.progressive = true; s.noise = true; s.noise_iso = 400.0;
         let p = ImageProperties { bit_depth: Some(16), hdr: Some(Hdr::Pq) };
         let full = name(output_path(&source("image.png"), &s, p).unwrap());
-        for part in ["HDR-PQ", "src-16bit", "VarDCT", "out-16bit", "prog", "noise400"] { assert!(full.contains(part), "{part}"); }
+        for part in ["HDR-PQ", "src-16bit", "VD", "16b", "prog", "noise400"] { assert!(full.contains(part), "{part}"); }
         s.filename_hdr = false; s.filename_mode = false; s.filename_bit_depth = false;
         s.filename_color = false; s.filename_progressive = false; s.filename_noise = false;
         assert_eq!(name(output_path(&source("image.png"), &s, p).unwrap()), "image [d1 e7].jxl");

@@ -104,7 +104,7 @@ fn png_color_label(path: &Path, assume: bool) -> Option<&'static str> {
         file.read_exact(&mut header).ok()?;
         let len = u32::from_be_bytes(header[..4].try_into().ok()?) as u64;
         match &header[4..] {
-            b"IDAT" => return if srgb { Some("sRGB") } else if assume { Some("sRGB-assumed") } else { None },
+            b"IDAT" => return if srgb { Some("sRGB") } else if assume { Some("sRGB-asm") } else { None },
             b"sRGB" if len == 1 && !srgb => srgb = true,
             b"IHDR" if len == 13 => (), b"PLTE" if len <= 768 => (),
             b"tRNS" if len <= 256 => (), b"pHYs" if len == 9 => (),
@@ -320,18 +320,29 @@ pub(crate) fn base_with_review_and_avif_depth(
     )
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let mut labels = Vec::new();
+    // Source inspection here affects the filename only; conversion independently
+    // validates the source and protects its identity before publication.
+    #[cfg(windows)]
+    if settings.append_names {
+        let animated = match extension.as_str() {
+            "gif" => crate::gif_metadata::inspect(source).ok().map(|info| info.frames > 1),
+            "webp" => crate::animation_metadata::webp(source).ok().map(|info| info.animated),
+            _ => None,
+        };
+        if animated == Some(true) { labels.push("anim"); }
+    }
     if settings.append_names && settings.filename_color && extension == "png" {
         if let Some(label) = png_color_label(source, v["assumeUntaggedSrgb"] == true) {
             labels.push(label);
         }
     }
     if settings.append_names && settings.filename_color && matches!(extension.as_str(), "tga" | "icb" | "vda" | "vst" | "bmp" | "gif") && v["assumeUntaggedSrgb"] == true {
-        labels.push("sRGB-assumed");
+        labels.push("sRGB-asm");
     }
     if settings.append_names && settings.filename_color && matches!(extension.as_str(), "tif" | "tiff") {
         match tiff_naming_properties(source) {
             Some((_, true)) => labels.push("ICC"),
-            Some((_, false)) if v["assumeUntaggedSrgb"] == true => labels.push("sRGB-assumed"),
+            Some((_, false)) if v["assumeUntaggedSrgb"] == true => labels.push("sRGB-asm"),
             _ => (),
         }
     }
@@ -349,7 +360,7 @@ pub(crate) fn base_with_review_and_avif_depth(
         labels.push(if matches!(crate::jpeg_icc::assemble(source), Ok(Some(_))) {
             "sRGB"
         } else {
-            "sRGB-assumed"
+            "sRGB-asm"
         });
     }
     if straight {
@@ -538,7 +549,7 @@ mod tests {
         let pixel = Settings::parse(value).unwrap();
         assert_eq!(
             base(&root.join("photo.jpg"), &pixel, None).unwrap().file_name().unwrap(),
-            "photo [d1 e7 VarDCT out-8bit] [sRGB-assumed].jxl"
+            "photo [d1 e7 VD 8b] [sRGB-asm].jxl"
         );
         let mut reserved = HashSet::new();
         let jpg = base(&root.join("photo.jpg"), &settings, None).unwrap();

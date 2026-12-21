@@ -6,6 +6,7 @@
   let {
     fileId,
     format,
+    animated = false,
     refreshPreview,
     retryToken = 0,
     onvisible,
@@ -14,6 +15,7 @@
   }: {
     fileId: string;
     format: string;
+    animated?: boolean;
     refreshPreview?: ThumbnailPreview | null;
     retryToken?: number;
     onvisible?: () => void;
@@ -101,10 +103,16 @@
     </svg>
     <span class="format">{format}</span>
   {:else}<Spinner label="Loading preview" size={24} />{/if}
+  {#if animated}
+    <span class="animation-indicator" data-animation-indicator>
+      <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M3 9h18M8 5l3 4M15 5l3 4" /></svg>
+    </span>
+  {/if}
 </span>
 
 <style>
   .thumbnail {
+    position: relative;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -151,6 +159,20 @@
     stroke-linecap: round;
     stroke-linejoin: round;
   }
+  .animation-indicator {
+    position: absolute;
+    right: 3px;
+    bottom: 3px;
+    display: grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    border: 1px solid color-mix(in srgb, var(--accent) 65%, var(--border));
+    border-radius: 5px;
+    color: var(--text);
+    background: var(--bg);
+  }
+  .animation-indicator svg { width: 15px; height: 15px; stroke: currentColor; stroke-width: 1.6; }
   .format {
     max-width: 100%;
     padding: 0 3px;

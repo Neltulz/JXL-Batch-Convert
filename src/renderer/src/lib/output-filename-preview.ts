@@ -18,8 +18,8 @@ export function outputFilenamePreview(settings: Settings, file?: InputFile): str
   const mayChangePixels = (!file || /\.(?:png|jxl)$/i.test(file.name)) &&
     (depth !== 'auto' || settings.alphaDistance !== 0 || !settings.keepInvisible);
   const parts = [distance === 0 && !mayChangePixels ? 'pixel lossless' : '', `d${String(distance).replace('.', '-')}`, `e${effort}`].filter(Boolean);
-  if (settings.filenameMode) parts.push(distance === 0 || settings.mathMode === 'modular' ? 'modular' : 'VarDCT');
-  if (settings.filenameBitDepth && depth !== 'auto' && depth != null) parts.push(`out-${depth}bit`);
+  if (settings.filenameMode) parts.push(distance === 0 || settings.mathMode === 'modular' ? 'modular' : 'VD');
+  if (settings.filenameBitDepth && depth !== 'auto' && depth != null) parts.push(`${depth}b`);
   if (settings.filenameProgressive && settings.progressive) parts.push('prog');
   if (settings.filenameNoise && settings.noise && distance > 0 && settings.mathMode === 'vardct') parts.push(`noise${settings.noiseIso}`);
   const picked = file?.colorInterpretation;

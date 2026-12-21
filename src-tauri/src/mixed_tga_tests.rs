@@ -239,7 +239,7 @@ fn mixed_tga_continues_after_unsupported_image_and_preserves_originals() {
         .file_name()
         .unwrap()
         .to_string_lossy()
-        .contains("sRGB-assumed"));
+        .contains("sRGB-asm"));
     assert_eq!(
         fs::metadata(&good).unwrap().modified().unwrap(),
         fs::metadata(output).unwrap().modified().unwrap()

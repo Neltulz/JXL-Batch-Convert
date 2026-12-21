@@ -9,6 +9,8 @@
 mod png_metadata;
 #[cfg(windows)]
 mod webp_animation;
+#[cfg(windows)]
+mod gif_animation;
 
 use crate::{
     encoder_arguments::{encoder_arguments, EncoderSettings, OutputBitDepth},
@@ -829,6 +831,7 @@ pub(crate) fn convert_bmp_pixel(
 pub(crate) struct GifConverted {
     _converted: ConvertedStage,
     pub(crate) lossy: bool,
+    pub(crate) animated: bool,
 }
 #[cfg(windows)]
 impl crate::near_comparison::Candidate for GifConverted {
@@ -838,7 +841,7 @@ impl crate::near_comparison::Candidate for GifConverted {
 #[cfg(windows)]
 impl GifConverted {
     pub(crate) async fn for_publication(self, cancel: &AtomicBool) -> io::Result<Self> {
-        Ok(Self { _converted: self._converted.for_publication(cancel).await?, lossy: self.lossy })
+        Ok(Self { _converted: self._converted.for_publication(cancel).await?, lossy: self.lossy, animated: self.animated })
     }
     pub(crate) fn into_converted(self) -> ConvertedStage {
         self._converted
@@ -880,7 +883,14 @@ pub(crate) fn convert_gif(
         return Err(invalid("GIF source changed since acceptance"));
     }
     let source_pin = source_snapshot.pin_read_only(cancel)?;
-    let rgb = crate::gif_reference::read(source, cancel)?;
+    let rgb = match crate::gif_reference::read(source, cancel) {
+        Ok(rgb) => rgb,
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            return gif_animation::convert(source, destination_dir, journal_dir, tools, cancel,
+                timeout, expected, output_limit, encoding);
+        }
+        Err(error) => return Err(error),
+    };
     if rgb.pixels.len() > 12 * 1024 * 1024 {
         return Err(invalid("GIF samples exceed verification budget"));
     }
@@ -962,6 +972,7 @@ pub(crate) fn convert_gif(
     Ok(GifConverted {
         _converted: converted,
         lossy: encoding.encoder().distance != 0.0,
+        animated: false,
     })
 }
 

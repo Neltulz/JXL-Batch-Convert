@@ -36,6 +36,9 @@ export function fileWarnings(
     warning('Unsupported format', 'This format cannot yet be converted by the Tauri app. The original will be kept.');
     return rows;
   }
+  if (metadata?.isAnimated && ['.png', '.jxl', '.avif'].includes(extension)) {
+    warning('Animation', 'Animated files in this format cannot yet be converted. The original will be kept.');
+  }
   if (['.psd', '.psb'].includes(extension)) {
     warning('Layers', 'Only the saved composite is converted. Layers, masks and document metadata stay in the original, which is always kept.');
   } else if (['.jp2', '.j2k', '.j2c', '.jpc'].includes(extension)) {
